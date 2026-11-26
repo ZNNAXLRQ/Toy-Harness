@@ -39,6 +39,12 @@
             </form>
           </section>
           <section class="card panel event-panel" aria-labelledby="events-title">
+            <section aria-labelledby="operations-title">
+              <div class="section-head"><div><h2 id="operations-title">当前操作</h2><p class="meta">事件、审批、进度与子代理状态 · 最新在前</p></div></div>
+              <div class="filters operation-search"><label class="field grow" for="operation-search"><span class="sr-only">搜索当前操作</span><input id="operation-search" type="search" placeholder="搜索当前会话操作"></label><span id="operation-results" class="meta" role="status"></span></div>
+              <div id="operation-stream" class="operation-stream" tabindex="0" aria-label="当前会话操作"></div>
+            </section>
+            <hr>
             <div class="section-head"><div><h2 id="events-title">实时事件</h2><p class="meta">本地时间线 · 最新在前</p></div><label class="field" for="event-filter"><span class="sr-only">事件类型</span><select id="event-filter"></select></label></div>
             <div class="event-stream" id="event-stream" tabindex="0" aria-label="实时事件历史"></div>
           </section>

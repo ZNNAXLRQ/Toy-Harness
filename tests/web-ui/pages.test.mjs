@@ -41,3 +41,15 @@ test('one inert sidebar fragment owns the navigation markup and link targets', a
   assert.match(html, /<\/nav>\s*<a class="sidebar-foot" href="settings\.html"[^>]*>.*<\/a>\s*<\/aside>/);
   assert.doesNotMatch(css, /@import\b|url\s*\(/i);
 });
+
+test('session homepage exposes the current operation projection and scoped links', async () => {
+  const html = await readFile(new URL('html/index.html', root), 'utf8');
+  const js = await readFile(new URL('js/views.js', root), 'utf8');
+  assert.match(html, /id="operation-search"/);
+  assert.match(html, /id="operation-stream"/);
+  assert.match(js, /s\.operations/);
+  assert.match(js, /approvals\.html/);
+  assert.match(js, /tasks\.html/);
+  assert.match(js, /searchParams\.set\('session', operation\.session_id\)/);
+  assert.match(js, /searchParams\.set\('operation', operation\.id\)/);
+});

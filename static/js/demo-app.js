@@ -11,7 +11,8 @@ const dialog = $('dialog');
 const errorBox = $('error');
 const dialogError = $('dialog-error');
 const filters = { event: '', approval: '', tool: '', scope: 'all', audit: '', auditSearch: '',
-  sessionSearch: '', sessionStatus: '', subagent: '', operationSearch: '', operationStatus: '', operationApproval: '' };
+  sessionSearch: '', sessionStatus: '', subagent: '', operationSearch: '', operationStatus: '', operationApproval: '',
+  approvalSearch: '', approvalOperation: '' };
 const drafts = new Map();
 let sessionId;
 let sessionRows = [];
@@ -176,6 +177,12 @@ async function refresh(options = {}) {
     };
     if (!snapshot && !['tools', 'settings', 'audit'].includes(route)) throw new Error('暂无可查看的会话。');
     views[route](snapshot, ui);
+    if (route === 'approvals' && location.hash === '#review') {
+      const requested = new URLSearchParams(location.search).get('operation');
+      const review = [...page.querySelectorAll('[data-session-id]')].find((row) =>
+        row.textContent.includes(requested ?? '') && row.querySelector('button[data-focus]'))?.querySelector('button[data-focus]');
+      if (review) queueMicrotask(() => review.click());
+    }
     page.hidden = false;
     $('loading').hidden = true;
     restorePage(before, options);
