@@ -62,3 +62,14 @@ test('approval queue exposes all unified terminal states', async () => {
   assert.match(js, /expired: '已过期'/);
   assert.match(js, /cancelled: '已取消'/);
 });
+
+test('tool directories sort default and filtered results by name stably', async () => {
+  const webApp = await readFile(new URL('js/web-app.js', root), 'utf8');
+  const views = await readFile(new URL('js/views.js', root), 'utf8');
+  assert.match(webApp, /const sortedTools = sortToolsByName\(tools\);/);
+  assert.match(webApp, /sortedTools\.filter\(/);
+  assert.match(views, /const sortedTools = ui\.tools\.map\(\(tool, index\) =>/);
+  assert.match(views, /sortedTools\.filter\(/);
+  assert.match(webApp, /a\.index - b\.index/);
+  assert.match(views, /a\.index - b\.index/);
+});
