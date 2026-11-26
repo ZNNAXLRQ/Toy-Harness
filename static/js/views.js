@@ -49,6 +49,19 @@ const ownerLink = (ui, id) => id == null ? '无关联会话' : el('a', { href: u
 const taskItem = (ui, id, createdAt, ...nodes) => el('article', {
   class: 'item stack', 'data-session-id': id, 'data-created-at': createdAt,
 }, meta(ownerLink(ui, id)), nodes);
+const searchResultHref = (result) => {
+  const url = new URL('index.html', location.href);
+  url.searchParams.set('session', result.session_id);
+  if (result.type === 'message' && result.anchor) url.searchParams.set('message', result.anchor.replace(/^message-/, ''));
+  return `${url.pathname}${url.search}`;
+};
+const searchResult = (ui, result) => el('a', {
+  class: 'search-result', href: searchResultHref(result),
+  'data-session-id': result.session_id, 'data-result-type': result.type,
+}, el('strong', {}, result.label || result.type), meta(`${result.type} · ${sessionName(ui, result.session_id)} · ${time(result.created_at)}`));
+const renderSearchResults = (ui, target, results, emptyMessage = '没有匹配结果。') => {
+  target.replaceChildren(...(results.length ? results.map((result) => searchResult(ui, result)) : [empty(emptyMessage)]));
+};
 const scope = (id, ui, render) => select(id, ui.filters.scope, (value) => { ui.filters.scope = value; render(); });
 function select(id, value, change, options) {
   const control = $(id);
@@ -104,7 +117,7 @@ function chat(s, ui) {
     const term = conversationSearch?.value.trim() ?? '';
     if (!term) { conversationResults?.replaceChildren(); return; }
     const results = await ui.search(term, 'session');
-    conversationResults?.replaceChildren(el('span', {}, `${results.length} 个匹配`));
+    if (conversationResults) renderSearchResults(ui, conversationResults, results);
   };
   if (conversationSearch) conversationSearch.oninput = renderConversationSearch;
   if (messageQuery) queueMicrotask(() => document.getElementById(`message-${messageQuery}`)?.scrollIntoView({ block: 'center' }));
@@ -151,9 +164,10 @@ function sessions(s, ui) {
   const searchScope = $('session-search-scope');
   const renderSearch = async () => {
     const term = searchInput.value.trim();
-    if (!term) { $('conversation-results')?.replaceChildren(); return; }
+    const target = $('session-search-results');
+    if (!term) { target?.replaceChildren(); return; }
     const results = await ui.search(term, searchScope.value);
-    $('conversation-results')?.replaceChildren(el('span', {}, `${results.length} 个匹配`));
+    if (target) renderSearchResults(ui, target, results);
   };
   searchInput.oninput = () => { ui.filters.sessionSearch = searchInput.value; renderSearch(); };
   searchScope.onchange = renderSearch;
@@ -220,6 +234,35 @@ function subagents(s, ui) {
       taskItem(ui, task.parent_session_id, created_at, rowHead(task.id, badge(result.status)), el('p', {}, result.summary))), '没有已返回的结果。');
   };
   scope('subagent-scope', ui, render);
+  render();
+}
+
+function tasks(s, ui) {
+  const input = $('operation-search');
+  const render = () => {
+    const term = input.value.trim().toLowerCase();
+    const rows = scoped(ui, ui.snapshots.flatMap((snapshot) => snapshot.operations.map((operation) => ({ ...operation, snapshot }))),
+      (operation) => operation.session_id)
+      .filter((operation) => (!ui.filters.operationStatus || operation.status === ui.filters.operationStatus) &&
+        (!ui.filters.operationApproval || (operation.approval?.decision ?? 'pending') === ui.filters.operationApproval) &&
+        `${operation.label} ${operation.kind} ${operation.status} ${operation.session_id} ${sessionName(ui, operation.session_id)} ${operation.progress ?? ''}`.toLowerCase().includes(term));
+    list('operation-list', rows.map((operation) => taskItem(ui, operation.session_id, operation.created_at,
+      rowHead(operation.label, badge(operation.status)),
+      el('div', { class: 'operation-grid' },
+        el('span', {}, `类型：${operation.kind}`),
+        el('span', {}, `审批：${operation.approval ? (operation.approval.decision ?? 'pending') : '无'}`),
+        el('span', {}, `进度：${operation.progress ?? (operation.events.length ? `${operation.events.length} 个事件` : '—')}`),
+        el('time', { datetime: new Date(operation.created_at * 1000).toISOString() }, time(operation.created_at))),
+      actions(el('a', { href: ui.chatLink(operation.session_id), class: 'button' }, '打开会话'))),
+      '没有符合筛选条件的操作。');
+  };
+  input.value = ui.filters.operationSearch;
+  input.oninput = () => { ui.filters.operationSearch = input.value; render(); };
+  scope('operation-scope', ui, render);
+  select('operation-status', ui.filters.operationStatus, (value) => { ui.filters.operationStatus = value; render(); },
+    [['', '全部状态'], ...['pending_approval', 'approved', 'denied', 'completed', 'success', 'running', 'failed', 'created'].map((key) => [key, labels[key] ?? key])]);
+  select('operation-approval', ui.filters.operationApproval, (value) => { ui.filters.operationApproval = value; render(); },
+    [['', '全部审批'], ['pending', '待决定'], ['approved', '已批准'], ['denied', '已拒绝']]);
   render();
 }
 
@@ -302,4 +345,4 @@ function settings(s, ui) {
     ['logging.level', config.logging.level]]));
 }
 
-export const views = { chat, approvals, sessions, checkpoints, subagents, tools, audit, context, settings };
+export const views = { chat, approvals, sessions, checkpoints, subagents, tasks, tools, audit, context, settings };

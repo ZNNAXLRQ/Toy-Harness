@@ -262,7 +262,7 @@ test('browser: workspace history, task ownership, settings keyboard, responsive 
   const main = client(await tab());
   const targets = {
     index: ['#chat-stream', '工作区'], approvals: ['#approval-list', '待决定'], sessions: ['#session-list', '便笺更新'],
-    checkpoints: ['#note', '初始版本'], subagents: ['#subagent-results', '已汇总'], tools: ['#tool-list', 'demo_note'],
+    checkpoints: ['#note', '初始版本'], subagents: ['#subagent-results', '已汇总'], tasks: ['#operation-list', 'demo_note'], tools: ['#tool-list', 'demo_note'],
     audit: ['#audit-list', '创建会话'], context: ['#context-summary', '前缀哈希'], settings: ['#runtime-config', '8080'],
   };
   for (const [page, [selector, expected]] of Object.entries(targets)) {

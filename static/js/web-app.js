@@ -12,6 +12,7 @@ const intro = document.querySelector('.masthead p');
 const footer = document.querySelector('main > footer');
 const descriptions = {
   approvals: 'Web 不提供审批队列或人工审批操作；不允许的工具由服务端直接拒绝。',
+  tasks: 'Web 不提供操作队列或服务端会话状态；请在聊天页查看本轮事件。',
   sessions: 'Web 不提供服务端会话列表、持久化或恢复；聊天仅在当前页面展示。',
   checkpoints: 'Web 不提供检查点或回滚操作。',
   subagents: 'Web 不提供子代理任务或结果查询。',

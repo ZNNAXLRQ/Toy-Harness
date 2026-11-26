@@ -11,7 +11,7 @@ const dialog = $('dialog');
 const errorBox = $('error');
 const dialogError = $('dialog-error');
 const filters = { event: '', approval: '', tool: '', scope: 'all', audit: '', auditSearch: '',
-  sessionSearch: '', sessionStatus: '', subagent: '' };
+  sessionSearch: '', sessionStatus: '', subagent: '', operationSearch: '', operationStatus: '', operationApproval: '' };
 const drafts = new Map();
 let sessionId;
 let sessionRows = [];
@@ -21,7 +21,7 @@ let refreshTimer;
 let busy = false;
 let returnFocus;
 let sidebar;
-const sessionPages = new Set(['approvals', 'checkpoints', 'subagents']);
+const sessionPages = new Set(['approvals', 'checkpoints', 'subagents', 'tasks']);
 const urlSession = () => new URLSearchParams(location.search).get('session');
 function sessionLink(page, id) {
   const url = new URL(page, location.href);

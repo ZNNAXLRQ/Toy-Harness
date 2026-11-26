@@ -3,7 +3,7 @@ import { readFile, readdir } from 'node:fs/promises';
 import test from 'node:test';
 
 const root = new URL('../../static/', import.meta.url);
-const pages = ['index', 'approvals', 'sessions', 'checkpoints', 'subagents', 'tools', 'audit', 'context', 'settings'];
+const pages = ['index', 'approvals', 'sessions', 'checkpoints', 'subagents', 'tasks', 'tools', 'audit', 'context', 'settings'];
 
 test('each HTML document owns one stylesheet and works as a static navigation target', async () => {
   for (const [dir, ext] of [['html', 'html'], ['css', 'css']]) {
