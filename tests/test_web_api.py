@@ -46,6 +46,24 @@ def test_static_runtime_and_registry_directory(tmp_path):
         }
 
 
+@pytest.mark.parametrize("path", [
+    "/api/sessions",
+    "/api/sessions/search?query=hello&scope=workspace",
+    "/api/sessions/session-1",
+    "/api/sessions/session-1/messages",
+    "/api/sessions/session-1/tool-calls",
+    "/api/sessions/session-1/approvals?pending=1",
+])
+def test_session_queries_have_stable_not_connected_contract(tmp_path, path):
+    with client_for(tmp_path) as client:
+        response = client.get(path)
+    assert response.status_code == 501
+    assert response.headers["cache-control"] == "no-store"
+    body = response.json()
+    assert body["error"] == "not_connected"
+    assert body["capability"].startswith("session")
+
+
 def test_read_tool_through_actual_agent_and_safe_event_projection(tmp_path, monkeypatch):
     secret = "provider-key-for-testing"
     monkeypatch.setenv("OPENAI_API_KEY", secret)
