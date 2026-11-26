@@ -17,8 +17,8 @@ const meta = (text) => el('p', { class: 'meta' }, text);
 const notice = (text) => el('p', { class: 'notice' }, text);
 const labels = {
   idle: '空闲', open: '未完成', waiting_approval: '等待审批', completed: '已完成', failed: '失败', abandoned: '已放弃',
-  pending: '待决定', awaiting_approval: '等待审批', approved: '已批准', denied: '已拒绝', dispatched: '已派发',
-  unknown: '未知', success: '成功', cancelled: '已取消', running: '运行中',
+  pending: '待决定', awaiting_approval: '等待审批', approved: '已批准', denied: '已拒绝', expired: '已过期',
+  dispatched: '已派发', unknown: '未知', success: '成功', cancelled: '已取消', running: '运行中',
 };
 const badge = (value) => el('span', { class: `badge ${Object.hasOwn(labels, value) ? value : ''}` },
   Object.hasOwn(labels, value) ? labels[value] : value);
@@ -49,6 +49,27 @@ const ownerLink = (ui, id) => id == null ? '无关联会话' : el('a', { href: u
 const taskItem = (ui, id, createdAt, ...nodes) => el('article', {
   class: 'item stack', 'data-session-id': id, 'data-created-at': createdAt,
 }, meta(ownerLink(ui, id)), nodes);
+const searchResultHref = (result) => {
+  const url = new URL('index.html', location.href);
+  url.searchParams.set('session', result.session_id);
+  if (result.type === 'message' && result.anchor) url.searchParams.set('message', result.anchor.replace(/^message-/, ''));
+  return `${url.pathname}${url.search}`;
+};
+const searchResult = (ui, result) => el('a', {
+  class: 'search-result', href: searchResultHref(result),
+  'data-session-id': result.session_id, 'data-result-type': result.type,
+}, el('strong', {}, result.label || result.type), meta(`${result.type} · ${sessionName(ui, result.session_id)} · ${time(result.created_at)}`));
+const operationLink = (operation) => {
+  const page = operation.approval?.decision == null && (operation.approval || operation.status === 'pending_approval')
+    ? 'approvals.html' : 'tasks.html';
+  const url = new URL(page, location.href);
+  url.searchParams.set('session', operation.session_id);
+  url.searchParams.set('operation', operation.id);
+  return `${url.pathname}${url.search}`;
+};
+const renderSearchResults = (ui, target, results, emptyMessage = '没有匹配结果。') => {
+  target.replaceChildren(...(results.length ? results.map((result) => searchResult(ui, result)) : [empty(emptyMessage)]));
+};
 const scope = (id, ui, render) => select(id, ui.filters.scope, (value) => { ui.filters.scope = value; render(); });
 function select(id, value, change, options) {
   const control = $(id);
@@ -88,7 +109,9 @@ function chat(s, ui) {
   fill('session-status', badge(s.session.status));
   $('chat-session').textContent = `会话 · ${s.session.title ?? s.session.id}`;
   const roles = { user: '你', assistant: '助手', tool: '工具观察', summary: '摘要', system: '系统' };
+  const messageQuery = new URLSearchParams(location.search).get('message');
   list('chat-stream', s.messages.map((m, i) => el('article', {
+    id: `message-${m.id}`,
     class: `message ${Object.hasOwn(roles, m.role) ? m.role : ''}${i === s.messages.length - 1 && s.session.status === 'completed' ? ' update' : ''}`,
   }, identity(m.role === 'user' ? 'U' : 'A', roles[m.role] ?? m.role,
     `#${m.seq} · ${time(m.created_at)}`), el('p', { class: 'message-text' }, m.content ?? '（无文本内容）'),
@@ -96,6 +119,36 @@ function chat(s, ui) {
   const next = recovery(s, ui);
   $('recovery').hidden = !next;
   fill('recovery-action', next);
+  const conversationSearch = $('conversation-search');
+  const conversationResults = $('conversation-results');
+  const renderConversationSearch = async () => {
+    const term = conversationSearch?.value.trim() ?? '';
+    if (!term) { conversationResults?.replaceChildren(); return; }
+    const results = await ui.search(term, 'session');
+    if (conversationResults) renderSearchResults(ui, conversationResults, results);
+  };
+  if (conversationSearch) conversationSearch.oninput = renderConversationSearch;
+  if (messageQuery) queueMicrotask(() => document.getElementById(`message-${messageQuery}`)?.scrollIntoView({ block: 'center' }));
+  const operationInput = $('operation-search');
+  const operationResults = $('operation-results');
+  const renderOperations = () => {
+    const term = operationInput?.value.trim().toLowerCase() ?? '';
+    const rows = (s.operations ?? []).filter((operation) =>
+      `${operation.label ?? ''} ${operation.kind ?? ''} ${operation.status ?? ''} ${operation.approval?.decision ?? 'pending'} ${operation.progress ?? ''} ${operation.subagent?.result?.status ?? operation.subagent?.status ?? ''}`.toLowerCase().includes(term));
+    if (operationResults) operationResults.textContent = term ? `${rows.length} 个匹配操作` : `${rows.length} 个操作`;
+    const operationRows = rows.map((operation) => el('article', {
+      class: 'operation-item stack', 'data-operation-id': operation.id,
+    }, rowHead(el('a', { href: operationLink(operation) }, operation.label ?? operation.id), badge(operation.status)),
+      meta(`${operation.id} · ${operation.kind} · ${time(operation.created_at)}`),
+      el('div', { class: 'operation-grid' },
+        el('span', {}, `事件：${operation.events?.length ?? 0}`),
+        el('span', {}, `审批：${operation.approval ? (operation.approval.decision ?? '待决定') : '无'}`),
+        el('span', {}, `进度：${operation.progress ?? '—'}`),
+        el('span', {}, `子代理：${operation.subagent?.result?.status ?? operation.subagent?.status ?? '无'}`))));
+    list('operation-stream', operationRows, '当前会话没有操作记录。');
+  };
+  if (operationInput) operationInput.oninput = renderOperations;
+  renderOperations();
   const render = (type) => list('event-stream', [...s.events].reverse().filter((e) => !type || e.type === type).map((event) =>
     el('article', { class: 'event', 'data-event': event.type }, rowHead(eventTypes[event.type] ?? event.type, meta(`#${event.seq} · ${time(event.created_at)}`)),
       disclose(`载荷 · ${event.type}`, event.payload))), '没有符合筛选条件的事件。');
@@ -105,15 +158,47 @@ function chat(s, ui) {
 }
 
 function approvals(s, ui) {
-  const rows = ui.snapshots.flatMap((snapshot) => snapshot.approvals.map((approval) => ({ ...approval, snapshot })));
-  const render = () => list('approval-list', scoped(ui, rows, (a) => a.session_id)
-    .filter((a) => !ui.filters.approval || (a.decision ?? 'pending') === ui.filters.approval)
-    .map((a) => taskItem(ui, a.session_id, a.created_at, rowHead(a.tool_name, badge(a.decision ?? 'pending')),
-      meta(`${a.id} · 调用 ${a.call_id} · ${time(a.created_at)}`), el('p', {}, a.description),
-      a.decided_by && meta(`决策人：${a.decided_by}`), disclose('参数', a.arguments),
-      !a.decision && actions(button('审阅请求', (e) => ui.approval(a, e.currentTarget), { 'data-focus': a.id, class: 'primary' })),
-      a.decision && a.id === pendingFor(a.snapshot)?.id && actions(recovery(a.snapshot, ui, `resume:${a.id}`)))),
-  '没有符合筛选条件的审批记录。');
+  const requestedOperation = new URLSearchParams(location.search).get('operation');
+  if (requestedOperation && !ui.filters.approvalOperation) ui.filters.approvalOperation = requestedOperation;
+  const rows = ui.snapshots.flatMap((snapshot) => (snapshot.operations ?? []).flatMap((operation) =>
+    (operation.approvals?.length ? operation.approvals : operation.approval ? [operation.approval] : [])
+      .map((approval) => ({ ...approval, snapshot, operation }))));
+  const operationLink = (a) => {
+    const status = a.status ?? a.decision ?? 'pending';
+    const url = new URL(status === 'pending' ? 'approvals.html' : 'tasks.html', location.href);
+    url.searchParams.set('session', a.session_id);
+    url.searchParams.set('operation', a.operation.id);
+    if (status === 'pending') url.hash = 'review';
+    return `${url.pathname}${url.search}${url.hash}`;
+  };
+  const render = () => {
+    const visible = scoped(ui, rows, (a) => a.session_id)
+    .filter((a) => {
+      const status = a.status ?? a.decision ?? a.operation.approval?.status ?? 'pending';
+      const search = `${a.tool_name ?? ''} ${a.description ?? ''} ${a.id} ${a.call_id} ${a.session_id} ${a.operation.id} ${status}`.toLowerCase();
+      return (!ui.filters.approval || status === ui.filters.approval) &&
+        (!ui.filters.approvalOperation || String(a.operation.id).toLowerCase().includes(ui.filters.approvalOperation.toLowerCase())) &&
+        (!ui.filters.approvalSearch || search.includes(ui.filters.approvalSearch.toLowerCase()));
+    })
+    .map((a) => {
+       const status = a.status ?? a.decision ?? a.operation.approval?.status ?? 'pending';
+      const operation = el('a', { href: operationLink({ ...a, status }), class: 'button' },
+        status === 'pending' ? '打开审批' : '查看操作');
+      return taskItem(ui, a.session_id, a.created_at, rowHead(a.tool_name ?? a.operation.label, badge(status)),
+        meta(`${a.id} · 会话 ${a.session_id} · 操作 ${a.operation.id} · 调用 ${a.call_id ?? '—'} · ${time(a.created_at)}`),
+        el('p', {}, a.description ?? '—'), a.decided_by && meta(`决策人：${a.decided_by}`), disclose('参数', a.arguments),
+        status === 'pending' && actions(button('审阅请求', (e) => ui.approval(a, e.currentTarget), { 'data-focus': a.id, class: 'primary' })),
+        status !== 'pending' && a.id === pendingFor(a.snapshot)?.id && actions(recovery(a.snapshot, ui, `resume:${a.id}`)),
+        actions(operation));
+    });
+    list('approval-list', visible, '没有符合筛选条件的审批记录。');
+  };
+  const search = $('approval-search');
+  const operation = $('approval-operation');
+  search.value = ui.filters.approvalSearch;
+  operation.value = ui.filters.approvalOperation;
+  search.oninput = () => { ui.filters.approvalSearch = search.value; render(); };
+  operation.oninput = () => { ui.filters.approvalOperation = operation.value; render(); };
   scope('approval-scope', ui, render);
   select('approval-filter', ui.filters.approval, (value) => { ui.filters.approval = value; render(); });
   render();
@@ -135,6 +220,17 @@ function sessions(s, ui) {
     [['', '全部状态'], ...['idle', 'open', 'waiting_approval', 'completed', 'failed', 'abandoned'].map((key) => [key, labels[key]])]);
   render();
   $('new-session-form').onsubmit = (e) => { e.preventDefault(); ui.createSession($('new-session').value); };
+  const searchInput = $('session-search');
+  const searchScope = $('session-search-scope');
+  const renderSearch = async () => {
+    const term = searchInput.value.trim();
+    const target = $('session-search-results');
+    if (!term) { target?.replaceChildren(); return; }
+    const results = await ui.search(term, searchScope.value);
+    if (target) renderSearchResults(ui, target, results);
+  };
+  searchInput.oninput = () => { ui.filters.sessionSearch = searchInput.value; renderSearch(); };
+  searchScope.onchange = renderSearch;
   fill('session-summary', ...pairs([['会话 ID', s.session.id], ['消息数', s.messages.length],
     ['创建时间', time(s.session.created_at)], ['状态', badge(s.session.status)]]));
   fill('recovery-action', recovery(s, ui) ?? empty('当前没有待恢复的轮次。'));
@@ -198,6 +294,43 @@ function subagents(s, ui) {
       taskItem(ui, task.parent_session_id, created_at, rowHead(task.id, badge(result.status)), el('p', {}, result.summary))), '没有已返回的结果。');
   };
   scope('subagent-scope', ui, render);
+  render();
+}
+
+function tasks(s, ui) {
+  const input = $('operation-search');
+  const requestedOperation = new URLSearchParams(location.search).get('operation');
+  if (requestedOperation && !ui.filters.operationSearch) ui.filters.operationSearch = requestedOperation;
+  const render = () => {
+    const term = input.value.trim().toLowerCase();
+    const rows = scoped(ui, ui.snapshots.flatMap((snapshot) => (snapshot.operations ?? []).map((operation) => ({ ...operation, snapshot }))),
+      (operation) => operation.session_id)
+      .filter((operation) => (!ui.filters.operationStatus || operation.status === ui.filters.operationStatus) &&
+        (!ui.filters.operationApproval || (operation.approval?.decision ?? 'pending') === ui.filters.operationApproval) &&
+        `${operation.label} ${operation.kind} ${operation.status} ${operation.session_id} ${sessionName(ui, operation.session_id)} ${operation.progress ?? ''} ${operation.subagent?.result?.status ?? operation.subagent?.status ?? ''}`.toLowerCase().includes(term));
+    list('operation-list', rows.map((operation) => el('article', {
+      class: 'item stack', 'data-session-id': operation.session_id, 'data-operation-id': operation.id,
+      'data-created-at': operation.created_at,
+    },
+      meta(ownerLink(ui, operation.session_id)),
+      rowHead(operation.label, badge(operation.status)),
+      el('div', { class: 'operation-grid' },
+        el('span', {}, `类型：${operation.kind}`),
+        el('span', {}, `事件：${operation.events?.length ?? 0}`),
+        el('span', {}, `审批：${operation.approval ? (operation.approval.decision ?? 'pending') : '无'}`),
+        el('span', {}, `进度：${operation.progress ?? '—'}`),
+        el('span', {}, `子代理：${operation.subagent?.result?.status ?? operation.subagent?.status ?? '无'}`),
+        el('time', { datetime: new Date(operation.created_at * 1000).toISOString() }, time(operation.created_at))),
+      actions(el('a', { href: ui.chatLink(operation.session_id), class: 'button' }, '打开会话'))),
+      '没有符合筛选条件的操作。'));
+  };
+  input.value = ui.filters.operationSearch;
+  input.oninput = () => { ui.filters.operationSearch = input.value; render(); };
+  scope('operation-scope', ui, render);
+  select('operation-status', ui.filters.operationStatus, (value) => { ui.filters.operationStatus = value; render(); },
+    [['', '全部状态'], ...['pending_approval', 'approved', 'denied', 'completed', 'success', 'running', 'failed', 'created'].map((key) => [key, labels[key] ?? key])]);
+  select('operation-approval', ui.filters.operationApproval, (value) => { ui.filters.operationApproval = value; render(); },
+    [['', '全部审批'], ['pending', '待决定'], ['approved', '已批准'], ['denied', '已拒绝']]);
   render();
 }
 
@@ -280,4 +413,4 @@ function settings(s, ui) {
     ['logging.level', config.logging.level]]));
 }
 
-export const views = { chat, approvals, sessions, checkpoints, subagents, tools, audit, context, settings };
+export const views = { chat, approvals, sessions, checkpoints, subagents, tasks, tools, audit, context, settings };

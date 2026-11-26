@@ -50,6 +50,132 @@ function prepareContext({ prefix, messages, tool_calls }) {
   return { prefix, messages: recent, estimated_tokens, trimmed_messages: start, summarized: false };
 }
 
+// A stable read model shared by queues, session details and search.  The demo
+// store intentionally keeps the source records separate, while the UI only
+// needs one operation timeline.
+export function projectOperation(snapshot, source, kind, status, label, created_at, detail = null) {
+  const session = snapshot?.session ?? source?.session_id ?? source?.parent_session_id ?? null;
+  const session_id = typeof session === 'string' ? session : session?.id;
+  return { id: source?.id ?? source?.task?.id ?? `${kind}-${created_at}`, session_id, kind, status,
+    label, created_at: created_at ?? source?.created_at ?? 0, detail: detail ?? source };
+}
+
+function approvalStatus(snapshot, approval) {
+  if (approval?.status) return approval.status;
+  if (approval?.decision) return approval.decision;
+  const approvalId = approval?.id;
+  const detail = (entry) => typeof entry?.detail === 'string' ? (() => {
+    try { return JSON.parse(entry.detail); } catch { return null; }
+  })() : entry?.detail;
+  const expired = (snapshot?.audit ?? []).some((entry) => entry.action === 'approval_expired' &&
+    detail(entry)?.approval_id === approvalId);
+  if (expired) return 'expired';
+  const cancelled = (snapshot?.events ?? []).some((event) =>
+    ['approval_cancelled', 'approval_canceled'].includes(event.type) &&
+    (event.payload?.approval_id === approvalId || event.payload?.id === approvalId));
+  return cancelled ? 'cancelled' : 'pending';
+}
+
+export function projectOperations(snapshot) {
+  const operations = new Map();
+  const aliases = new Map();
+  const session_id = snapshot?.session?.id ?? snapshot?.session ?? null;
+  const key = (value) => value == null ? null : String(value);
+  const eventKey = (event) => {
+    const payload = event?.payload ?? {};
+    return key(event?.operation_id ?? payload.operation_id ?? event?.call_id ?? payload.call_id
+      ?? event?.run_id ?? payload.run_id ?? event?.checkpoint_id ?? payload.checkpoint_id);
+  };
+  const ensure = (operationId, source, kind, status, label, created_at, detail = null) => {
+    const id = key(operationId) ?? `${kind}-${created_at ?? 0}-${operations.size}`;
+    const existing = operations.get(id);
+    if (existing) return existing;
+    const row = { ...projectOperation(snapshot, { ...source, id }, kind, status, label, created_at, detail),
+      id, session_id, events: [], approvals: [], tool_calls: [], checkpoints: [], subagents: [],
+      progress: null, approval: null, subagent: null };
+    operations.set(id, row);
+    aliases.set(id, id);
+    return row;
+  };
+  const resolve = (id) => {
+    const value = key(id);
+    return value == null ? null : aliases.get(value) ?? value;
+  };
+  const attach = (row, collection, value, alias = null) => {
+    row[collection].push(value);
+    if (alias != null) aliases.set(key(alias), row.id);
+    if (value?.created_at != null) row.created_at = Math.min(row.created_at ?? value.created_at, value.created_at);
+  };
+
+  // Tool calls are the primary operation records. Everything that belongs to a
+  // call is folded into this row instead of becoming another queue item.
+  for (const call of snapshot?.tool_calls ?? []) {
+    const row = ensure(call.id, call, 'tool', call.status, call.tool_name, call.created_at, call);
+    attach(row, 'tool_calls', call, call.id);
+    row.detail = call;
+    row.label = call.tool_name;
+    row.status = call.status;
+  }
+  for (const approval of snapshot?.approvals ?? []) {
+    const status = approvalStatus(snapshot, approval);
+    const row = ensure(resolve(approval.call_id) ?? approval.call_id, approval, 'approval', status, approval.tool_name, approval.created_at, approval);
+    attach(row, 'approvals', { ...approval, status }, approval.call_id);
+    row.approval = approval;
+    row.approval = { ...approval, status };
+    row.status = status;
+    row.label = row.label ?? approval.tool_name;
+  }
+  for (const point of snapshot?.checkpoints ?? []) {
+    const row = ensure(resolve(point.checkpoint_id) ?? point.id, point, 'checkpoint', 'created', point.description ?? point.id, point.created_at, point);
+    attach(row, 'checkpoints', point, point.id);
+    row.label = row.label ?? point.description ?? point.id;
+  }
+  for (const run of snapshot?.subagents ?? []) {
+    const task = run.task ?? run;
+    const runId = task.id ?? run.result?.run_id;
+    const parent = resolve(task.parent_call_id);
+    const row = ensure(parent ?? runId, task, parent ? 'tool' : 'subagent', run.result?.status ?? 'running', task.prompt, run.created_at, run.result ?? run);
+    attach(row, 'subagents', run, runId);
+    row.subagent = run;
+    if (!parent) row.label = task.prompt;
+    if (run.result?.status) row.status = run.result.status;
+  }
+  for (const event of snapshot?.events ?? []) {
+    const eventId = eventKey(event);
+    const row = ensure(resolve(eventId), event, 'event', event.type, event.type, event.created_at, event.payload);
+    attach(row, 'events', event, eventId);
+    // Events are the authoritative progress/status updates for a call.
+    row.last_event = event;
+    row.detail = event.payload ?? row.detail;
+    row.progress = event.payload?.progress ?? event.payload?.steps ?? event.payload?.iteration ?? row.progress;
+    if (event.type === 'approval_required') row.approval = event.payload;
+    if (event.type === 'approval_decided') row.approval = event.payload;
+    if (event.type === 'subagent_started' || event.type === 'subagent_finished') row.subagent = event.payload;
+    if (event.payload?.status) row.status = event.payload.status;
+  }
+  return [...operations.values()].map((row) => {
+    if (row.approval && row.approval.status === 'pending' && row.approvals.length) row.status = 'pending_approval';
+    row.events.sort((a, b) => a.created_at - b.created_at);
+    return row;
+  }).sort((a, b) => (b.created_at - a.created_at) || String(b.id).localeCompare(String(a.id)));
+}
+
+export function searchSnapshot(snapshot, query = '', scope = 'session') {
+  const term = String(query).trim().toLocaleLowerCase();
+  if (!term) return [];
+  const matches = [];
+  const haystack = (value) => JSON.stringify(value ?? '').toLocaleLowerCase().includes(term);
+  if (scope === 'session') {
+    for (const message of snapshot?.messages ?? []) if (haystack(message)) matches.push({ type: 'message', session_id: snapshot.session.id,
+      id: message.id, anchor: `message-${message.id}`, created_at: message.created_at, label: message.content ?? '' });
+    for (const event of snapshot?.events ?? []) if (haystack(event)) matches.push({ type: 'event', session_id: snapshot.session.id,
+      id: event.type, created_at: event.created_at, label: event.type });
+  } else {
+    for (const operation of projectOperations(snapshot)) if (haystack(operation)) matches.push({ type: 'operation', ...operation });
+  }
+  return matches.sort((a, b) => b.created_at - a.created_at);
+}
+
 export function createDemoService({ snapshot, save } = {}) {
   const sessions = new Map(snapshot?.sessions.map((state) => [
     state.row.id, { ...state, compensated: new Set(state.compensated) },
@@ -270,7 +396,22 @@ export function createDemoService({ snapshot, save } = {}) {
         subagents: s.subagents.map((run) => ({ ...run, created_at: s.events.find((event) =>
           event.type === 'subagent_started' && event.payload.run_id === run.task.id)?.created_at })),
         agents_document: documentFixture, context: prepareContext(s),
-        demo: { note: s.note, rollback: s.rollback } });
+        demo: { note: s.note, rollback: s.rollback }, operations: projectOperations({ session: s.row, messages: s.messages,
+          tool_calls: s.tool_calls, approvals: s.approvals, events: s.events, checkpoints: s.checkpoints, subagents: s.subagents }) });
+    },
+    async searchSessions({ query = '', scope = 'workspace', session_id = null } = {}) {
+      const ids = scope === 'session' ? [session_id] : [...sessions.keys()];
+      const rows = [];
+      for (const id of ids.filter(Boolean)) {
+        const snapshot = await this.getSession(id);
+        const term = String(query).trim().toLocaleLowerCase();
+        if (scope === 'workspace' && term && `${snapshot.session.title} ${snapshot.session.id}`.toLocaleLowerCase().includes(term)) {
+          rows.push({ type: 'session', session_id: id, id, created_at: snapshot.session.updated_at,
+            label: snapshot.session.title ?? id, anchor: null });
+        }
+        rows.push(...searchSnapshot(snapshot, query, scope));
+      }
+      return structuredClone(rows.sort((a, b) => b.created_at - a.created_at));
     },
     subscribe(id, listener) {
       session(id);
