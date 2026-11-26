@@ -27,6 +27,14 @@ function report(message = '') {
 
 function announced(message) { $('status').textContent = message; }
 
+function sortToolsByName(tools) {
+  return tools.map((tool, index) => ({ tool, index })).sort((a, b) => {
+    const left = a.tool.schema.function.name;
+    const right = b.tool.schema.function.name;
+    return left < right ? -1 : left > right ? 1 : a.index - b.index;
+  }).map(({ tool }) => tool);
+}
+
 function initChrome() {
   document.body.dataset.mode = 'web';
   mode.textContent = 'Web 模式';
@@ -135,9 +143,10 @@ function initTools(tools) {
   const columns = page.querySelector('thead tr');
   columns.deleteCell(2);
   const input = $('tool-search');
+  const sortedTools = sortToolsByName(tools);
   const render = () => {
     const term = input.value.trim().toLowerCase();
-    table('tool-list', tools.filter(({ schema: { function: { name, description } } }) =>
+    table('tool-list', sortedTools.filter(({ schema: { function: { name, description } } }) =>
       `${name} ${description ?? ''}`.toLowerCase().includes(term))
       .map(({ schema: { function: { name, description, parameters } }, enabled }) => [name, description ?? '—',
         el('span', { class: 'badge' }, enabled ? '已启用 · 只读' : '未启用'),

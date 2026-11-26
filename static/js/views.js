@@ -335,9 +335,14 @@ function tasks(s, ui) {
 }
 
 function tools(s, ui) {
+  const sortedTools = ui.tools.map((tool, index) => ({ tool, index })).sort((a, b) => {
+    const left = a.tool.function.name;
+    const right = b.tool.function.name;
+    return left < right ? -1 : left > right ? 1 : a.index - b.index;
+  }).map(({ tool }) => tool.function);
   const render = (value) => {
     const term = value.trim().toLowerCase();
-    table('tool-list', ui.tools.map((t) => t.function).filter((t) => `${t.name} ${t.description}`.toLowerCase().includes(term))
+    table('tool-list', sortedTools.filter((t) => `${t.name} ${t.description}`.toLowerCase().includes(term))
       .map((t) => [identity('✣', t.name), t.description, t.name === 'demo_note' ? el('span', { class: 'badge pending' }, '需要审批') : '不执行',
         badge(t.name === 'demo_note' ? '模拟' : '只读目录'), disclose('参数 Schema', t.parameters)]),
     '没有匹配的工具。');
