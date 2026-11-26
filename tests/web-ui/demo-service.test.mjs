@@ -20,6 +20,22 @@ test('operation projection and two-level search preserve session boundaries and 
   assert.ok(current.every((row) => row.session_id === first.id));
 });
 
+test('approval projection preserves expired and cancelled terminal states', () => {
+  const snapshot = {
+    session: { id: 'session-queue' }, messages: [], tool_calls: [], checkpoints: [], subagents: [],
+    events: [{ type: 'approval_cancelled', payload: { approval_id: 'approval-cancelled' }, created_at: 3 }],
+    audit: [{ action: 'approval_expired', detail: { approval_id: 'approval-expired' } }],
+    approvals: [
+      { id: 'approval-expired', call_id: 'call-expired', tool_name: 'demo_note', created_at: 1 },
+      { id: 'approval-cancelled', call_id: 'call-cancelled', tool_name: 'demo_note', created_at: 2 },
+    ],
+  };
+  const operations = projectOperations(snapshot);
+  const approvals = operations.filter(({ approval }) => approval);
+  assert.deepEqual(approvals.map(({ approval }) => approval.status).sort(), ['cancelled', 'expired']);
+  assert.deepEqual(approvals.map(({ status }) => status).sort(), ['cancelled', 'expired']);
+});
+
 test('demo workspace owns its sessions; subagent creation comes from its own start event', async () => {
   const service = createDemoService();
   const [workspace] = await service.listWorkspaces();

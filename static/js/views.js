@@ -17,8 +17,8 @@ const meta = (text) => el('p', { class: 'meta' }, text);
 const notice = (text) => el('p', { class: 'notice' }, text);
 const labels = {
   idle: '空闲', open: '未完成', waiting_approval: '等待审批', completed: '已完成', failed: '失败', abandoned: '已放弃',
-  pending: '待决定', awaiting_approval: '等待审批', approved: '已批准', denied: '已拒绝', dispatched: '已派发',
-  unknown: '未知', success: '成功', cancelled: '已取消', running: '运行中',
+  pending: '待决定', awaiting_approval: '等待审批', approved: '已批准', denied: '已拒绝', expired: '已过期',
+  dispatched: '已派发', unknown: '未知', success: '成功', cancelled: '已取消', running: '运行中',
 };
 const badge = (value) => el('span', { class: `badge ${Object.hasOwn(labels, value) ? value : ''}` },
   Object.hasOwn(labels, value) ? labels[value] : value);
@@ -174,14 +174,14 @@ function approvals(s, ui) {
   const render = () => {
     const visible = scoped(ui, rows, (a) => a.session_id)
     .filter((a) => {
-      const status = a.status ?? a.decision ?? 'pending';
+      const status = a.status ?? a.decision ?? a.operation.approval?.status ?? 'pending';
       const search = `${a.tool_name ?? ''} ${a.description ?? ''} ${a.id} ${a.call_id} ${a.session_id} ${a.operation.id} ${status}`.toLowerCase();
       return (!ui.filters.approval || status === ui.filters.approval) &&
         (!ui.filters.approvalOperation || String(a.operation.id).toLowerCase().includes(ui.filters.approvalOperation.toLowerCase())) &&
         (!ui.filters.approvalSearch || search.includes(ui.filters.approvalSearch.toLowerCase()));
     })
     .map((a) => {
-      const status = a.status ?? a.decision ?? 'pending';
+       const status = a.status ?? a.decision ?? a.operation.approval?.status ?? 'pending';
       const operation = el('a', { href: operationLink({ ...a, status }), class: 'button' },
         status === 'pending' ? '打开审批' : '查看操作');
       return taskItem(ui, a.session_id, a.created_at, rowHead(a.tool_name ?? a.operation.label, badge(status)),

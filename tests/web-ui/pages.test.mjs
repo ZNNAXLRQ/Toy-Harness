@@ -53,3 +53,12 @@ test('session homepage exposes the current operation projection and scoped links
   assert.match(js, /searchParams\.set\('session', operation\.session_id\)/);
   assert.match(js, /searchParams\.set\('operation', operation\.id\)/);
 });
+
+test('approval queue exposes all unified terminal states', async () => {
+  const html = await readFile(new URL('html/approvals.html', root), 'utf8');
+  const js = await readFile(new URL('js/views.js', root), 'utf8');
+  assert.match(html, /<option value="expired">已过期<\/option>/);
+  assert.match(html, /<option value="cancelled">已取消<\/option>/);
+  assert.match(js, /expired: '已过期'/);
+  assert.match(js, /cancelled: '已取消'/);
+});

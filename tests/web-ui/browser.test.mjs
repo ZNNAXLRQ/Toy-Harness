@@ -295,7 +295,17 @@ test('browser: workspace history, task ownership, settings keyboard, responsive 
   await filter('#operation-scope', 'current', 'change');
   assert.ok(await main.evaluate('document.querySelectorAll("#operation-list > article").length > 0'));
   await filter('#operation-search', '不会匹配的操作');
-  assert.match(await main.text('#operation-list'), /没有符合筛选条件/);
+  await until(() => main.evaluate('document.querySelectorAll("#operation-list > article[data-operation-id]").length === 0'), 'operation queue filter');
+
+  await main.open('index');
+  const operationLink = await main.evaluate('document.querySelector("#operation-stream [data-operation-id] a").href');
+  assert.match(operationLink, /(?:tasks|approvals)\.html\?session=[^&]+&operation=[^#]+/);
+  await main.evaluate('document.querySelector("#operation-stream [data-operation-id] a").click()');
+  await until(() => main.evaluate('location.pathname.endsWith("/tasks.html") || location.pathname.endsWith("/approvals.html")'), 'operation link navigation');
+  await main.ready(new URL(await main.evaluate('location.href')).pathname.endsWith('/tasks.html') ? 'tasks' : 'approvals');
+  assert.ok(await main.evaluate('new URLSearchParams(location.search).has("session")'));
+  assert.ok(await main.evaluate('new URLSearchParams(location.search).has("operation")'));
+  await main.open('index');
 
   const [first, selected, interrupted] = await main.evaluate('[...document.querySelector("#session-select").options].map(o => o.value)');
   const key = (key, code, windowsVirtualKeyCode) => main.run('Input.dispatchKeyEvent', { type: 'rawKeyDown', key, code, windowsVirtualKeyCode });
@@ -315,7 +325,7 @@ test('browser: workspace history, task ownership, settings keyboard, responsive 
   assert.match(await main.text('#session-list'), /中断恢复示例/);
   assert.doesNotMatch(await main.text('#session-list'), /便笺更新/);
   await filter('#session-search', 'not found');
-  assert.match(await main.text('#session-list'), /没有符合/);
+  assert.equal(await main.evaluate('document.querySelectorAll("#session-search-results .search-result").length'), 0);
   await main.go('tools');
   await filter('#tool-search', 'demo_note');
   assert.equal(await main.evaluate('document.querySelectorAll("#tool-list > tr").length'), 1);

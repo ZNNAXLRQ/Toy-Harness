@@ -60,6 +60,22 @@ export function projectOperation(snapshot, source, kind, status, label, created_
     label, created_at: created_at ?? source?.created_at ?? 0, detail: detail ?? source };
 }
 
+function approvalStatus(snapshot, approval) {
+  if (approval?.status) return approval.status;
+  if (approval?.decision) return approval.decision;
+  const approvalId = approval?.id;
+  const detail = (entry) => typeof entry?.detail === 'string' ? (() => {
+    try { return JSON.parse(entry.detail); } catch { return null; }
+  })() : entry?.detail;
+  const expired = (snapshot?.audit ?? []).some((entry) => entry.action === 'approval_expired' &&
+    detail(entry)?.approval_id === approvalId);
+  if (expired) return 'expired';
+  const cancelled = (snapshot?.events ?? []).some((event) =>
+    ['approval_cancelled', 'approval_canceled'].includes(event.type) &&
+    (event.payload?.approval_id === approvalId || event.payload?.id === approvalId));
+  return cancelled ? 'cancelled' : 'pending';
+}
+
 export function projectOperations(snapshot) {
   const operations = new Map();
   const aliases = new Map();
@@ -101,10 +117,12 @@ export function projectOperations(snapshot) {
     row.status = call.status;
   }
   for (const approval of snapshot?.approvals ?? []) {
-    const row = ensure(resolve(approval.call_id) ?? approval.call_id, approval, 'approval', approval.decision ?? 'pending', approval.tool_name, approval.created_at, approval);
-    attach(row, 'approvals', approval, approval.call_id);
+    const status = approvalStatus(snapshot, approval);
+    const row = ensure(resolve(approval.call_id) ?? approval.call_id, approval, 'approval', status, approval.tool_name, approval.created_at, approval);
+    attach(row, 'approvals', { ...approval, status }, approval.call_id);
     row.approval = approval;
-    row.status = approval.decision ?? row.status;
+    row.approval = { ...approval, status };
+    row.status = status;
     row.label = row.label ?? approval.tool_name;
   }
   for (const point of snapshot?.checkpoints ?? []) {
@@ -136,7 +154,7 @@ export function projectOperations(snapshot) {
     if (event.payload?.status) row.status = event.payload.status;
   }
   return [...operations.values()].map((row) => {
-    if (row.approval?.decision == null && row.approvals.length) row.status = 'pending_approval';
+    if (row.approval && row.approval.status === 'pending' && row.approvals.length) row.status = 'pending_approval';
     row.events.sort((a, b) => a.created_at - b.created_at);
     return row;
   }).sort((a, b) => (b.created_at - a.created_at) || String(b.id).localeCompare(String(a.id)));
