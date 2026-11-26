@@ -50,6 +50,42 @@ function prepareContext({ prefix, messages, tool_calls }) {
   return { prefix, messages: recent, estimated_tokens, trimmed_messages: start, summarized: false };
 }
 
+// A stable read model shared by queues, session details and search.  The demo
+// store intentionally keeps the source records separate, while the UI only
+// needs one operation timeline.
+export function projectOperation(snapshot, source, kind, status, label, created_at, detail = null) {
+  const session = snapshot?.session ?? source?.session_id ?? source?.parent_session_id ?? null;
+  const session_id = typeof session === 'string' ? session : session?.id;
+  return { id: source?.id ?? source?.task?.id ?? `${kind}-${created_at}`, session_id, kind, status,
+    label, created_at: created_at ?? source?.created_at ?? 0, detail: detail ?? source };
+}
+
+export function projectOperations(snapshot) {
+  const rows = [];
+  for (const event of snapshot?.events ?? []) rows.push(projectOperation(snapshot, event, 'event', event.type, event.type, event.created_at, event.payload));
+  for (const approval of snapshot?.approvals ?? []) rows.push(projectOperation(snapshot, approval, 'approval', approval.decision ?? 'pending', approval.tool_name, approval.created_at));
+  for (const call of snapshot?.tool_calls ?? []) rows.push(projectOperation(snapshot, call, 'tool', call.status, call.tool_name, call.created_at));
+  for (const point of snapshot?.checkpoints ?? []) rows.push(projectOperation(snapshot, point, 'checkpoint', 'created', point.description ?? point.id, point.created_at));
+  for (const run of snapshot?.subagents ?? []) rows.push(projectOperation(snapshot, run.task, 'subagent', run.result?.status ?? 'running', run.task.prompt, run.created_at, run.result));
+  return rows.sort((a, b) => (b.created_at - a.created_at) || String(b.id).localeCompare(String(a.id)));
+}
+
+export function searchSnapshot(snapshot, query = '', scope = 'session') {
+  const term = String(query).trim().toLocaleLowerCase();
+  if (!term) return [];
+  const matches = [];
+  const haystack = (value) => JSON.stringify(value ?? '').toLocaleLowerCase().includes(term);
+  if (scope === 'session') {
+    for (const message of snapshot?.messages ?? []) if (haystack(message)) matches.push({ type: 'message', session_id: snapshot.session.id,
+      id: message.id, anchor: `message-${message.id}`, created_at: message.created_at, label: message.content ?? '' });
+    for (const event of snapshot?.events ?? []) if (haystack(event)) matches.push({ type: 'event', session_id: snapshot.session.id,
+      id: event.type, created_at: event.created_at, label: event.type });
+  } else {
+    for (const operation of projectOperations(snapshot)) if (haystack(operation)) matches.push({ type: 'operation', ...operation });
+  }
+  return matches.sort((a, b) => b.created_at - a.created_at);
+}
+
 export function createDemoService({ snapshot, save } = {}) {
   const sessions = new Map(snapshot?.sessions.map((state) => [
     state.row.id, { ...state, compensated: new Set(state.compensated) },
@@ -270,7 +306,22 @@ export function createDemoService({ snapshot, save } = {}) {
         subagents: s.subagents.map((run) => ({ ...run, created_at: s.events.find((event) =>
           event.type === 'subagent_started' && event.payload.run_id === run.task.id)?.created_at })),
         agents_document: documentFixture, context: prepareContext(s),
-        demo: { note: s.note, rollback: s.rollback } });
+        demo: { note: s.note, rollback: s.rollback }, operations: projectOperations({ session: s.row, messages: s.messages,
+          tool_calls: s.tool_calls, approvals: s.approvals, events: s.events, checkpoints: s.checkpoints, subagents: s.subagents }) });
+    },
+    async searchSessions({ query = '', scope = 'workspace', session_id = null } = {}) {
+      const ids = scope === 'session' ? [session_id] : [...sessions.keys()];
+      const rows = [];
+      for (const id of ids.filter(Boolean)) {
+        const snapshot = await this.getSession(id);
+        const term = String(query).trim().toLocaleLowerCase();
+        if (scope === 'workspace' && term && `${snapshot.session.title} ${snapshot.session.id}`.toLocaleLowerCase().includes(term)) {
+          rows.push({ type: 'session', session_id: id, id, created_at: snapshot.session.updated_at,
+            label: snapshot.session.title ?? id, anchor: null });
+        }
+        rows.push(...searchSnapshot(snapshot, query, scope));
+      }
+      return structuredClone(rows.sort((a, b) => b.created_at - a.created_at));
     },
     subscribe(id, listener) {
       session(id);

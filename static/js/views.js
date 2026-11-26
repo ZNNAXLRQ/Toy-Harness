@@ -88,7 +88,9 @@ function chat(s, ui) {
   fill('session-status', badge(s.session.status));
   $('chat-session').textContent = `会话 · ${s.session.title ?? s.session.id}`;
   const roles = { user: '你', assistant: '助手', tool: '工具观察', summary: '摘要', system: '系统' };
+  const messageQuery = new URLSearchParams(location.search).get('message');
   list('chat-stream', s.messages.map((m, i) => el('article', {
+    id: `message-${m.id}`,
     class: `message ${Object.hasOwn(roles, m.role) ? m.role : ''}${i === s.messages.length - 1 && s.session.status === 'completed' ? ' update' : ''}`,
   }, identity(m.role === 'user' ? 'U' : 'A', roles[m.role] ?? m.role,
     `#${m.seq} · ${time(m.created_at)}`), el('p', { class: 'message-text' }, m.content ?? '（无文本内容）'),
@@ -96,6 +98,16 @@ function chat(s, ui) {
   const next = recovery(s, ui);
   $('recovery').hidden = !next;
   fill('recovery-action', next);
+  const conversationSearch = $('conversation-search');
+  const conversationResults = $('conversation-results');
+  const renderConversationSearch = async () => {
+    const term = conversationSearch?.value.trim() ?? '';
+    if (!term) { conversationResults?.replaceChildren(); return; }
+    const results = await ui.search(term, 'session');
+    conversationResults?.replaceChildren(el('span', {}, `${results.length} 个匹配`));
+  };
+  if (conversationSearch) conversationSearch.oninput = renderConversationSearch;
+  if (messageQuery) queueMicrotask(() => document.getElementById(`message-${messageQuery}`)?.scrollIntoView({ block: 'center' }));
   const render = (type) => list('event-stream', [...s.events].reverse().filter((e) => !type || e.type === type).map((event) =>
     el('article', { class: 'event', 'data-event': event.type }, rowHead(eventTypes[event.type] ?? event.type, meta(`#${event.seq} · ${time(event.created_at)}`)),
       disclose(`载荷 · ${event.type}`, event.payload))), '没有符合筛选条件的事件。');
@@ -135,6 +147,16 @@ function sessions(s, ui) {
     [['', '全部状态'], ...['idle', 'open', 'waiting_approval', 'completed', 'failed', 'abandoned'].map((key) => [key, labels[key]])]);
   render();
   $('new-session-form').onsubmit = (e) => { e.preventDefault(); ui.createSession($('new-session').value); };
+  const searchInput = $('session-search');
+  const searchScope = $('session-search-scope');
+  const renderSearch = async () => {
+    const term = searchInput.value.trim();
+    if (!term) { $('conversation-results')?.replaceChildren(); return; }
+    const results = await ui.search(term, searchScope.value);
+    $('conversation-results')?.replaceChildren(el('span', {}, `${results.length} 个匹配`));
+  };
+  searchInput.oninput = () => { ui.filters.sessionSearch = searchInput.value; renderSearch(); };
+  searchScope.onchange = renderSearch;
   fill('session-summary', ...pairs([['会话 ID', s.session.id], ['消息数', s.messages.length],
     ['创建时间', time(s.session.created_at)], ['状态', badge(s.session.status)]]));
   fill('recovery-action', recovery(s, ui) ?? empty('当前没有待恢复的轮次。'));

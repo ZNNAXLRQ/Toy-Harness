@@ -1,8 +1,24 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createDemoService } from '../../static/js/demo-service.js';
+import { projectOperations } from '../../static/js/demo-service.js';
 
 const pending = (snapshot) => snapshot.approvals.find((row) => row.decision == null);
+
+test('operation projection and two-level search preserve session boundaries and message anchors', async () => {
+  const service = createDemoService();
+  const [first, second] = await service.listSessions();
+  const firstSnapshot = await service.getSession(first.id);
+  const operations = projectOperations(firstSnapshot);
+  assert.ok(operations.some((row) => row.kind === 'event'));
+  assert.ok(operations.every((row) => row.session_id === first.id));
+  const workspace = await service.searchSessions({ query: '便笺', scope: 'workspace' });
+  assert.ok(workspace.some((row) => row.session_id === second.id));
+  assert.ok(workspace.every((row) => row.session_id));
+  const current = await service.searchSessions({ query: '工作区', scope: 'session', session_id: first.id });
+  assert.ok(current.some((row) => row.type === 'message' && row.anchor.startsWith('message-')));
+  assert.ok(current.every((row) => row.session_id === first.id));
+});
 
 test('demo workspace owns its sessions; subagent creation comes from its own start event', async () => {
   const service = createDemoService();

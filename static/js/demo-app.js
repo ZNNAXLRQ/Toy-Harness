@@ -155,6 +155,7 @@ async function refresh(options = {}) {
     const before = capturePage();
     const ui = {
       sessions: sessionRows, snapshots, sessionId: id, chatLink, tools: toolRows, audit: auditRows, settings,
+      search: (query, scope) => service.searchSessions({ query, scope, session_id: id }),
       filters, draftText: drafts.get(id) ?? '',
       draft: (value) => drafts.set(id, value),
       send: (content, demoWrite) => perform(() => service.send(id, content, { demoWrite }), {
