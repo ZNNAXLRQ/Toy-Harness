@@ -241,20 +241,26 @@ function tasks(s, ui) {
   const input = $('operation-search');
   const render = () => {
     const term = input.value.trim().toLowerCase();
-    const rows = scoped(ui, ui.snapshots.flatMap((snapshot) => snapshot.operations.map((operation) => ({ ...operation, snapshot }))),
+    const rows = scoped(ui, ui.snapshots.flatMap((snapshot) => (snapshot.operations ?? []).map((operation) => ({ ...operation, snapshot }))),
       (operation) => operation.session_id)
       .filter((operation) => (!ui.filters.operationStatus || operation.status === ui.filters.operationStatus) &&
         (!ui.filters.operationApproval || (operation.approval?.decision ?? 'pending') === ui.filters.operationApproval) &&
-        `${operation.label} ${operation.kind} ${operation.status} ${operation.session_id} ${sessionName(ui, operation.session_id)} ${operation.progress ?? ''}`.toLowerCase().includes(term));
-    list('operation-list', rows.map((operation) => taskItem(ui, operation.session_id, operation.created_at,
+        `${operation.label} ${operation.kind} ${operation.status} ${operation.session_id} ${sessionName(ui, operation.session_id)} ${operation.progress ?? ''} ${operation.subagent?.result?.status ?? operation.subagent?.status ?? ''}`.toLowerCase().includes(term));
+    list('operation-list', rows.map((operation) => el('article', {
+      class: 'item stack', 'data-session-id': operation.session_id, 'data-operation-id': operation.id,
+      'data-created-at': operation.created_at,
+    },
+      meta(ownerLink(ui, operation.session_id)),
       rowHead(operation.label, badge(operation.status)),
       el('div', { class: 'operation-grid' },
         el('span', {}, `类型：${operation.kind}`),
+        el('span', {}, `事件：${operation.events?.length ?? 0}`),
         el('span', {}, `审批：${operation.approval ? (operation.approval.decision ?? 'pending') : '无'}`),
-        el('span', {}, `进度：${operation.progress ?? (operation.events.length ? `${operation.events.length} 个事件` : '—')}`),
+        el('span', {}, `进度：${operation.progress ?? '—'}`),
+        el('span', {}, `子代理：${operation.subagent?.result?.status ?? operation.subagent?.status ?? '无'}`),
         el('time', { datetime: new Date(operation.created_at * 1000).toISOString() }, time(operation.created_at))),
       actions(el('a', { href: ui.chatLink(operation.session_id), class: 'button' }, '打开会话'))),
-      '没有符合筛选条件的操作。');
+      '没有符合筛选条件的操作。'));
   };
   input.value = ui.filters.operationSearch;
   input.oninput = () => { ui.filters.operationSearch = input.value; render(); };

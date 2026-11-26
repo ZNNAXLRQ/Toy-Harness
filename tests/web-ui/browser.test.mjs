@@ -289,6 +289,14 @@ test('browser: workspace history, task ownership, settings keyboard, responsive 
     const field = document.querySelector(${JSON.stringify(selector)});
     field.value = ${JSON.stringify(value)}; field.dispatchEvent(new Event(${JSON.stringify(event)}));
   }`);
+  await main.open('tasks');
+  assert.ok(await main.evaluate('document.querySelectorAll("#operation-list > article[data-operation-id]").length > 0'));
+  assert.match(await main.text('#operation-list'), /事件：|审批：|进度：|子代理：/);
+  await filter('#operation-scope', 'current', 'change');
+  assert.ok(await main.evaluate('document.querySelectorAll("#operation-list > article").length > 0'));
+  await filter('#operation-search', '不会匹配的操作');
+  assert.match(await main.text('#operation-list'), /没有符合筛选条件/);
+
   const [first, selected, interrupted] = await main.evaluate('[...document.querySelector("#session-select").options].map(o => o.value)');
   const key = (key, code, windowsVirtualKeyCode) => main.run('Input.dispatchKeyEvent', { type: 'rawKeyDown', key, code, windowsVirtualKeyCode });
   await main.go('tools');
