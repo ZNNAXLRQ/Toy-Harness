@@ -4,6 +4,7 @@ const errors = new Map([
   ['tool_denied', '工具被服务端拒绝，本轮已结束。'],
   ['run_failed', 'Agent 未能完成本轮。'],
   ['internal_error', 'Web 服务内部错误。'],
+  ['not_connected', '该 Web 能力尚未接入。'],
 ]);
 
 const object = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -44,6 +45,20 @@ export function createWebService(fetcher = globalThis.fetch.bind(globalThis)) {
       if (!Array.isArray(data.tools) || !data.tools.every((tool) => typeof tool?.enabled === 'boolean' &&
           typeof tool.schema?.function?.name === 'string' && object(tool.schema.function.parameters))) throw invalid();
       return data.tools;
+    },
+    async listSessions() {
+      const { data } = await request('/api/sessions');
+      return data.sessions;
+    },
+    async searchSessions({ query = '', scope = 'workspace', session_id = null } = {}) {
+      const params = new URLSearchParams({ query, scope });
+      if (session_id) params.set('session_id', session_id);
+      const { data } = await request(`/api/sessions/search?${params}`);
+      return data.results;
+    },
+    async getSession(session_id) {
+      const { data } = await request(`/api/sessions/${encodeURIComponent(session_id)}`);
+      return data;
     },
     async run(prompt) {
       const { data: { result, events }, error } = await request('/api/runs', { prompt });

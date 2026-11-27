@@ -25,15 +25,19 @@
       <button type="button" id="retry" hidden>重试</button>
       <div id="page" data-page="approvals" aria-busy="true" hidden>
         <section class="card panel" aria-labelledby="queue-title">
-          <h2 id="queue-title">会话审批</h2>
+          <h2 id="queue-title">全部审批</h2>
           <div class="filters">
-            <label class="field">会话范围<select id="approval-scope"><option value="all">全部会话</option><option value="current">当前会话</option></select></label>
-            <label class="field" for="approval-filter">决定
+            <label class="field grow" for="approval-search">搜索审批<input id="approval-search" type="search" placeholder="搜索工具、会话、操作或状态"></label>
+            <label class="field" for="approval-scope">会话范围<select id="approval-scope"><option value="all">全部会话</option><option value="current">当前会话</option></select></label>
+            <label class="field" for="approval-filter">审批状态
             <select id="approval-filter">
-              <option value="">全部记录</option><option value="pending">待决定</option>
+              <option value="">全部状态</option><option value="pending">待决定</option>
               <option value="approved">已批准</option><option value="denied">已拒绝</option>
+              <option value="expired">已过期</option><option value="cancelled">已取消</option>
             </select>
-          </label></div>
+            </label>
+            <label class="field" for="approval-operation">操作 ID<input id="approval-operation" type="search" placeholder="筛选操作 ID"></label>
+          </div>
           <div id="approval-list" class="stack"></div>
         </section>
       </div>

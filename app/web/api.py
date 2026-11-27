@@ -74,6 +74,31 @@ def create_app(workspace, *, offline=False, fake_provider_factory=None):
     def tools():
         return {"tools": runtime.directory()}
 
+    @app.get("/api/sessions")
+    def sessions():
+        status, result = runtime.unavailable("sessions")
+        return JSONResponse(result, status_code=status)
+
+    @app.get("/api/sessions/search")
+    def search_sessions():
+        status, result = runtime.unavailable("session_search")
+        return JSONResponse(result, status_code=status)
+
+    @app.get("/api/sessions/{session_id}")
+    def session(session_id: str):
+        status, result = runtime.unavailable("sessions")
+        return JSONResponse(result, status_code=status)
+
+    @app.get("/api/sessions/{session_id}/{resource}")
+    def session_resource(session_id: str, resource: str):
+        capabilities = {
+            "messages": "session_messages",
+            "tool-calls": "session_tool_calls",
+            "approvals": "session_approvals",
+        }
+        status, result = runtime.unavailable(capabilities.get(resource, "sessions"))
+        return JSONResponse(result, status_code=status)
+
     @app.post("/api/runs")
     def run(body: RunRequest):
         # A synchronous route runs the blocking Provider and Agent in a worker thread.

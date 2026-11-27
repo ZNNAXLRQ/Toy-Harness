@@ -62,6 +62,9 @@ summary + pre { margin-top: 5px; }
 #page > .grid, #page > .card { flex: 1; }
 footer { margin: -10px 7px 3px; color: var(--muted); font-size: 11px; }
 .grid { display: grid; gap: 15px; }
+.search-results { display: grid; gap: 6px; margin: 8px 0 12px; }
+.search-result { display: grid; gap: 2px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 10px; background: var(--subtle); text-decoration: none; }
+.search-result:hover { background: var(--neutral); }
 .equal { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .panel, .chat-panel { padding: 14px 20px 20px; }
 .section-head, .row-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; flex-wrap: wrap; }

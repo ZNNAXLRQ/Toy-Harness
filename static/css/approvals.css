@@ -78,7 +78,8 @@ h2 + .meta, .section-head h2 + .meta { margin-top: 4px; }
 .badge.running, .badge.dispatched { background: var(--info); color: #345779; }
 .badge.success, .badge.completed, .badge.approved { background: var(--good); color: #20634e; }
 .badge.pending, .badge.waiting_approval, .badge.awaiting_approval, .badge.open { background: var(--warn); color: #794a12; }
-.badge.failed, .badge.denied, .badge.unknown { background: var(--risk); color: #8a343c; }
+.badge.failed, .badge.denied, .badge.expired, .badge.unknown { background: var(--risk); color: #8a343c; }
+.badge.cancelled { background: var(--neutral); color: var(--muted); }
 .actions, .filters { display: flex; align-items: end; flex-wrap: wrap; gap: 8px; }
 .filters { margin: 9px 0 12px; }
 .field { display: grid; gap: 5px; min-width: 0; font-size: 12px; }

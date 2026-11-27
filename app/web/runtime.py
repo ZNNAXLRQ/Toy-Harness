@@ -62,6 +62,9 @@ class ProviderUnavailable(Exception):
     pass
 
 
+NOT_CONNECTED = "not_connected"
+
+
 @contextmanager
 def configured_provider():
     try:
@@ -103,6 +106,11 @@ class Runtime:
     def directory(self):
         return [{"schema": schema, "enabled": schema["function"]["name"] in READ_TOOLS}
                 for schema in self.tools.registry.schemas]
+
+    @staticmethod
+    def unavailable(capability):
+        """Return the stable response for read models not wired to Web yet."""
+        return 501, {"error": NOT_CONNECTED, "capability": capability}
 
     def run(self, prompt):
         sink = MemoryEventSink()

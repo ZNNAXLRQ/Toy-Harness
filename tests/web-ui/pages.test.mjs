@@ -3,7 +3,7 @@ import { readFile, readdir } from 'node:fs/promises';
 import test from 'node:test';
 
 const root = new URL('../../static/', import.meta.url);
-const pages = ['index', 'approvals', 'sessions', 'checkpoints', 'subagents', 'tools', 'audit', 'context', 'settings'];
+const pages = ['index', 'approvals', 'sessions', 'checkpoints', 'subagents', 'tasks', 'tools', 'audit', 'context', 'settings'];
 
 test('each HTML document owns one stylesheet and works as a static navigation target', async () => {
   for (const [dir, ext] of [['html', 'html'], ['css', 'css']]) {
@@ -40,4 +40,36 @@ test('one inert sidebar fragment owns the navigation markup and link targets', a
   assert.equal((html.match(/href="settings\.html"/g) ?? []).length, 1);
   assert.match(html, /<\/nav>\s*<a class="sidebar-foot" href="settings\.html"[^>]*>.*<\/a>\s*<\/aside>/);
   assert.doesNotMatch(css, /@import\b|url\s*\(/i);
+});
+
+test('session homepage exposes the current operation projection and scoped links', async () => {
+  const html = await readFile(new URL('html/index.html', root), 'utf8');
+  const js = await readFile(new URL('js/views.js', root), 'utf8');
+  assert.match(html, /id="operation-search"/);
+  assert.match(html, /id="operation-stream"/);
+  assert.match(js, /s\.operations/);
+  assert.match(js, /approvals\.html/);
+  assert.match(js, /tasks\.html/);
+  assert.match(js, /searchParams\.set\('session', operation\.session_id\)/);
+  assert.match(js, /searchParams\.set\('operation', operation\.id\)/);
+});
+
+test('approval queue exposes all unified terminal states', async () => {
+  const html = await readFile(new URL('html/approvals.html', root), 'utf8');
+  const js = await readFile(new URL('js/views.js', root), 'utf8');
+  assert.match(html, /<option value="expired">已过期<\/option>/);
+  assert.match(html, /<option value="cancelled">已取消<\/option>/);
+  assert.match(js, /expired: '已过期'/);
+  assert.match(js, /cancelled: '已取消'/);
+});
+
+test('tool directories sort default and filtered results by name stably', async () => {
+  const webApp = await readFile(new URL('js/web-app.js', root), 'utf8');
+  const views = await readFile(new URL('js/views.js', root), 'utf8');
+  assert.match(webApp, /const sortedTools = sortToolsByName\(tools\);/);
+  assert.match(webApp, /sortedTools\.filter\(/);
+  assert.match(views, /const sortedTools = ui\.tools\.map\(\(tool, index\) =>/);
+  assert.match(views, /sortedTools\.filter\(/);
+  assert.match(webApp, /a\.index - b\.index/);
+  assert.match(views, /a\.index - b\.index/);
 });

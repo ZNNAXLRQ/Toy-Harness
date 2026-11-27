@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
+import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, open, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -31,8 +32,11 @@ async function offlineServer(t) {
   await writeFile(join(workspace, 'hello.txt'), 'hello Web UI');
   const repo = fileURLToPath(new URL('../../', import.meta.url));
   const python = process.platform === 'win32' ? ['Scripts', 'python.exe'] : ['bin', 'python'];
+  const venvPython = join(repo, '.venv', ...python);
+  const command = existsSync(venvPython) ? venvPython : 'uv';
+  const commandArgs = existsSync(venvPython) ? ['-m'] : ['run', 'python', '-m'];
   const log = await open(logPath, 'w');
-  const server = spawn(join(repo, '.venv', ...python), ['-m', 'app.web', '--workspace', workspace,
+  const server = spawn(command, [...commandArgs, 'app.web', '--workspace', workspace,
     '--offline', '--port', String(port)], { cwd: repo, stdio: ['ignore', log.fd, log.fd] });
   let launchError;
   server.once('error', (error) => { launchError = error; });
@@ -56,7 +60,7 @@ async function offlineServer(t) {
       if (launchError) throw launchError;
       if (server.exitCode != null) throw new Error(`Web server exited (${server.exitCode})`);
       return (await fetch(`${origin}/api/runtime`).catch(() => null))?.ok;
-    }, 'offline Web startup');
+    }, 'offline Web startup', 600);
   } catch (error) {
     throw new Error(`${error.message}\n${(await readFile(logPath, 'utf8')).trim().split(/\r?\n/).slice(-10).join('\n')}`);
   }
@@ -155,8 +159,8 @@ test('browser: offline Web runs, current-turn events, live directory and isolate
   assert.deepEqual(exceptions, []);
 });
 
-async function until(check, description) {
-  for (let i = 0; i < 100; i++) {
+async function until(check, description, attempts = 100) {
+  for (let i = 0; i < attempts; i++) {
     const value = await check();
     if (value) return value;
     await sleep(50);
@@ -262,7 +266,7 @@ test('browser: workspace history, task ownership, settings keyboard, responsive 
   const main = client(await tab());
   const targets = {
     index: ['#chat-stream', '工作区'], approvals: ['#approval-list', '待决定'], sessions: ['#session-list', '便笺更新'],
-    checkpoints: ['#note', '初始版本'], subagents: ['#subagent-results', '已汇总'], tools: ['#tool-list', 'demo_note'],
+    checkpoints: ['#note', '初始版本'], subagents: ['#subagent-results', '已汇总'], tasks: ['#operation-list', 'demo_note'], tools: ['#tool-list', 'demo_note'],
     audit: ['#audit-list', '创建会话'], context: ['#context-summary', '前缀哈希'], settings: ['#runtime-config', '8080'],
   };
   for (const [page, [selector, expected]] of Object.entries(targets)) {
@@ -289,6 +293,24 @@ test('browser: workspace history, task ownership, settings keyboard, responsive 
     const field = document.querySelector(${JSON.stringify(selector)});
     field.value = ${JSON.stringify(value)}; field.dispatchEvent(new Event(${JSON.stringify(event)}));
   }`);
+  await main.open('tasks');
+  assert.ok(await main.evaluate('document.querySelectorAll("#operation-list > article[data-operation-id]").length > 0'));
+  assert.match(await main.text('#operation-list'), /事件：|审批：|进度：|子代理：/);
+  await filter('#operation-scope', 'current', 'change');
+  assert.ok(await main.evaluate('document.querySelectorAll("#operation-list > article").length > 0'));
+  await filter('#operation-search', '不会匹配的操作');
+  await until(() => main.evaluate('document.querySelectorAll("#operation-list > article[data-operation-id]").length === 0'), 'operation queue filter');
+
+  await main.open('index');
+  const operationLink = await main.evaluate('document.querySelector("#operation-stream [data-operation-id] a").href');
+  assert.match(operationLink, /(?:tasks|approvals)\.html\?session=[^&]+&operation=[^#]+/);
+  await main.evaluate('document.querySelector("#operation-stream [data-operation-id] a").click()');
+  await until(() => main.evaluate('location.pathname.endsWith("/tasks.html") || location.pathname.endsWith("/approvals.html")'), 'operation link navigation');
+  await main.ready(new URL(await main.evaluate('location.href')).pathname.endsWith('/tasks.html') ? 'tasks' : 'approvals');
+  assert.ok(await main.evaluate('new URLSearchParams(location.search).has("session")'));
+  assert.ok(await main.evaluate('new URLSearchParams(location.search).has("operation")'));
+  await main.open('index');
+
   const [first, selected, interrupted] = await main.evaluate('[...document.querySelector("#session-select").options].map(o => o.value)');
   const key = (key, code, windowsVirtualKeyCode) => main.run('Input.dispatchKeyEvent', { type: 'rawKeyDown', key, code, windowsVirtualKeyCode });
   await main.go('tools');
@@ -307,7 +329,7 @@ test('browser: workspace history, task ownership, settings keyboard, responsive 
   assert.match(await main.text('#session-list'), /中断恢复示例/);
   assert.doesNotMatch(await main.text('#session-list'), /便笺更新/);
   await filter('#session-search', 'not found');
-  assert.match(await main.text('#session-list'), /没有符合/);
+  assert.equal(await main.evaluate('document.querySelectorAll("#session-search-results .search-result").length'), 0);
   await main.go('tools');
   await filter('#tool-search', 'demo_note');
   assert.equal(await main.evaluate('document.querySelectorAll("#tool-list > tr").length'), 1);

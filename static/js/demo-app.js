@@ -11,7 +11,8 @@ const dialog = $('dialog');
 const errorBox = $('error');
 const dialogError = $('dialog-error');
 const filters = { event: '', approval: '', tool: '', scope: 'all', audit: '', auditSearch: '',
-  sessionSearch: '', sessionStatus: '', subagent: '' };
+  sessionSearch: '', sessionStatus: '', subagent: '', operationSearch: '', operationStatus: '', operationApproval: '',
+  approvalSearch: '', approvalOperation: '' };
 const drafts = new Map();
 let sessionId;
 let sessionRows = [];
@@ -21,7 +22,7 @@ let refreshTimer;
 let busy = false;
 let returnFocus;
 let sidebar;
-const sessionPages = new Set(['approvals', 'checkpoints', 'subagents']);
+const sessionPages = new Set(['approvals', 'checkpoints', 'subagents', 'tasks']);
 const urlSession = () => new URLSearchParams(location.search).get('session');
 function sessionLink(page, id) {
   const url = new URL(page, location.href);
@@ -155,6 +156,7 @@ async function refresh(options = {}) {
     const before = capturePage();
     const ui = {
       sessions: sessionRows, snapshots, sessionId: id, chatLink, tools: toolRows, audit: auditRows, settings,
+      search: (query, scope) => service.searchSessions({ query, scope, session_id: id }),
       filters, draftText: drafts.get(id) ?? '',
       draft: (value) => drafts.set(id, value),
       send: (content, demoWrite) => perform(() => service.send(id, content, { demoWrite }), {
@@ -175,6 +177,12 @@ async function refresh(options = {}) {
     };
     if (!snapshot && !['tools', 'settings', 'audit'].includes(route)) throw new Error('暂无可查看的会话。');
     views[route](snapshot, ui);
+    if (route === 'approvals' && location.hash === '#review') {
+      const requested = new URLSearchParams(location.search).get('operation');
+      const review = [...page.querySelectorAll('[data-session-id]')].find((row) =>
+        row.textContent.includes(requested ?? '') && row.querySelector('button[data-focus]'))?.querySelector('button[data-focus]');
+      if (review) queueMicrotask(() => review.click());
+    }
     page.hidden = false;
     $('loading').hidden = true;
     restorePage(before, options);
