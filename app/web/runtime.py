@@ -1,13 +1,14 @@
 import os
 from collections.abc import Callable
 from contextlib import contextmanager
+from pathlib import Path
 
 from app.common.api.runtime import LLMProvider
 from app.common.event.runtime import MemoryEventSink
 from app.common.model.runtime import ModelResponse, ToolCall, ToolResult
 from app.common.security import redact
 from app.core.agent import Agent
-from app.core.provider import FakeProvider, OpenAIProvider, create_client
+from app.core.provider import FakeProvider, OpenAIProvider, normalize_base_url
 from app.tools.approval import DenyApproval
 from app.tools.registry import create_builtin_registry
 
@@ -19,16 +20,46 @@ WEB_PROMPT = (
 )
 
 
-def public_text(text):
-    for private in (WEB_PROMPT, os.getenv("BASE_URL")):
+def create_web_client(env_file=None):
+    """Build a per-turn Web client from the settings snapshot.
+
+    Unlike the CLI factory this never loads values into ``os.environ``.  The
+    settings page may therefore be applied on the next Web turn without
+    changing the process-wide CLI/redaction configuration.
+    """
+    from openai import OpenAI
+    from app.web.provider_settings import effective_config
+
+    config = effective_config(env_file or Path(__file__).resolve().parents[2] / ".env")
+    client = OpenAI(
+        api_key=config["api_key"],
+        base_url=normalize_base_url(config["base_url"], append_default=False),
+        timeout=60.0,
+        max_retries=0,
+    )
+    client._harness_model = config["model"]
+    client._harness_api_key = config["api_key"]
+    client._harness_base_url = config["base_url"]
+    return client
+
+
+# Compatibility seam for existing Web tests/integrations.  This is an alias to
+# the one Web factory above, not the CLI factory from app.core.provider.
+create_client = create_web_client
+
+
+def public_text(text, private_values=()):
+    """Return text safe for the Web boundary, including file-only secrets."""
+    for private in (WEB_PROMPT, os.getenv("BASE_URL"), *private_values):
         if private:
             text = text.replace(private, "[REDACTED]")
     return redact(text).encode("utf-8", errors="replace").decode("utf-8")
 
 
 class ReadOnlyTools:
-    def __init__(self, workspace):
+    def __init__(self, workspace, private_values=()):
         self.registry = create_builtin_registry(workspace, approval=DenyApproval())
+        self.private_values = tuple(private_values)
 
     @property
     def schemas(self):
@@ -41,20 +72,20 @@ class ReadOnlyTools:
         try:
             result = self.registry.execute(call_id, name, arguments)
             if result.status != "error":
-                return ToolResult(result.status, public_data(result.data), result.approved)
+                return ToolResult(result.status, public_data(result.data, self.private_values), result.approved)
         except Exception:
             pass
         # Keep registry diagnostics, which can include paths and exceptions, out of the model history too.
         return ToolResult("error", "Read operation failed.")
 
 
-def public_data(data):
+def public_data(data, private_values=()):
     if isinstance(data, str):
-        return public_text(data)
+        return public_text(data, private_values)
     if isinstance(data, dict):
-        return {key: public_data(value) for key, value in data.items()}
+        return {key: public_data(value, private_values) for key, value in data.items()}
     if isinstance(data, list):
-        return [public_data(value) for value in data]
+        return [public_data(value, private_values) for value in data]
     return data
 
 
@@ -66,13 +97,15 @@ NOT_CONNECTED = "not_connected"
 
 
 @contextmanager
-def configured_provider():
+def configured_provider(env_file=None):
     try:
-        client = create_client()
+        client = create_client() if env_file is None else create_client(env_file)
     except Exception:
         raise ProviderUnavailable from None
     with client:
-        yield OpenAIProvider(client)
+        yield (OpenAIProvider(client, getattr(client, "_harness_model", None) or "deepseek-flash"),
+               tuple(value for value in (getattr(client, "_harness_api_key", None),
+                                          getattr(client, "_harness_base_url", None)) if value))
 
 
 def offline_provider():
@@ -96,12 +129,14 @@ def public_events(events, registered_names):
 
 
 class Runtime:
-    def __init__(self, workspace, offline=False, fake_provider_factory: Callable[[], LLMProvider] | None = None):
+    def __init__(self, workspace, offline=False, fake_provider_factory: Callable[[], LLMProvider] | None = None,
+                 provider_env_file=None):
         if fake_provider_factory is not None and not offline:
             raise ValueError("A fake provider factory requires offline mode")
         self.tools = ReadOnlyTools(workspace)
         self.offline = offline
         self.fake_provider_factory = fake_provider_factory or offline_provider
+        self.provider_env_file = provider_env_file
 
     def directory(self):
         return [{"schema": schema, "enabled": schema["function"]["name"] in READ_TOOLS}
@@ -114,12 +149,18 @@ class Runtime:
 
     def run(self, prompt):
         sink = MemoryEventSink()
+        private_values = ()
+        # Use a per-turn tool adapter so file-loaded secrets never become shared
+        # mutable process state when requests run concurrently.
         if self.offline:
-            result = Agent(self.fake_provider_factory(), self.tools, WEB_PROMPT, sink).run_agent(prompt)
+            tools = ReadOnlyTools(self.tools.registry.workspace)
+            result = Agent(self.fake_provider_factory(), tools, WEB_PROMPT, sink).run_agent(prompt)
         else:
-            with configured_provider() as provider:
-                result = Agent(provider, self.tools, WEB_PROMPT, sink).run_agent(prompt)
-        events = public_events(sink.events, self.tools.registry.definitions)
+            with configured_provider(self.provider_env_file) as configured:
+                provider, private_values = configured
+                tools = ReadOnlyTools(self.tools.registry.workspace, private_values)
+                result = Agent(provider, tools, WEB_PROMPT, sink).run_agent(prompt)
+        events = public_events(sink.events, tools.registry.definitions)
         status, error = 200, None
         if not result["success"]:
             if any(event.get("approved") is False for event in events):
@@ -129,7 +170,7 @@ class Runtime:
         return status, {
             "result": {
                 "run_id": result["run_id"], "success": result["success"],
-                "response": public_text(result["response"]) if result["success"] else "",
+                "response": public_text(result["response"], private_values) if result["success"] else "",
                 "tokens": result["tokens"], "tool_calls": result["tool_calls"],
                 "iterations": result["iterations"], "error": error,
             },

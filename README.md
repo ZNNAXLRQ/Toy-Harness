@@ -31,7 +31,7 @@ uv run python -m app.web --workspace "C:\path\to\readable-workspace"
 
 在浏览器打开 `http://127.0.0.1:8080/`；服务会跳转到 `/html/index.html?mode=web`。也可给其他页面地址加 `?mode=web` 直接打开，侧栏导航会保留该参数。不带该参数的静态页面仍为独立演示；Web 服务不可用时页面报错，不切换到演示。
 
-Web 模式已接入聊天、最近一次请求的事件摘要、工具目录和设置页的公开运行能力。每次发送只提交当前问题，模型不会收到前几轮；聊天记录只保留在当前页面内存中，刷新、离开页面或关标签页后不可恢复。审批、会话与恢复、检查点与回滚、子代理、审计日志及上下文页仅保留导航和未接入说明，不展示示例记录或提供模拟操作。设置页不读取或编辑实际模型配置，不显示或接收密钥。
+ Web 模式已接入聊天、最近一次请求的事件摘要、工具目录和设置页的公开运行能力。每次发送只提交当前问题，模型不会收到前几轮；聊天记录只保留在当前页面内存中，刷新、离开页面或关标签页后不可恢复。审批、会话与恢复、检查点与回滚、子代理、审计日志及上下文页仅保留导航和未接入说明，不展示示例记录或提供模拟操作。设置页仅通过同源本机 API 读写固定项目 `.env` 的管理键，不显示或写入密钥到浏览器存储；显式进程变量覆盖时保存不会覆盖进程变量。
 
 - `GET /api/runtime` 返回 Provider 模式及单轮、只读、事件随结果返回的能力；`GET /api/tools` 从实际注册表返回工具 `schema` 和 `enabled`，只有 `read_file`、`list_files` 可执行。
 - `POST /api/runs` 仅接受 `application/json` 和 `{"prompt":"…"}`（去掉首尾空白后 1–8192 字符）；不接受查询参数、工作区覆盖、密钥或模型端点配置。浏览器请求限同源；本机命令行客户端可不发送 `Origin`。
@@ -67,7 +67,7 @@ python -m http.server 8765 --bind 127.0.0.1 --directory static
 | `/html/tools.html` | `ToolRegistry.schemas` 的函数 Schema，只读 |
 | `/html/audit.html` | `AuditService.AuditEntry`，支持按会话范围与动作筛选 |
 | `/html/context.html` | `ContextManager.PreparedContext`、`AgentsMdLoader.AgentsDocument`、`StateStore.TurnState` |
-| `/html/settings.html` | `HarnessSettings` 只读示例，不展示、提交或保存密钥 |
+| `/html/settings.html` | 本机 Provider 管理键与运行环境能力；密钥仅显示存在标识 |
 
 快速体验：审批、检查点、子代理和审计默认显示「全部会话」，按创建时间倒序；切换到「当前会话」只看正在打开的会话。即使打开的是其他会话，也可在审批页审阅「便笺更新」的请求；批准或拒绝只记录决定，之后再点该行的「恢复演示轮次」。检查点页可以选择该会话的「更新便笺前」做模拟回滚，聊天历史仍保留。「中断恢复示例」可在聊天或上下文页直接继续，无需审批。上下文始终跟随当前会话，工具目录则是全局的。
 

@@ -14,7 +14,7 @@
   <div id="sidebar-slot"></div>
   <main id="main" tabindex="-1">
     <header class="masthead">
-      <div><h1 id="page-title" tabindex="-1">设置</h1><p>展示配置字段的示例默认值；不读取本机配置，不接受或保存密钥。</p></div>
+      <div><h1 id="page-title" tabindex="-1">设置</h1><p>管理本机项目的 OpenAI-compatible Provider 连接。</p></div>
       <div class="header-tools"><label class="workspace" for="session-select"><span class="sr-only">当前会话</span><select id="session-select" disabled><option>加载中…</option></select></label><span class="badge mode">示例模式</span><span class="avatar" aria-hidden="true">U</span></div>
     </header>
     <div class="content">
@@ -29,13 +29,13 @@
             <button type="button" id="llm-tab" role="tab" aria-controls="llm-panel" aria-selected="true">模型配置</button>
             <button type="button" id="runtime-tab" role="tab" aria-controls="runtime-panel" aria-selected="false" tabindex="-1">运行环境</button>
           </div>
-          <section class="card panel" id="llm-panel" role="tabpanel" aria-labelledby="llm-tab" tabindex="0"><h2>模型配置</h2><dl id="llm-config" class="kv"></dl></section>
+          <section class="card panel" id="llm-panel" role="tabpanel" aria-labelledby="llm-tab" tabindex="0"><h2>模型配置</h2><dl id="llm-config" class="kv"></dl><div id="provider-editor"></div></section>
           <section class="card panel" id="runtime-panel" role="tabpanel" aria-labelledby="runtime-tab" tabindex="0" hidden><h2>运行环境</h2><dl id="runtime-config" class="kv"></dl></section>
         </div>
       </div>
       <noscript><p class="notice error">此演示需要启用 JavaScript。</p></noscript>
     </div>
-    <footer>本地演示 · 不连接后端</footer>
+    <footer>本机 Web · 密钥仅写入固定项目 .env，不进入浏览器存储</footer>
   </main>
 </body>
 </html>

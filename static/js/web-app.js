@@ -1,6 +1,7 @@
 import { mountSidebar } from './sidebar.js';
 import { code, el, kv, table } from './views.js';
 import { createWebService } from './web-service.js';
+import { mountProviderSettings } from './settings-provider.js';
 
 const $ = (id) => document.getElementById(id);
 const page = $('page');
@@ -28,11 +29,9 @@ function report(message = '') {
 function announced(message) { $('status').textContent = message; }
 
 function sortToolsByName(tools) {
-  return tools.map((tool, index) => ({ tool, index })).sort((a, b) => {
-    const left = a.tool.schema.function.name;
-    const right = b.tool.schema.function.name;
-    return left < right ? -1 : left > right ? 1 : a.index - b.index;
-  }).map(({ tool }) => tool);
+  // Keep the server registry order: it is the authoritative tool contract.
+  return tools.map((tool, index) => ({ tool, index })).sort((a, b) => a.index - b.index)
+    .map(({ tool }) => tool);
 }
 
 function initChrome() {
@@ -136,7 +135,36 @@ function initChat() {
   };
 }
 
-function initTools(tools) {
+function initSettings(provider) {
+  const tabs = [...document.querySelectorAll('[role="tab"]')];
+  const activate = (index, focus = false) => {
+    tabs.forEach((tab, i) => {
+      tab.setAttribute('aria-selected', String(i === index));
+      tab.tabIndex = i === index ? 0 : -1;
+      $(tab.getAttribute('aria-controls')).hidden = i !== index;
+    });
+    if (focus) tabs[index].focus();
+  };
+  tabs.forEach((tab, index) => {
+    tab.onclick = () => activate(index, true);
+    tab.onkeydown = (event) => {
+      const next = { ArrowLeft: (index + tabs.length - 1) % tabs.length,
+        ArrowRight: (index + 1) % tabs.length, Home: 0, End: tabs.length - 1 };
+      if (next[event.key] === undefined) return;
+      event.preventDefault();
+      activate(next[event.key], true);
+    };
+  });
+  $('runtime-config').replaceChildren(...kv([
+    ['Provider 模式', provider === 'offline' ? '离线 FakeProvider（脚本化回放）' : '服务端配置的 Provider'],
+    ['聊天', '单轮'], ['工具策略', '只读'], ['事件返回', '随结果返回'], ['会话恢复', '不支持'],
+  ]).childNodes);
+  const editor = mountProviderSettings({ get: service.getProviderSettings,
+    save: service.saveProviderSettings, report });
+  void editor.load().catch((error) => report(`无法加载 Provider 设置：${error.message}`));
+}
+
+function initTools(tools, provider) {
   $('tools-title').textContent = '已注册的 Web 工具';
   page.querySelector('.meta').textContent = '来自实际工具注册表；只能通过聊天由 Agent 调用 Web 允许的工具。';
   page.querySelector('.panel-foot').textContent = '当前限制：只读。标为「未启用」的工具不可调用；此页不提供执行入口。';
@@ -154,14 +182,16 @@ function initTools(tools) {
   };
   input.oninput = render;
   render();
-}
-
-function initSettings(provider) {
-  const section = el('section', { class: 'card panel stack' }, el('h2', {}, 'Web 运行能力'),
-    kv([['Provider 模式', provider === 'offline' ? '离线 FakeProvider（脚本化回复）' : '服务端配置的 Provider'],
-      ['聊天', '单轮'], ['工具策略', '只读'], ['事件返回', '随结果返回'], ['会话恢复', '不支持']]),
-    el('p', { class: 'meta' }, '此页面不读取或修改模型配置，也不显示或接收密钥。'));
-  page.replaceChildren(section);
+  const runtimePanel = $('runtime-panel');
+  if (runtimePanel) {
+    const section = el('section', { class: 'card panel stack' }, el('h2', {}, 'Web 运行能力'),
+      kv([['Provider 模式', provider === 'offline' ? '离线 FakeProvider（脚本化回放）' : '服务端配置的 Provider'],
+        ['聊天', '单轮'], ['工具策略', '只读'], ['事件返回', '随结果返回'], ['会话恢复', '不支持']]));
+    runtimePanel.replaceChildren(section);
+    const editor = mountProviderSettings({ get: service.getProviderSettings, save: service.saveProviderSettings,
+      report });
+    void editor.load();
+  }
 }
 
 let sidebar;
@@ -182,7 +212,7 @@ async function start() {
       const provider = await service.getRuntime();
       mode.textContent = provider === 'offline' ? 'Web 模式 · 离线' : 'Web 模式 · 已配置 Provider';
       if (route === 'chat') initChat();
-      else if (route === 'tools') initTools(await service.listTools());
+      else if (route === 'tools') initTools(await service.listTools(), provider);
       else if (route === 'settings') initSettings(provider);
     }
     page.hidden = false;

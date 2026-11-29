@@ -11,25 +11,33 @@ from app.common.model.runtime import ModelResponse, ToolCall
 DEFAULT_MODEL = "deepseek-flash"
 
 
-def normalize_base_url(value):
+def normalize_base_url(value, *, append_default=True):
     value = value.strip().rstrip("/")
     parts = urlsplit(value)
     if parts.scheme not in {"http", "https"} or not parts.hostname:
         raise ValueError("BASE_URL must be an absolute HTTP(S) URL")
     if parts.username or parts.password or parts.query or parts.fragment:
         raise ValueError("BASE_URL must not contain credentials, a query or a fragment")
-    return value if parts.path else value + "/v1"
+    return value if parts.path or not append_default else value + "/v1"
 
 
-def create_client(env_file=None):
+def create_client(env_file=None, *, append_default=True):
+    """Create the CLI client using the established process-environment contract.
+
+    The CLI deliberately remains separate from the Web settings snapshot.  Its
+    existing redaction path depends on the credential being present in the
+    process environment, and ``load_dotenv`` preserves explicit environment
+    variables while loading the project's fixed ``.env`` file.
+    """
     from dotenv import load_dotenv
     from openai import OpenAI
 
-    load_dotenv(env_file or Path(__file__).resolve().parents[2] / ".env")
+    load_dotenv(env_file or Path(__file__).resolve().parents[2] / ".env", override=False)
     api_key, base_url = os.getenv("OPENAI_API_KEY"), os.getenv("BASE_URL")
     if not api_key or api_key == "replace-with-your-own-key" or not base_url:
         raise ValueError("Configure OPENAI_API_KEY and BASE_URL in the process environment or Project/.env")
-    return OpenAI(api_key=api_key, base_url=normalize_base_url(base_url), timeout=60.0, max_retries=0)
+    client = OpenAI(api_key=api_key, base_url=normalize_base_url(base_url, append_default=append_default), timeout=60.0, max_retries=0)
+    return client
 
 
 class OpenAIProvider:
