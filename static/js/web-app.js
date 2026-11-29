@@ -66,6 +66,12 @@ function detailUrl(id, anchor = '') {
   if (anchor) url.hash = anchor;
   return `${url.pathname}${url.search}${url.hash}`;
 }
+function settingsUrl(id) {
+  const url = new URL('settings.html', location.href);
+  url.searchParams.set('mode', 'web');
+  if (id) url.searchParams.set('session', id);
+  return `${url.pathname}${url.search}${url.hash}`;
+}
 function searchRows(query, scope = 'workspace') {
   return searchBrowserSessions(sessions, query, { scope, sessionId: currentSessionId });
 }
@@ -88,6 +94,8 @@ function renderNavigation() {
   for (const link of sidebar?.querySelectorAll('[data-current-session]') ?? []) {
     link.href = detailUrl(currentSessionId, link.hash.slice(1));
   }
+  const settings = sidebar?.querySelector('.sidebar-foot');
+  if (settings) settings.href = settingsUrl(currentSessionId);
 }
 
 function renderSessionTable(rows = sessions) {

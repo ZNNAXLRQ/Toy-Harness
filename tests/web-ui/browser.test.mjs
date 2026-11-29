@@ -171,8 +171,14 @@ test('browser: real Web lifecycle, current-session settings, and responsive navi
   await evaluate('document.querySelector("#message").value = "second real message"; document.querySelector("#composer").requestSubmit()');
   await until(() => evaluate('document.querySelectorAll("#session-history a").length === 2'), 'second send creates session');
   await until(() => text('#chat-stream').then((value) => value.includes('second real message')), 'second message rendered');
-  await navigate(`/html/settings.html?mode=web&session=${encodeURIComponent(sessionId)}`, 'settings');
+  await evaluate('document.querySelector(`#session-history a[data-session-id="${sessionId}"]`).click()');
+  await ready('chat');
+  await evaluate('document.querySelector(".sidebar-foot").click()');
+  await ready('settings');
+  assert.match(await evaluate('location.search'), new RegExp(`session=${encodeURIComponent(sessionId)}`));
   assert.match(await text('#current-session-summary'), /renamed session/);
+  assert.equal(await evaluate('JSON.parse(sessionStorage.getItem("toy-harness.web.sessions.v3")).web[0].title'), '新会话');
+  assert.equal(await evaluate('JSON.parse(sessionStorage.getItem("toy-harness.web.sessions.v3")).web[1].title'), 'renamed session');
   assert.doesNotMatch(await text('body'), /demo|演示/i);
   assert.deepEqual(exceptions, []);
   assert.ok(requests.some(({ url }) => url === `${origin}/api/runtime`));
