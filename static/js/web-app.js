@@ -137,7 +137,36 @@ function initChat() {
   };
 }
 
-function initTools(tools) {
+function initSettings(provider) {
+  const tabs = [...document.querySelectorAll('[role="tab"]')];
+  const activate = (index, focus = false) => {
+    tabs.forEach((tab, i) => {
+      tab.setAttribute('aria-selected', String(i === index));
+      tab.tabIndex = i === index ? 0 : -1;
+      $(tab.getAttribute('aria-controls')).hidden = i !== index;
+    });
+    if (focus) tabs[index].focus();
+  };
+  tabs.forEach((tab, index) => {
+    tab.onclick = () => activate(index, true);
+    tab.onkeydown = (event) => {
+      const next = { ArrowLeft: (index + tabs.length - 1) % tabs.length,
+        ArrowRight: (index + 1) % tabs.length, Home: 0, End: tabs.length - 1 };
+      if (next[event.key] === undefined) return;
+      event.preventDefault();
+      activate(next[event.key], true);
+    };
+  });
+  $('runtime-config').replaceChildren(...kv([
+    ['Provider 模式', provider === 'offline' ? '离线 FakeProvider（脚本化回放）' : '服务端配置的 Provider'],
+    ['聊天', '单轮'], ['工具策略', '只读'], ['事件返回', '随结果返回'], ['会话恢复', '不支持'],
+  ]).childNodes);
+  const editor = mountProviderSettings({ get: service.getProviderSettings,
+    save: service.saveProviderSettings, report });
+  void editor.load().catch((error) => report(`无法加载 Provider 设置：${error.message}`));
+}
+
+function initTools(tools, provider) {
   $('tools-title').textContent = '已注册的 Web 工具';
   page.querySelector('.meta').textContent = '来自实际工具注册表；只能通过聊天由 Agent 调用 Web 允许的工具。';
   page.querySelector('.panel-foot').textContent = '当前限制：只读。标为「未启用」的工具不可调用；此页不提供执行入口。';
@@ -182,7 +211,7 @@ async function start() {
       const provider = await service.getRuntime();
       mode.textContent = provider === 'offline' ? 'Web 模式 · 离线' : 'Web 模式 · 已配置 Provider';
       if (route === 'chat') initChat();
-      else if (route === 'tools') initTools(await service.listTools());
+      else if (route === 'tools') initTools(await service.listTools(), provider);
       else if (route === 'settings') initSettings(provider);
     }
     page.hidden = false;
