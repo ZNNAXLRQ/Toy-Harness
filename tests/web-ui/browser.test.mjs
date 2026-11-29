@@ -110,8 +110,8 @@ test('browser: offline Web runs, current-turn events, live directory and isolate
     (await text('#event-stream')).includes('agent_end'), 'new run events');
   const posts = requests.filter(({ method }) => method === 'POST');
   assert.deepEqual(posts.map(({ url, postData }) => [url, JSON.parse(postData)]), [
-    [`${origin}/api/runs`, { prompt: 'List my workspace' }],
-    [`${origin}/api/runs`, { prompt: 'Second independent question' }],
+    [`${origin}/api/runs/stream`, { prompt: 'List my workspace' }],
+    [`${origin}/api/runs/stream`, { prompt: 'Second independent question' }],
   ]);
   assert.match(await text('#chat-stream'), /List my workspace/);
   await run('Page.reload');
