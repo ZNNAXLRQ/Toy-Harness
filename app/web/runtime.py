@@ -89,12 +89,16 @@ def configured_provider():
         yield OpenAIProvider(client)
 
 
-def offline_provider():
-    return FakeProvider([
-        ModelResponse(tool_calls=[ToolCall("offline-list", "list_files", '{"directory":"."}')],
-                      finish_reason="tool_calls"),
-        ModelResponse(content="Offline demonstration finished. This is a scripted response."),
-    ])
+def offline_provider(selected=None):
+    """Build the scripted provider using only the tools visible in this turn."""
+    responses = []
+    if selected is None or "list_files" in selected:
+        responses.append(ModelResponse(
+            tool_calls=[ToolCall("offline-list", "list_files", '{"directory":"."}')],
+            finish_reason="tool_calls",
+        ))
+    responses.append(ModelResponse(content="Offline demonstration finished. This is a scripted response."))
+    return FakeProvider(responses)
 
 
 def public_events(events, registered_names):
@@ -117,14 +121,19 @@ class Runtime:
         self.tools = ReadOnlyTools(workspace)
         self.offline = offline
         self.fake_provider_factory = fake_provider_factory or offline_provider
+        self._uses_default_offline_provider = fake_provider_factory is None
         self.WEB_PROMPT = WEB_PROMPT
 
-    def configured_provider_context(self):
+    def configured_provider_context(self, tools=None):
         if self.offline:
             factory = self.fake_provider_factory
             class Offline:
-                def __enter__(_self): return factory
+                def __enter__(_self):
+                    if self_outer._uses_default_offline_provider:
+                        return factory(None if tools is None else tools.enabled)
+                    return factory
                 def __exit__(_self, *_args): return False
+            self_outer = self
             return Offline()
         return configured_provider()
 
@@ -165,10 +174,14 @@ class Runtime:
     def is_directory_query(prompt):
         normalized = re.sub(r"\s+", " ", prompt.strip().lower())
         normalized = re.sub(r"[？?!！。；;，,、]+$", "", normalized).strip()
-        normalized = re.sub(r"^(?:请|请问|麻烦|能否|可以|could you|can you|please)\s*", "", normalized)
+        normalized = re.sub(r"^(?:请问|请|麻烦|能否|可以|could you|can you|please)\s*", "", normalized)
         chinese = re.fullmatch(
             r"(?:列出|显示|查看|告诉我)?(?:(?:本轮|当前|已启用)?可用工具|"
             r"(?:本轮|当前|已启用)工具)(?:列表|目录)?(?:有哪些|是什么)?",
+            normalized,
+        )
+        chinese = chinese or re.fullmatch(
+            r"(?:你现在有什么|你有哪些)(?:本轮|当前|已启用)?可用工具",
             normalized,
         )
         english = re.fullmatch(
@@ -192,7 +205,9 @@ class Runtime:
             return 200, {"result": result, "events": events}
         sink = MemoryEventSink()
         if self.offline:
-            result = Agent(self.fake_provider_factory(), tools, WEB_PROMPT, sink).run_agent(prompt)
+            provider = (self.fake_provider_factory(tools.enabled)
+                        if self._uses_default_offline_provider else self.fake_provider_factory())
+            result = Agent(provider, tools, WEB_PROMPT, sink).run_agent(prompt)
         else:
             with configured_provider() as provider:
                 result = Agent(provider, tools, WEB_PROMPT, sink).run_agent(prompt)

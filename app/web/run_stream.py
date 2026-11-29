@@ -30,7 +30,7 @@ def stream_runtime(runtime, prompt, tools=None):
 
     def work():
         try:
-            with runtime.configured_provider_context() as provider:
+            with runtime.configured_provider_context(tools) as provider:
                 if callable(provider):
                     provider = provider()
                 result_box["result"] = Agent(provider, tools, runtime.WEB_PROMPT, sink).run_agent(prompt)

@@ -126,7 +126,11 @@ test('browser: offline Web runs, current-turn events, live directory and isolate
     .sort(([a], [b]) => a.localeCompare(b)));
   assert.ok(requests.some(({ url }) => url === `${origin}/api/tools`));
   await evaluate(`([...document.querySelectorAll('#tool-list tr')].find((row) => row.cells[0].textContent.trim() === 'list_files')
-    .querySelector('input[type="checkbox"]').click())`);
+    .querySelector('input[type="checkbox"]').focus())`);
+  for (const type of ['rawKeyDown', 'keyUp']) {
+    await run('Input.dispatchKeyEvent', { type, key: ' ', code: 'Space', windowsVirtualKeyCode: 32 });
+  }
+  assert.equal(await evaluate('document.activeElement.getAttribute("aria-label")'), 'list_files 工具开关');
   assert.deepEqual(await evaluate('JSON.parse(localStorage.getItem("toy-harness.web.tools.v1"))'), ['read_file']);
   await navigate('/?mode=web');
   await ready('chat');

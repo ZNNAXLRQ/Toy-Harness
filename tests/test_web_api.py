@@ -146,6 +146,47 @@ def test_directory_query_uses_request_scoped_read_only_tools(tmp_path, selected,
 
 
 @pytest.mark.parametrize("prompt", [
+    "请问本轮可用工具有哪些？",
+    "你现在有什么可用工具？",
+    "你有哪些可用工具",
+])
+@pytest.mark.parametrize("path", ["/api/runs", "/api/runs/stream"])
+def test_natural_directory_questions_use_request_scoped_tools(tmp_path, prompt, path):
+    provider = FakeProvider([ModelResponse(content="must not be called")])
+    with client_for(tmp_path, lambda: provider) as client:
+        response = client.post(path, json={"prompt": prompt, "tools": ["read_file"]})
+    assert response.status_code == 200
+    if path.endswith("/stream"):
+        frames = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")]
+        result = frames[-1]["result"]
+        events = frames[-1]["events"]
+    else:
+        body = response.json()
+        result, events = body["result"], body["events"]
+    assert result["response"] == "本轮可用工具：read_file"
+    assert [event["kind"] for event in events] == ["directory_query_start", "directory_query_end"]
+    assert provider.requests == []
+
+
+@pytest.mark.parametrize("selected", [["read_file"], []])
+@pytest.mark.parametrize("path", ["/api/runs", "/api/runs/stream"])
+def test_default_offline_provider_skips_disabled_scripted_tools(tmp_path, selected, path):
+    with client_for(tmp_path) as client:
+        response = client.post(path, json={"prompt": "Hello", "tools": selected})
+    assert response.status_code == 200
+    if path.endswith("/stream"):
+        frames = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")]
+        result = frames[-1]["result"]
+        events = frames[-1]["events"]
+    else:
+        body = response.json()
+        result, events = body["result"], body["events"]
+    assert result["success"] is True
+    assert result["response"] == "Offline demonstration finished. This is a scripted response."
+    assert all(event.get("name") != "list_files" for event in events)
+
+
+@pytest.mark.parametrize("prompt", [
     "把 available tools 翻译成中文",
     "用可用工具检查 README.md",
     "请解释 tool directory 这个短语",

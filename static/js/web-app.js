@@ -188,19 +188,22 @@ function initTools(tools) {
     const term = input.value.trim().toLowerCase();
     const rows = sortedTools.filter(({ schema: { function: { name, description } } }) =>
       `${name} ${description ?? ''}`.toLowerCase().includes(term))
-      .map(({ schema: { function: { name, description, parameters } }, enabled }) => {
+         .map(({ schema: { function: { name, description, parameters } }, enabled, selectable = READABLE.has(name) }) => {
         const checked = selectedTools().includes(name);
         const toggle = el('label', { class: 'tool-toggle' },
-          el('input', { type: 'checkbox', checked, disabled: !READABLE.has(name), 'aria-label': `${name} 工具开关` }));
+           el('input', { type: 'checkbox', checked, disabled: !selectable, 'aria-label': `${name} 工具开关` }));
+         const status = el('span', { class: 'badge' },
+           enabled && checked ? '已启用 · 只读' : '未启用');
         toggle.querySelector('input').onchange = (event) => {
           const current = new Set(selectedTools());
           if (event.target.checked) current.add(name); else current.delete(name);
-          writeToolPrefs([...current].filter((item) => READABLE.has(item)));
-          render();
+           writeToolPrefs([...current].filter((item) => sortedTools.some(({ schema }) =>
+             schema.function.name === item && READABLE.has(item))));
+           status.textContent = event.target.checked ? '已启用 · 只读' : '未启用';
+           event.target.focus();
         };
         return [name, description ?? '—',
-          el('span', {}, toggle, el('span', { class: 'badge' },
-            enabled && checked ? '已启用 · 只读' : '未启用')),
+           el('span', {}, toggle, status),
           el('details', {}, el('summary', {}, '参数 Schema'), code(parameters))];
       });
     table('tool-list', rows, '没有匹配的工具。');
