@@ -92,7 +92,7 @@ export function projectOperations(snapshot) {
     if (existing) return existing;
     const row = { ...projectOperation(snapshot, { ...source, id }, kind, status, label, created_at, detail),
       id, session_id, events: [], approvals: [], tool_calls: [], checkpoints: [], subagents: [],
-      progress: null, approval: null, subagent: null };
+      progress: null, approval: null, approval_status: null, execution_status: status, subagent: null };
     operations.set(id, row);
     aliases.set(id, id);
     return row;
@@ -122,7 +122,7 @@ export function projectOperations(snapshot) {
     attach(row, 'approvals', { ...approval, status }, approval.call_id);
     row.approval = approval;
     row.approval = { ...approval, status };
-    row.status = status;
+    row.approval_status = status;
     row.label = row.label ?? approval.tool_name;
   }
   for (const point of snapshot?.checkpoints ?? []) {
@@ -148,13 +148,20 @@ export function projectOperations(snapshot) {
     row.last_event = event;
     row.detail = event.payload ?? row.detail;
     row.progress = event.payload?.progress ?? event.payload?.steps ?? event.payload?.iteration ?? row.progress;
-    if (event.type === 'approval_required') row.approval = event.payload;
-    if (event.type === 'approval_decided') row.approval = event.payload;
+    if (event.type === 'approval_required') {
+      row.approval = event.payload;
+      row.approval_status = 'pending';
+    }
+    if (event.type === 'approval_decided') {
+      row.approval = event.payload;
+      row.approval_status = event.payload?.decision ?? event.payload?.status;
+    }
     if (event.type === 'subagent_started' || event.type === 'subagent_finished') row.subagent = event.payload;
-    if (event.payload?.status) row.status = event.payload.status;
+    if (event.payload?.status) row.execution_status = event.payload.status;
   }
   return [...operations.values()].map((row) => {
-    if (row.approval && row.approval.status === 'pending' && row.approvals.length) row.status = 'pending_approval';
+    row.status = row.execution_status;
+    if (row.approval_status === 'pending' && row.approvals.length) row.status = 'pending_approval';
     row.events.sort((a, b) => a.created_at - b.created_at);
     return row;
   }).sort((a, b) => (b.created_at - a.created_at) || String(b.id).localeCompare(String(a.id)));
