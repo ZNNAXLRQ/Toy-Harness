@@ -149,7 +149,7 @@ async function refresh(options = {}) {
     const rows = workspace.sessions;
     const snapshots = await Promise.all((sessionPages.has(route) ? rows.map((row) => row.id)
       : id && !['tools', 'settings', 'audit'].includes(route) ? [id] : []).map((key) => service.getSession(key)));
-    const queuePage = sessionPages.has(route);
+    const queuePage = route === 'approvals' || route === 'tasks';
     const snapshot = queuePage ? null : snapshots.find((s) => s.session.id === id);
     if (version !== loadVersion) return;
     sessionRows = rows;

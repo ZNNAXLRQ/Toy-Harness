@@ -324,7 +324,9 @@ function tasks(s, ui) {
     const term = requestedOperation ? '' : input.value.trim().toLowerCase();
     const source = Array.isArray(s.operations) ? s.operations.map((operation) => ({ ...operation, snapshot: s })) : [];
     const workspaceRows = (ui.snapshots ?? []).flatMap((snapshot) => (snapshot.operations ?? []).map((operation) => ({ ...operation, snapshot })));
-    let rows = scoped(ui, [...source, ...workspaceRows],
+    const allRows = [...new Map([...source, ...workspaceRows].map((operation) =>
+      [`${operation.session_id}:${operation.id}`, operation])).values()];
+    let rows = scoped(ui, allRows,
       (operation) => operation.session_id)
       .filter((operation) => (!ui.filters.operationStatus || operation.status === ui.filters.operationStatus) &&
         (!requestedOperation || !requestedSession || operation.session_id === requestedSession) &&
@@ -332,7 +334,7 @@ function tasks(s, ui) {
         (!ui.filters.operationApproval || (operation.approval_status ?? 'none') === ui.filters.operationApproval) &&
         `${operation.id} ${operation.label} ${operation.kind} ${operation.status} ${operation.session_id} ${sessionName(ui, operation.session_id)} ${operation.progress ?? ''} ${operation.subagent?.result?.status ?? operation.subagent?.status ?? ''} ${(operation.tool_calls ?? []).map(({ tool_name, name }) => tool_name ?? name).join(' ')}`.toLowerCase().includes(term));
     if (!rows.length && !term && !requestedOperation && !ui.filters.operationStatus && !ui.filters.operationApproval) {
-      rows = scoped(ui, [...source, ...workspaceRows], (operation) => operation.session_id);
+      rows = scoped(ui, allRows, (operation) => operation.session_id);
     }
     list('operation-list', rows.map((operation) => el('article', {
       class: 'item stack', 'data-session-id': operation.session_id, 'data-operation-id': operation.id,
@@ -347,8 +349,8 @@ function tasks(s, ui) {
         el('span', {}, `进度：${operation.progress ?? '—'}`),
         el('span', {}, `工具：${(operation.tool_calls ?? []).map(({ tool_name, name }) => tool_name ?? name).join('、') || '无'}`)),
         el('span', {}, `子代理：${operation.subagent?.result?.status ?? operation.subagent?.status ?? '无'}`),
-        el('time', { datetime: new Date(operation.created_at * 1000).toISOString() }, time(operation.created_at))),
-      actions(el('a', { href: operationLink(operation), class: 'button' }, '打开操作'))),
+        el('time', { datetime: new Date(operation.created_at * 1000).toISOString() }, time(operation.created_at)),
+      actions(el('a', { href: operationLink(operation), class: 'button' }, '打开操作')))),
       '没有符合筛选条件的操作。');
   };
   input.value = ui.filters.operationSearch;
