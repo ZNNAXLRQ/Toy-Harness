@@ -37,6 +37,73 @@ def test_api_requires_explicit_same_origin_for_writes(tmp_path: Path):
         assert "api_key" not in response.json()
 
 
+def test_write_rejects_invalid_process_override_without_mutating_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    env = tmp_path / ".env"
+    original = "# keep me\nBASE_URL=https://old.invalid\nOPENAI_API_KEY=old-secret\n"
+    env.write_text(original, encoding="utf-8")
+    monkeypatch.setenv("BASE_URL", "https://invalid host")
+    with TestClient(create_app(tmp_path, offline=True, provider_env_file=env),
+                    base_url="http://127.0.0.1:8080") as client:
+        response = client.put(
+            "/api/provider-settings",
+            json={"provider": "openai-compatible", "model": "new-model",
+                  "base_url": "https://new.invalid", "api_key": "new-secret"},
+            headers={"Origin": "http://127.0.0.1:8080"},
+        )
+    assert response.status_code == 422
+    assert response.json() == {"error": "invalid_provider_settings"}
+    assert env.read_text(encoding="utf-8") == original
+
+
+def test_write_response_uses_effective_snapshot_for_override_and_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    env = tmp_path / ".env"
+    env.write_text("BASE_URL=https://old.invalid\nOPENAI_API_KEY=old-secret\n", encoding="utf-8")
+    monkeypatch.setenv("BASE_URL", "https://process.invalid")
+    monkeypatch.setenv("OPENAI_API_KEY", "process-secret")
+    with TestClient(create_app(tmp_path, offline=True, provider_env_file=env),
+                    base_url="http://127.0.0.1:8080") as client:
+        response = client.put(
+            "/api/provider-settings",
+            json={"provider": "custom-gateway", "model": "new-model",
+                  "base_url": "https://new.invalid", "api_key": "new-secret"},
+            headers={"Origin": "http://127.0.0.1:8080"},
+        )
+    assert response.status_code == 200
+    data = response.json()
+    assert data["base_url"] == "https://process.invalid"
+    assert data["api_key_configured"] is True
+    assert data["overrides"]["base_url"] is True
+    assert data["overrides"]["api_key"] is True
+    assert "new-secret" not in response.text and "process-secret" not in response.text
+    assert 'BASE_URL="https://new.invalid"' in env.read_text(encoding="utf-8")
+
+
+def test_write_response_uses_saved_file_snapshot_without_overrides(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.delenv("BASE_URL", raising=False)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    env = tmp_path / ".env"
+    with TestClient(create_app(tmp_path, offline=True, provider_env_file=env),
+                    base_url="http://127.0.0.1:8080") as client:
+        response = client.put(
+            "/api/provider-settings",
+            json={"provider": "openai-compatible", "model": "new-model",
+                  "base_url": "https://new.invalid", "api_key": "new-secret"},
+            headers={"Origin": "http://127.0.0.1:8080"},
+        )
+    assert response.status_code == 200
+    data = response.json()
+    assert data["base_url"] == "https://new.invalid"
+    assert data["model"] == "new-model"
+    assert not any(data["overrides"].values())
+    assert "new-secret" not in response.text
+
+
 @pytest.mark.parametrize("quote", ["'", '"'])
 @pytest.mark.parametrize("escaped", [False, True])
 def test_multiline_managed_values_are_rejected_without_partial_replacement(

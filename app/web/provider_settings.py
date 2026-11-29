@@ -117,8 +117,7 @@ def effective_config(path: Path = ENV_FILE) -> dict:
             "model": model or DEFAULT_MODEL, "provider": provider or DEFAULT_PROVIDER}
 
 
-def read_settings(path: Path = ENV_FILE) -> dict:
-    _, file_values = _parse(path)
+def _settings_from_values(file_values: dict[str, str]) -> dict:
     base_url, base_overridden = _env_value("BASE_URL", file_values)
     model, model_overridden = _env_value("MODEL", file_values)
     provider, provider_overridden = _env_value("PROVIDER", file_values)
@@ -140,6 +139,11 @@ def read_settings(path: Path = ENV_FILE) -> dict:
         "available_models": [DEFAULT_MODEL],
         "override_conflict": base_overridden != key_overridden,
     }
+
+
+def read_settings(path: Path = ENV_FILE) -> dict:
+    _, file_values = _parse(path)
+    return _settings_from_values(file_values)
 
 
 def _serialize(key: str, value: str) -> str:
@@ -183,6 +187,10 @@ def write_settings(payload: dict, path: Path = ENV_FILE) -> dict:
         else:
             key = supplied_key
         updates = {"PROVIDER": provider, "MODEL": model, "BASE_URL": base_url, "OPENAI_API_KEY": key}
+        # Validate the effective configuration before replacing the file. An
+        # invalid explicit process override must not mutate the file first.
+        prospective = {**old, **updates}
+        snapshot = _settings_from_values(prospective)
         seen: set[str] = set()
         output: list[str] = []
         for line in lines:
@@ -206,4 +214,4 @@ def write_settings(payload: dict, path: Path = ENV_FILE) -> dict:
             os.replace(temporary, path)
         finally:
             temporary.unlink(missing_ok=True)
-    return read_settings(path)
+    return snapshot

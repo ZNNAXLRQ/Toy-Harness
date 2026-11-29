@@ -19,10 +19,13 @@ export function mountProviderSettings({ get, save, report }) {
     event.preventDefault();
     const model = custom.hidden ? modelSelect.value : custom.value.trim();
     try {
-      await save({ provider: form.elements.provider.value, model, base_url: form.elements.base_url.value,
+      const saved = await save({ provider: form.elements.provider.value, model, base_url: form.elements.base_url.value,
         api_key: form.elements.api_key.value });
       form.elements.api_key.value = '';
-      form.querySelector('.save-status').textContent = '已保存；下一轮运行读取新配置。';
+      const overridden = Object.values(saved?.overrides ?? {}).some(Boolean);
+      form.querySelector('.save-status').textContent = overridden
+        ? '项目 .env 已保存；下一轮仍以显式进程变量为优先。'
+        : '已保存；下一轮运行读取新配置。';
       await load();
     } catch (error) { report(error.message); }
   };
