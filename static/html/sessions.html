@@ -31,10 +31,6 @@
             <label class="field grow" for="session-search"><span class="sr-only">搜索工作区</span><input id="session-search" type="search" placeholder="搜索工作区会话、消息或操作"></label>
             <label class="field" for="session-search-scope"><span class="sr-only">搜索范围</span><select id="session-search-scope"><option value="workspace">工作区</option><option value="session">当前会话</option></select></label>
             <label class="field" for="session-filter"><span class="sr-only">会话状态</span><select id="session-filter"></select></label>
-            <form id="new-session-form" class="actions">
-              <label class="field" for="new-session"><span class="sr-only">新会话名称</span><input id="new-session" maxlength="80" placeholder="新会话名称（可选）"></label>
-              <button type="submit" class="primary" data-focus="new-session-submit">＋ 新建会话</button>
-            </form>
           </div>
           <div id="session-search-results" class="search-results" role="status" aria-live="polite"></div>
           <table class="record-table sessions-table" aria-labelledby="sessions-title">

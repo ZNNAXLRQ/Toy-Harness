@@ -139,13 +139,6 @@ function initSessionPage() {
   };
   input?.addEventListener('input', render);
   scope?.addEventListener('change', render);
-  $('new-session-form')?.addEventListener('submit', (event) => {
-    event.preventDefault();
-    const created = createSession($('new-session').value);
-    currentSessionId = created.id;
-    location.assign(sessionUrl(created.id));
-  });
-  if (location.hash === '#new-session') $('new-session')?.focus();
 }
 
 function sortToolsByName(tools) {
@@ -168,7 +161,7 @@ function initChrome() {
 
 function initSidebar(sidebar) {
   const chat = sidebar.querySelector('.new-link');
-  chat.href = currentSessionId ? detailUrl(currentSessionId, 'new-session') : 'sessions.html?mode=web#new-session';
+  chat.href = 'index.html?mode=web#new-session';
   chat.textContent = '＋ 新建会话';
   for (const link of sidebar.querySelectorAll('a')) {
     const url = new URL(link.href);
@@ -189,7 +182,8 @@ function initSidebar(sidebar) {
 function initChat() {
   heading.textContent = '聊天与本轮事件';
   intro.textContent = '聊天按 Web 模式保存在本浏览器；每次请求仍只发送当前问题。';
-  let session = sessions.find((s) => s.id === currentSessionId) ?? null;
+  const draft = location.hash === '#new-session';
+  let session = draft ? null : sessions.find((s) => s.id === currentSessionId) ?? null;
   $('chat-session').textContent = session ? `会话 · ${session.title}` : '尚未创建会话';
   $('operations-title').textContent = '本轮操作';
   document.querySelector('.event-panel .meta').textContent = '运行中增量显示事件，按操作归并';
@@ -236,7 +230,7 @@ function initChat() {
   const conversationResults = $('conversation-results');
   const renderHistory = () => {
     const query = conversationSearch?.value.trim().toLocaleLowerCase() ?? '';
-    const turns = session.turns.filter((turn) => !query || `${turn.prompt} ${turn.response}`.toLocaleLowerCase().includes(query));
+    const turns = (session?.turns ?? []).filter((turn) => !query || `${turn.prompt} ${turn.response}`.toLocaleLowerCase().includes(query));
     if (conversationResults) query ? renderSearch(conversationResults, searchRows(query, 'session')) : conversationResults.replaceChildren();
     messages.replaceChildren(...(turns.length ? turns.flatMap((turn) => [
       el('article', { class: 'message', id: `turn-${session.id}-${turn.id}`, 'data-turn-id': turn.id }, el('strong', {}, '你'), el('p', { class: 'message-text' }, turn.prompt)),
@@ -436,7 +430,7 @@ async function start() {
   page.setAttribute('aria-busy', 'true');
   try {
     sessions = loadSessionHistory();
-    currentSessionId = currentSession()?.id;
+    currentSessionId = location.hash === '#new-session' ? undefined : currentSession()?.id;
     if (route === 'context' || route === 'checkpoints') {
       const target = new URL('sessions.html', location.href);
       target.searchParams.set('mode', 'web');
