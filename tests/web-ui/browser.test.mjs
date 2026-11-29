@@ -67,6 +67,68 @@ async function offlineServer(t) {
   return origin;
 }
 
+async function until(check, description, attempts = 100) {
+  for (let i = 0; i < attempts; i++) {
+    const value = await check();
+    if (value) return value;
+    await sleep(50);
+  }
+  assert.fail(`Timed out: ${description}`);
+}
+
+async function browser(t) {
+  const profile = await mkdtemp(join(tmpdir(), 'toy-harness-browser-'));
+  const process = spawn(executable, ['--headless', '--disable-background-networking', '--no-first-run',
+    '--remote-debugging-port=0', `--user-data-dir=${profile}`, 'about:blank'], { stdio: 'ignore' });
+  let launchError;
+  process.once('error', (error) => { launchError = error; });
+  t.after(async () => {
+    if (process.pid && process.exitCode == null && process.signalCode == null) {
+      const exited = once(process, 'exit');
+      process.kill();
+      await exited;
+    }
+    await rm(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  });
+  const [port, browserPath] = await until(async () => {
+    if (launchError) throw launchError;
+    const file = await readFile(join(profile, 'DevToolsActivePort'), 'utf8').catch(() => '');
+    const lines = file.trim().split(/\r?\n/);
+    return lines[1] && lines;
+  }, 'Chromium DevTools startup');
+  const socket = new WebSocket(`ws://127.0.0.1:${port}${browserPath}`);
+  t.after(() => socket.close());
+  await once(socket, 'open');
+  let id = 0;
+  const pending = new Map();
+  const exceptions = [];
+  const requests = [];
+  socket.addEventListener('message', ({ data }) => {
+    const message = JSON.parse(data);
+    if (message.method === 'Runtime.exceptionThrown') exceptions.push(message.params.exceptionDetails);
+    if (message.method === 'Network.requestWillBeSent') requests.push(message.params.request);
+    if (!pending.has(message.id)) return;
+    const [resolve, reject] = pending.get(message.id);
+    pending.delete(message.id);
+    if (message.error) reject(new Error(message.error.message));
+    else resolve(message.result);
+  });
+  const command = (method, params = {}, sessionId) => new Promise((resolve, reject) => {
+    const message = { id: ++id, method, params, sessionId };
+    pending.set(id, [resolve, reject]);
+    socket.send(JSON.stringify(message));
+  });
+  const tab = async () => {
+    const { targetId } = await command('Target.createTarget', { url: 'about:blank' });
+    const { sessionId } = await command('Target.attachToTarget', { targetId, flatten: true });
+    const run = (method, params) => command(method, params, sessionId);
+    await run('Runtime.enable');
+    await run('Network.enable');
+    return run;
+  };
+  return { tab, exceptions, requests };
+}
+
 test('browser: real Web lifecycle, current-session settings, and responsive navigation', {
   skip: !executable && 'Set TOY_HARNESS_BROWSER to run Chromium acceptance', timeout: 45_000,
 }, async (t) => {
@@ -82,7 +144,7 @@ test('browser: real Web lifecycle, current-session settings, and responsive navi
   await navigate('/html/index.html?mode=web', 'chat');
   assert.equal(await evaluate('document.querySelectorAll("#session-history a").length'), 0);
   assert.equal(await evaluate('sessionStorage.getItem("toy-harness.web.sessions.v3")'), null);
-  assert.equal(await text('#chat-stream'), '');
+  assert.match(await text('#chat-stream'), /还没有发送问题/);
   await evaluate('document.querySelector("#message").value = "first real message"; document.querySelector("#composer").requestSubmit()');
   await until(() => evaluate('document.querySelectorAll("#session-history a").length === 1'), 'first send creates session');
   await until(() => text('#chat-stream').then((value) => value.includes('first real message')), 'first message rendered');
@@ -98,6 +160,19 @@ test('browser: real Web lifecycle, current-session settings, and responsive navi
   await evaluate('document.querySelector("#current-session-name").value = "renamed session"; document.querySelector("#current-session-form").requestSubmit()');
   await until(() => text('#current-session-summary').then((value) => value.includes('renamed session')), 'session renamed');
   assert.equal(await evaluate('JSON.parse(sessionStorage.getItem("toy-harness.web.sessions.v3")).web[0].title'), 'renamed session');
+  await run('Page.reload');
+  await ready('settings');
+  assert.match(await text('#current-session-summary'), /renamed session/);
+
+  await evaluate('document.querySelector(".new-link").click()');
+  await ready('chat');
+  assert.equal(await evaluate('document.querySelectorAll("#session-history a").length'), 1);
+  assert.equal(await evaluate('JSON.parse(sessionStorage.getItem("toy-harness.web.sessions.v3")).web.length'), 1);
+  await evaluate('document.querySelector("#message").value = "second real message"; document.querySelector("#composer").requestSubmit()');
+  await until(() => evaluate('document.querySelectorAll("#session-history a").length === 2'), 'second send creates session');
+  await until(() => text('#chat-stream').then((value) => value.includes('second real message')), 'second message rendered');
+  await navigate(`/html/settings.html?mode=web&session=${encodeURIComponent(sessionId)}`, 'settings');
+  assert.match(await text('#current-session-summary'), /renamed session/);
   assert.doesNotMatch(await text('body'), /demo|演示/i);
   assert.deepEqual(exceptions, []);
   assert.ok(requests.some(({ url }) => url === `${origin}/api/runtime`));
