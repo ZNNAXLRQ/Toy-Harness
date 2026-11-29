@@ -1,4 +1,6 @@
 // Contract-shaped fixtures. Optional tab snapshots; no provider or tool execution.
+import { projectOperations as projectOperationModel } from './operation-model.js';
+
 const EPOCH = 1767607200;
 const ACTOR = 'demo-user';
 const NOTE_TOOL = 'demo_note';
@@ -76,106 +78,10 @@ function approvalStatus(snapshot, approval) {
   return cancelled ? 'cancelled' : 'pending';
 }
 
+// Keep the demo service API stable while sharing the canonical operation model
+// used by the Web adapter and queue views.
 export function projectOperations(snapshot) {
-  const operations = new Map();
-  const aliases = new Map();
-  const session_id = snapshot?.session?.id ?? snapshot?.session ?? null;
-  const key = (value) => value == null ? null : String(value);
-  const eventKey = (event) => {
-    const payload = event?.payload ?? {};
-    return key(event?.operation_id ?? payload.operation_id ?? event?.call_id ?? payload.call_id
-      ?? event?.run_id ?? payload.run_id ?? event?.checkpoint_id ?? payload.checkpoint_id);
-  };
-  const ensure = (operationId, source, kind, status, label, created_at, detail = null) => {
-    const id = key(operationId) ?? `${kind}-${created_at ?? 0}-${operations.size}`;
-    const existing = operations.get(id);
-    if (existing) return existing;
-    const row = { ...projectOperation(snapshot, { ...source, id }, kind, status, label, created_at, detail),
-      id, session_id, events: [], approvals: [], tool_calls: [], checkpoints: [], subagents: [],
-      progress: null, approval: null, approval_status: null, execution_status: status, subagent: null };
-    operations.set(id, row);
-    aliases.set(id, id);
-    return row;
-  };
-  const resolve = (id) => {
-    const value = key(id);
-    return value == null ? null : aliases.get(value) ?? value;
-  };
-  const attach = (row, collection, value, alias = null) => {
-    row[collection].push(value);
-    if (alias != null) aliases.set(key(alias), row.id);
-    if (value?.created_at != null) row.created_at = Math.min(row.created_at ?? value.created_at, value.created_at);
-  };
-
-  // Tool calls are the primary operation records. Everything that belongs to a
-  // call is folded into this row instead of becoming another queue item.
-  for (const call of snapshot?.tool_calls ?? []) {
-    const row = ensure(call.operation_id ?? call.id, call, call.operation_id ? 'goal' : 'tool', call.status,
-      call.operation_id ? '用户目标' : call.tool_name, call.created_at, call);
-    attach(row, 'tool_calls', call, call.id);
-    if (!call.operation_id) {
-      row.detail = call;
-      row.label = call.tool_name;
-      row.status = call.status;
-    }
-  }
-  for (const approval of snapshot?.approvals ?? []) {
-    const status = approvalStatus(snapshot, approval);
-    const call = (snapshot?.tool_calls ?? []).find(({ id }) => id === approval.call_id);
-    const row = ensure(resolve(call?.operation_id ?? approval.call_id) ?? approval.call_id, approval,
-      call?.operation_id ? 'goal' : 'approval', status, call?.operation_id ? '用户目标' : approval.tool_name,
-      approval.created_at, approval);
-    attach(row, 'approvals', { ...approval, status }, approval.call_id);
-    row.approval = approval;
-    row.approval = { ...approval, status };
-    row.approval_status = status;
-    row.label = row.label ?? approval.tool_name;
-  }
-  for (const point of snapshot?.checkpoints ?? []) {
-    const row = ensure(resolve(point.checkpoint_id) ?? point.id, point, 'checkpoint', 'created', point.description ?? point.id, point.created_at, point);
-    attach(row, 'checkpoints', point, point.id);
-    row.label = row.label ?? point.description ?? point.id;
-  }
-  for (const run of snapshot?.subagents ?? []) {
-    const task = run.task ?? run;
-    const runId = task.id ?? run.result?.run_id;
-    const parent = resolve(task.operation_id) ?? resolve(task.parent_call_id);
-    const row = ensure(parent ?? runId, task, parent ? 'tool' : 'subagent', run.result?.status ?? 'running', task.prompt, run.created_at, run.result ?? run);
-    attach(row, 'subagents', run, runId);
-    row.subagent = run;
-    if (!parent) row.label = task.prompt;
-    if (run.result?.status) row.status = run.result.status;
-  }
-  for (const event of snapshot?.events ?? []) {
-    const eventId = eventKey(event);
-    const row = ensure(resolve(eventId), event, event.payload?.operation_id ? 'goal' : 'event', event.type,
-      event.payload?.operation_id ? '用户目标' : event.type, event.created_at, event.payload);
-    attach(row, 'events', event, eventId);
-    // Events are the authoritative progress/status updates for a call.
-    row.last_event = event;
-    row.detail = event.payload ?? row.detail;
-    row.progress = event.payload?.progress ?? event.payload?.steps ?? event.payload?.iteration ?? row.progress;
-    if (event.type === 'approval_required') {
-      row.approval = event.payload;
-      row.approval_status = 'pending';
-    }
-    if (event.type === 'approval_decided') {
-      row.approval = event.payload;
-      row.approval_status = event.payload?.decision ?? event.payload?.status;
-    }
-    if (event.type === 'subagent_started' || event.type === 'subagent_finished') row.subagent = event.payload;
-    if (event.payload?.status) row.execution_status = event.payload.status;
-    if (event.type === 'turn_completed' || event.type === 'turn_failed') row.execution_status = event.type === 'turn_completed' ? 'completed' : 'failed';
-  }
-  return [...operations.values()].map((row) => {
-    if (row.kind === 'goal' && row.tool_calls.length) {
-      row.label = `用户目标 · ${[...new Set(row.tool_calls.map(({ tool_name }) => tool_name))].join('、')}`;
-    }
-    row.status = row.execution_status;
-    if (row.approval_status === 'pending' && row.approvals.length) row.status = 'pending_approval';
-    row.events.sort((a, b) => a.created_at - b.created_at);
-    return row;
-  }).sort((a, b) => (b.created_at - a.created_at) || String(b.id).localeCompare(String(a.id)));
+  return projectOperationModel(snapshot);
 }
 
 export function searchSnapshot(snapshot, query = '', scope = 'session') {

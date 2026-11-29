@@ -100,13 +100,15 @@ test('browser: offline Web runs, current-turn events, live directory and isolate
 
   assert.equal(await send('List my workspace'), true);
   await waitText('#chat-stream', 'Offline demonstration finished. This is a scripted response.');
-  assert.deepEqual(await evaluate('[...document.querySelectorAll("#event-stream [data-event]")].map(e => e.dataset.event)'),
-    ['user_query', 'model_response', 'tool_start', 'tool_end', 'model_response', 'agent_end']);
-  const firstEvents = await text('#event-stream');
-  assert.match(firstEvents, /list_files · success/);
+  assert.equal(await evaluate('document.querySelectorAll("#operation-stream > [data-operation-id]").length'), 1);
+  assert.match(await text('#operation-stream'), /list_files/);
+  assert.match(await text('#operation-stream'), /成功：是/);
+  await evaluate('document.querySelector("#operation-stream details").open = true');
+  assert.match(await text('#operation-stream'), /tool_end/);
+  const firstOperations = await text('#operation-stream');
   assert.equal(await send('Second independent question'), true);
-  await until(async () => (await text('#event-stream')) !== firstEvents &&
-    (await text('#event-stream')).includes('agent_end'), 'new run events');
+  await until(async () => (await text('#operation-stream')) !== firstOperations &&
+    (await evaluate('document.querySelectorAll("#operation-stream > [data-operation-id]").length')) === 1, 'new run operations');
   const posts = requests.filter(({ method }) => method === 'POST');
   assert.deepEqual(posts.map(({ url, postData }) => [url, JSON.parse(postData)]), [
     [`${origin}/api/runs`, { prompt: 'List my workspace' }],
@@ -122,7 +124,14 @@ test('browser: offline Web runs, current-turn events, live directory and isolate
   const directory = await evaluate(`[...document.querySelectorAll('#tool-list tr')].map(row => [
     row.cells[0].textContent, row.cells[2].textContent
   ])`);
-  assert.deepEqual(directory, expected.map(({ schema, enabled }) => [schema.function.name, enabled ? '已启用 · 只读' : '未启用']));
+  assert.deepEqual(directory, expected
+    .map(({ schema, enabled }, index) => ({
+      name: schema.function.name,
+      status: enabled ? '已启用 · 只读' : '未启用',
+      index,
+    }))
+    .sort((a, b) => a.name.localeCompare(b.name) || a.index - b.index)
+    .map(({ name, status }) => [name, status]));
   assert.ok(requests.some(({ url }) => url === `${origin}/api/tools`));
   for (const page of ['approvals', 'sessions', 'checkpoints', 'subagents', 'audit', 'context']) {
     await navigate(`/html/${page}.html?mode=web`);

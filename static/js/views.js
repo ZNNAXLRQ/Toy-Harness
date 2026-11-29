@@ -319,7 +319,7 @@ function tasks(s, ui) {
         (!requestedSession || operation.session_id === requestedSession) &&
         (!requestedOperation || operation.id === requestedOperation) &&
         (!ui.filters.operationApproval || (operation.approval_status ?? 'none') === ui.filters.operationApproval) &&
-        `${operation.id} ${operation.label} ${operation.kind} ${operation.status} ${operation.session_id} ${sessionName(ui, operation.session_id)} ${operation.progress ?? ''} ${operation.subagent?.result?.status ?? operation.subagent?.status ?? ''}`.toLowerCase().includes(term));
+        `${operation.id} ${operation.label} ${operation.kind} ${operation.status} ${operation.session_id} ${sessionName(ui, operation.session_id)} ${operation.progress ?? ''} ${operation.subagent?.result?.status ?? operation.subagent?.status ?? ''} ${(operation.tool_calls ?? []).map(({ tool_name, name }) => tool_name ?? name).join(' ')}`.toLowerCase().includes(term));
     list('operation-list', rows.map((operation) => el('article', {
       class: 'item stack', 'data-session-id': operation.session_id, 'data-operation-id': operation.id,
       'data-created-at': operation.created_at,
@@ -331,6 +331,7 @@ function tasks(s, ui) {
         el('span', {}, `事件：${operation.events?.length ?? 0}`),
         el('span', {}, `审批：${operation.approval_status ?? '无'}`),
         el('span', {}, `进度：${operation.progress ?? '—'}`),
+        el('span', {}, `工具：${(operation.tool_calls ?? []).map(({ tool_name, name }) => tool_name ?? name).join('、') || '无'}`)),
         el('span', {}, `子代理：${operation.subagent?.result?.status ?? operation.subagent?.status ?? '无'}`),
         el('time', { datetime: new Date(operation.created_at * 1000).toISOString() }, time(operation.created_at))),
       actions(el('a', { href: operationLink(operation), class: 'button' }, '打开操作'))),
