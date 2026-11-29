@@ -110,15 +110,21 @@ export function projectOperations(snapshot) {
   // Tool calls are the primary operation records. Everything that belongs to a
   // call is folded into this row instead of becoming another queue item.
   for (const call of snapshot?.tool_calls ?? []) {
-    const row = ensure(call.id, call, 'tool', call.status, call.tool_name, call.created_at, call);
+    const row = ensure(call.operation_id ?? call.id, call, call.operation_id ? 'goal' : 'tool', call.status,
+      call.operation_id ? '用户目标' : call.tool_name, call.created_at, call);
     attach(row, 'tool_calls', call, call.id);
-    row.detail = call;
-    row.label = call.tool_name;
-    row.status = call.status;
+    if (!call.operation_id) {
+      row.detail = call;
+      row.label = call.tool_name;
+      row.status = call.status;
+    }
   }
   for (const approval of snapshot?.approvals ?? []) {
     const status = approvalStatus(snapshot, approval);
-    const row = ensure(resolve(approval.call_id) ?? approval.call_id, approval, 'approval', status, approval.tool_name, approval.created_at, approval);
+    const call = (snapshot?.tool_calls ?? []).find(({ id }) => id === approval.call_id);
+    const row = ensure(resolve(call?.operation_id ?? approval.call_id) ?? approval.call_id, approval,
+      call?.operation_id ? 'goal' : 'approval', status, call?.operation_id ? '用户目标' : approval.tool_name,
+      approval.created_at, approval);
     attach(row, 'approvals', { ...approval, status }, approval.call_id);
     row.approval = approval;
     row.approval = { ...approval, status };
@@ -133,7 +139,7 @@ export function projectOperations(snapshot) {
   for (const run of snapshot?.subagents ?? []) {
     const task = run.task ?? run;
     const runId = task.id ?? run.result?.run_id;
-    const parent = resolve(task.parent_call_id);
+    const parent = resolve(task.operation_id) ?? resolve(task.parent_call_id);
     const row = ensure(parent ?? runId, task, parent ? 'tool' : 'subagent', run.result?.status ?? 'running', task.prompt, run.created_at, run.result ?? run);
     attach(row, 'subagents', run, runId);
     row.subagent = run;
@@ -142,7 +148,8 @@ export function projectOperations(snapshot) {
   }
   for (const event of snapshot?.events ?? []) {
     const eventId = eventKey(event);
-    const row = ensure(resolve(eventId), event, 'event', event.type, event.type, event.created_at, event.payload);
+    const row = ensure(resolve(eventId), event, event.payload?.operation_id ? 'goal' : 'event', event.type,
+      event.payload?.operation_id ? '用户目标' : event.type, event.created_at, event.payload);
     attach(row, 'events', event, eventId);
     // Events are the authoritative progress/status updates for a call.
     row.last_event = event;
@@ -158,8 +165,12 @@ export function projectOperations(snapshot) {
     }
     if (event.type === 'subagent_started' || event.type === 'subagent_finished') row.subagent = event.payload;
     if (event.payload?.status) row.execution_status = event.payload.status;
+    if (event.type === 'turn_completed' || event.type === 'turn_failed') row.execution_status = event.type === 'turn_completed' ? 'completed' : 'failed';
   }
   return [...operations.values()].map((row) => {
+    if (row.kind === 'goal' && row.tool_calls.length) {
+      row.label = `用户目标 · ${[...new Set(row.tool_calls.map(({ tool_name }) => tool_name))].join('、')}`;
+    }
     row.status = row.execution_status;
     if (row.approval_status === 'pending' && row.approvals.length) row.status = 'pending_approval';
     row.events.sort((a, b) => a.created_at - b.created_at);
@@ -201,8 +212,8 @@ export function createDemoService({ snapshot, save } = {}) {
   function audit(state, action, detail = null, actor = 'demo-system') {
     state.audit.push({ id: uid('audit'), session_id: state.row.id, actor, action, detail, created_at: now() });
   }
-  function publish(state, type, payload, seq = lastSeq(state)) {
-    const event = { type, session_id: state.row.id, seq, payload, created_at: now() };
+  function publish(state, type, payload, seq = lastSeq(state), operation_id = payload?.operation_id) {
+    const event = { type, session_id: state.row.id, seq, payload, created_at: now(), ...(operation_id ? { operation_id } : {}) };
     state.events.push(event);
     // Notify after the operation's synchronous writes; observers cannot break the state machine.
     for (const notify of listeners.get(state.row.id) ?? []) {
@@ -233,6 +244,7 @@ export function createDemoService({ snapshot, save } = {}) {
     return message;
   }
   function setOutcome(state, status, content = null, pending_call_id = null) {
+    const operation_id = state.turn?.operation_id;
     state.row.status = status;
     state.row.updated_at = now();
     state.outcome = { session_id: state.row.id, status, content, pending_call_id,
@@ -247,24 +259,29 @@ export function createDemoService({ snapshot, save } = {}) {
     state.turn.iteration++;
     const message = append(state, 'assistant', response.content);
     for (const call of response.tool_calls) {
-      state.tool_calls.push({ id: call.id, session_id: state.row.id, message_id: message.id,
+      state.tool_calls.push({ id: call.id, operation_id: state.turn.operation_id, session_id: state.row.id, message_id: message.id,
         tool_name: call.name, arguments: call.arguments, status: 'pending', reversible: false, created_at: now() });
     }
-    publish(state, 'model_response', response);
+    publish(state, 'model_response', { ...response, operation_id: state.turn.operation_id });
     return message;
   }
   function begin(state, content) {
     if (!['idle', 'completed'].includes(state.row.status)) throw new Error('请先处理当前未结束的轮次。');
     if (typeof content !== 'string' || !content.trim()) throw new Error('请输入消息。');
-    state.turn = { session_id: state.row.id, status: 'open', iteration: 0, pending_call_id: null, notes: {} };
+    state.turn = { session_id: state.row.id, operation_id: uid('operation'), status: 'open', iteration: 0, pending_call_id: null, notes: {} };
     state.row.status = 'open';
     append(state, 'user', content);
-    publish(state, 'user_message', { content });
+    publish(state, 'user_message', { content, operation_id: state.turn.operation_id });
   }
   function finishTurn(state, content) {
+    const operation_id = state.turn?.operation_id;
     const outcome = setOutcome(state, 'completed', content);
-    publish(state, 'turn_completed', outcome);
-    return outcome;
+    publish(state, 'turn_completed', outcome, lastSeq(state), operation_id);
+    return {
+      session_id: outcome.session_id, status: outcome.status, content: outcome.content,
+      pending_call_id: outcome.pending_call_id, iterations: outcome.iterations,
+      tokens: outcome.tokens, error: outcome.error,
+    };
   }
   function complete(state, content) {
     model(state, content);
@@ -286,7 +303,7 @@ export function createDemoService({ snapshot, save } = {}) {
       decision: null, decided_by: null };
     state.approvals.push(approval);
     const outcome = setOutcome(state, 'waiting_approval', null, id);
-    publish(state, 'approval_required', approval);
+    publish(state, 'approval_required', { ...approval, operation_id: state.turn.operation_id });
     return outcome;
   }
   function recordDecision(state, approvalId, decision) {
@@ -358,15 +375,16 @@ export function createDemoService({ snapshot, save } = {}) {
   function seed() {
     const first = addSession('工作区巡检', uid('session'));
     begin(first, '梳理一下工作区，看看有哪些待办。');
+    const operation_id = first.turn.operation_id;
     complete(first, '示例工作区已整理：可以查看子代理摘要、检查点和审计记录。\n试试发送一条消息，或模拟更新便笺来体验审批。');
     checkpoint(first, '巡检完成 · 初始检查点');
-    const review = { id: uid('run'), parent_session_id: first.row.id, parent_call_id: uid('call'),
+    const review = { id: uid('run'), operation_id, parent_session_id: first.row.id, parent_call_id: uid('call'),
       prompt: '整理示例工作区的目录摘要。', allowed_tools: ['demo_review'], max_iterations: 8, depth: 1, context: {} };
-    publish(first, 'subagent_started', { run_id: review.id });
+    publish(first, 'subagent_started', { run_id: review.id, operation_id }, lastSeq(first), operation_id);
     audit(first, 'subagent_started', { run_id: review.id });
     const result = { run_id: review.id, status: 'success', summary: '已汇总示例目录，未修改文件。', tokens: 156, steps: 3, detail: null };
     first.subagents.push({ task: review, result });
-    publish(first, 'subagent_finished', result);
+    publish(first, 'subagent_finished', { ...result, operation_id }, lastSeq(first), operation_id);
     audit(first, 'subagent_finished', { run_id: review.id, status: result.status });
     const pending = addSession('便笺更新', uid('session'));
     checkpoint(pending, '更新便笺前');

@@ -1,6 +1,7 @@
 import { mountSidebar } from './sidebar.js';
 import { code, el, kv, table } from './views.js';
 import { createWebService } from './web-service.js';
+import { projectOperations } from './demo-service.js';
 
 const $ = (id) => document.getElementById(id);
 const page = $('page');
@@ -77,6 +78,8 @@ function initChat() {
   const send = $('send');
   const messages = $('chat-stream');
   const events = $('event-stream');
+  const operations = $('operation-stream');
+  const operationSearch = $('operation-search');
   input.removeAttribute('maxlength'); // The API limits Unicode code points, not UTF-16 units.
   input.placeholder = '输入单轮问题…';
   messages.setAttribute('aria-label', '当前页面的聊天记录');
@@ -85,6 +88,19 @@ function initChat() {
   messages.append(emptyChat);
   const eventNote = (text) => events.replaceChildren(el('p', { class: 'empty' }, text));
   eventNote('暂无本轮事件。');
+  const renderOperations = (rows) => {
+    const term = operationSearch.value.trim().toLowerCase();
+    const visible = rows.filter((row) => `${row.label} ${row.kind} ${row.status} ${row.id} ${row.subagent?.summary ?? ''}`.toLowerCase().includes(term));
+    $('operation-results').textContent = `${visible.length} 个操作`;
+    operations.replaceChildren(...(visible.length ? visible.map((row) => el('article', { class: 'operation-item', 'data-operation-id': row.id },
+      el('div', { class: 'row-head' }, el('strong', {}, row.label), el('span', { class: `badge ${row.status}` }, row.status)),
+      el('p', { class: 'meta' }, `类型：${row.kind} · 事件：${row.events.length} · 审批：${row.approval_status ?? '无'} · 执行：${row.execution_status}`),
+      row.subagent?.summary && el('p', {}, `子代理：${row.subagent.summary}`),
+      el('details', {}, el('summary', {}, '展开过程事件'), ...row.events.map((event) => el('div', { class: 'meta' }, `${event.type ?? event.kind} · ${event.created_at ?? ''}`))))) :
+      [el('p', { class: 'empty' }, '暂无操作。')]));
+  };
+  operationSearch.oninput = () => renderOperations(currentOperations);
+  let currentOperations = [];
 
   const addMessage = (role, text) => {
     messages.append(el('article', { class: 'message' }, el('strong', {}, role),
@@ -111,6 +127,10 @@ function initChat() {
     input.value = '';
     try {
       const { result, events: rows, error } = await service.run(prompt);
+      currentOperations = projectOperations({ session: { id: result.run_id }, events: rows.map((event) => ({
+        ...event, type: event.kind, created_at: event.timestamp, payload: { ...event, operation_id: result.run_id },
+      })) });
+      renderOperations(currentOperations);
       if (result.success) addMessage('Harness', result.response || '（本轮无文本答复）');
       else {
         addMessage('未完成', error);

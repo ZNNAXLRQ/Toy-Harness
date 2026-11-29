@@ -60,7 +60,7 @@ const searchResult = (ui, result) => el('a', {
   'data-session-id': result.session_id, 'data-result-type': result.type,
 }, el('strong', {}, result.label || result.type), meta(`${result.type} · ${sessionName(ui, result.session_id)} · ${time(result.created_at)}`));
 const operationLink = (operation) => {
-  const page = operation.approval_status === 'pending' || operation.approval?.decision == null && (operation.approval || operation.status === 'pending_approval')
+  const page = operation.approval_status === 'pending'
     ? 'approvals.html' : 'tasks.html';
   const url = new URL(page, location.href);
   url.searchParams.set('session', operation.session_id);
@@ -163,7 +163,6 @@ function chat(s, ui) {
 function approvals(s, ui) {
   const requestedOperation = new URLSearchParams(location.search).get('operation');
   const requestedSession = requestedOperation ? new URLSearchParams(location.search).get('session') : null;
-  if (requestedOperation && !ui.filters.approvalOperation) ui.filters.approvalOperation = requestedOperation;
   const rows = ui.snapshots.flatMap((snapshot) => (snapshot.operations ?? []).flatMap((operation) =>
     (operation.approvals?.length ? operation.approvals : operation.approval ? [operation.approval] : [])
       .map((approval) => ({ ...approval, snapshot, operation }))));
@@ -183,19 +182,21 @@ function approvals(s, ui) {
       return (!requestedSession || a.session_id === requestedSession) &&
         (!requestedOperation || a.operation.id === requestedOperation) &&
         (!ui.filters.approval || status === ui.filters.approval) &&
-        (!ui.filters.approvalOperation || String(a.operation.id).toLowerCase().includes(ui.filters.approvalOperation.toLowerCase())) &&
-        (!ui.filters.approvalSearch || search.includes(ui.filters.approvalSearch.toLowerCase()));
+        (requestedOperation || !ui.filters.approvalOperation || String(a.operation.id).toLowerCase().includes(ui.filters.approvalOperation.toLowerCase())) &&
+        (requestedOperation || !ui.filters.approvalSearch || search.includes(ui.filters.approvalSearch.toLowerCase()));
     })
     .map((a) => {
        const status = a.status ?? a.decision ?? a.operation.approval?.status ?? 'pending';
       const operation = el('a', { href: operationLink({ ...a, status }), class: 'button' },
         status === 'pending' ? '打开审批' : '查看操作');
-      return taskItem(ui, a.session_id, a.created_at, rowHead(a.tool_name ?? a.operation.label, badge(status)),
+      const row = taskItem(ui, a.session_id, a.created_at, rowHead(a.tool_name ?? a.operation.label, badge(status)),
         meta(`${a.id} · 会话 ${a.session_id} · 操作 ${a.operation.id} · 调用 ${a.call_id ?? '—'} · ${time(a.created_at)}`),
         el('p', {}, a.description ?? '—'), a.decided_by && meta(`决策人：${a.decided_by}`), disclose('参数', a.arguments),
         status === 'pending' && actions(button('审阅请求', (e) => ui.approval(a, e.currentTarget), { 'data-focus': a.id, class: 'primary' })),
         status !== 'pending' && a.id === pendingFor(a.snapshot)?.id && actions(recovery(a.snapshot, ui, `resume:${a.id}`)),
         actions(operation));
+      row.dataset.operationId = a.operation.id;
+      return row;
     });
     list('approval-list', visible, '没有符合筛选条件的审批记录。');
   };
@@ -308,16 +309,17 @@ function tasks(s, ui) {
   const params = new URLSearchParams(location.search);
   const requestedOperation = params.get('operation');
   const requestedSession = requestedOperation ? params.get('session') : null;
-  if (requestedOperation && !ui.filters.operationSearch) ui.filters.operationSearch = requestedOperation;
   const render = () => {
-    const term = input.value.trim().toLowerCase();
+    // A deep link identifies one operation; do not let a stale free-text
+    // filter from a previous visit hide that exact target.
+    const term = requestedOperation ? '' : input.value.trim().toLowerCase();
     const rows = scoped(ui, ui.snapshots.flatMap((snapshot) => (snapshot.operations ?? []).map((operation) => ({ ...operation, snapshot }))),
       (operation) => operation.session_id)
       .filter((operation) => (!ui.filters.operationStatus || operation.status === ui.filters.operationStatus) &&
         (!requestedSession || operation.session_id === requestedSession) &&
         (!requestedOperation || operation.id === requestedOperation) &&
-        (!ui.filters.operationApproval || (operation.approval?.decision ?? 'pending') === ui.filters.operationApproval) &&
-        `${operation.label} ${operation.kind} ${operation.status} ${operation.session_id} ${sessionName(ui, operation.session_id)} ${operation.progress ?? ''} ${operation.subagent?.result?.status ?? operation.subagent?.status ?? ''}`.toLowerCase().includes(term));
+        (!ui.filters.operationApproval || (operation.approval_status ?? 'none') === ui.filters.operationApproval) &&
+        `${operation.id} ${operation.label} ${operation.kind} ${operation.status} ${operation.session_id} ${sessionName(ui, operation.session_id)} ${operation.progress ?? ''} ${operation.subagent?.result?.status ?? operation.subagent?.status ?? ''}`.toLowerCase().includes(term));
     list('operation-list', rows.map((operation) => el('article', {
       class: 'item stack', 'data-session-id': operation.session_id, 'data-operation-id': operation.id,
       'data-created-at': operation.created_at,
@@ -340,7 +342,7 @@ function tasks(s, ui) {
   select('operation-status', ui.filters.operationStatus, (value) => { ui.filters.operationStatus = value; render(); },
     [['', '全部状态'], ...['pending_approval', 'approved', 'denied', 'completed', 'success', 'running', 'failed', 'created'].map((key) => [key, labels[key] ?? key])]);
   select('operation-approval', ui.filters.operationApproval, (value) => { ui.filters.operationApproval = value; render(); },
-    [['', '全部审批'], ['pending', '待决定'], ['approved', '已批准'], ['denied', '已拒绝']]);
+    [['', '全部审批'], ['none', '无审批'], ['pending', '待决定'], ['approved', '已批准'], ['denied', '已拒绝']]);
   render();
 }
 

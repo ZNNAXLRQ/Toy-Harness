@@ -309,6 +309,13 @@ test('browser: workspace history, task ownership, settings keyboard, responsive 
   await main.ready(new URL(await main.evaluate('location.href')).pathname.endsWith('/tasks.html') ? 'tasks' : 'approvals');
   assert.ok(await main.evaluate('new URLSearchParams(location.search).has("session")'));
   assert.ok(await main.evaluate('new URLSearchParams(location.search).has("operation")'));
+  assert.equal(await main.evaluate(`{
+    const params = new URLSearchParams(location.search);
+    const operation = params.get('operation');
+    const session = params.get('session');
+    [...document.querySelectorAll('[data-operation-id], [data-session-id]')]
+      .filter((row) => row.dataset.operationId === operation && row.dataset.sessionId === session).length;
+  }`), 1);
   await main.open('index');
 
   const [first, selected, interrupted] = await main.evaluate('[...document.querySelector("#session-select").options].map(o => o.value)');
