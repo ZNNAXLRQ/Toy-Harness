@@ -29,11 +29,9 @@ function report(message = '') {
 function announced(message) { $('status').textContent = message; }
 
 function sortToolsByName(tools) {
-  return tools.map((tool, index) => ({ tool, index })).sort((a, b) => {
-    const left = a.tool.schema.function.name;
-    const right = b.tool.schema.function.name;
-    return left < right ? -1 : left > right ? 1 : a.index - b.index;
-  }).map(({ tool }) => tool);
+  // Keep the server registry order: it is the authoritative tool contract.
+  return tools.map((tool, index) => ({ tool, index })).sort((a, b) => a.index - b.index)
+    .map(({ tool }) => tool);
 }
 
 function initChrome() {
@@ -184,13 +182,16 @@ function initTools(tools, provider) {
   };
   input.oninput = render;
   render();
-  const section = el('section', { class: 'card panel stack' }, el('h2', {}, 'Web 运行能力'),
-    kv([['Provider 模式', provider === 'offline' ? '离线 FakeProvider（脚本化回放）' : '服务端配置的 Provider'],
-      ['聊天', '单轮'], ['工具策略', '只读'], ['事件返回', '随结果返回'], ['会话恢复', '不支持']]));
-  $('runtime-panel').replaceChildren(section);
-  const editor = mountProviderSettings({ get: service.getProviderSettings, save: service.saveProviderSettings,
-    report });
-  void editor.load();
+  const runtimePanel = $('runtime-panel');
+  if (runtimePanel) {
+    const section = el('section', { class: 'card panel stack' }, el('h2', {}, 'Web 运行能力'),
+      kv([['Provider 模式', provider === 'offline' ? '离线 FakeProvider（脚本化回放）' : '服务端配置的 Provider'],
+        ['聊天', '单轮'], ['工具策略', '只读'], ['事件返回', '随结果返回'], ['会话恢复', '不支持']]));
+    runtimePanel.replaceChildren(section);
+    const editor = mountProviderSettings({ get: service.getProviderSettings, save: service.saveProviderSettings,
+      report });
+    void editor.load();
+  }
 }
 
 let sidebar;
