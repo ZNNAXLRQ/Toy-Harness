@@ -132,9 +132,9 @@ test('browser: offline Web runs, current-turn events, live directory and isolate
 
   // Web history is tab-local: create a second session, search both persisted
   // Q&A bodies, and verify the result keeps the stable turn anchor.
-  await navigate('/html/sessions.html?mode=web');
-  await ready('sessions');
-  await evaluate(`document.querySelector('#new-session').value = '第二个 Web 会话'; document.querySelector('#new-session-form').requestSubmit()`);
+  await navigate('/html/index.html?mode=web');
+  await ready('chat');
+  await evaluate('document.querySelector(".new-link").click()');
   await ready('chat');
   await send('Only second Web body');
   await waitText('#chat-stream', 'Only second Web body');
@@ -154,6 +154,12 @@ test('browser: offline Web runs, current-turn events, live directory and isolate
   await navigate(`/html/index.html?mode=web&session=${encodeURIComponent(secondSession)}`);
   await ready('chat');
   assert.doesNotMatch(await text('#chat-stream'), /List my workspace/);
+
+  await navigate('/html/sessions.html?mode=web');
+  await ready('sessions');
+  assert.equal(await evaluate('document.querySelector("#session-empty").hidden'), false);
+  assert.equal(await evaluate('document.querySelector("#session-detail-content").hidden'), true);
+  assert.equal(await evaluate('new URLSearchParams(location.search).has("session")'), false);
 
   await evaluate(`document.querySelector('.task-nav a[href*="/tools.html?mode=web"]').click()`);
   await ready('tools');
@@ -717,8 +723,11 @@ test('browser: workspace history, task ownership, settings keyboard, responsive 
   await assertFocusedAndReachable('.new-link');
   await layoutKey('Enter', 13);
   await layout.ready('sessions');
-  await until(() => layout.evaluate('location.hash === "#new-session" && document.activeElement.id === "new-session"'), 'short viewport create form focused');
   assert.equal(await layout.selected(), last);
+  await layout.run('Page.navigate', { url: `${origin}/html/sessions.html` });
+  await layout.ready('sessions');
+  await until(() => layout.evaluate('document.querySelector("#session-detail-content").hidden'), 'short viewport session empty state');
+  assert.equal(await layout.evaluate('document.querySelector("#session-empty").hidden'), false);
 
   assert.deepEqual(exceptions, []);
   assert.ok(requests.length > 9);

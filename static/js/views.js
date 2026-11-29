@@ -201,6 +201,13 @@ function approvals(s, ui) {
 }
 
 function sessions(s, ui) {
+  if (!s.session) {
+    $('session-detail-content')?.setAttribute('hidden', '');
+    $('session-empty')?.removeAttribute('hidden');
+    return;
+  }
+  $('session-detail-content')?.removeAttribute('hidden');
+  $('session-empty')?.setAttribute('hidden', '');
   const input = $('session-search');
   const render = () => {
     const term = ui.filters.sessionSearch.trim().toLowerCase();

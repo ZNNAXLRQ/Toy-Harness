@@ -338,7 +338,10 @@ async function start() {
       renderNavigation(sessionRows);
       throw new Error('此标签页找不到链接中的会话；请从工作区历史打开可用会话。');
     }
-    if (sessionRows.length && !sessionId) {
+    if (route === 'sessions' && requested === null) {
+      await refresh();
+    }
+    else if (sessionRows.length && !sessionId) {
       const row = sessionRows.find(({ id }) => id === (requested ?? selected)) ?? sessionRows[0];
       switchSession(row.id, requested === null ? 'replaceState' : undefined);
     }
