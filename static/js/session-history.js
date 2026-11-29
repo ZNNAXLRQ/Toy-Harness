@@ -1,4 +1,4 @@
-// Web mode owns a tab-local namespace, separate from the demo adapter.
+// Web sessions use a tab-local namespace.
 const STORAGE_KEY = 'toy-harness.web.sessions.v3';
 const LEGACY_STORAGE_KEYS = ['toy-harness-web-sessions-v2', 'toy-harness-web-sessions-v1'];
 
@@ -24,6 +24,14 @@ export function saveSessionHistory(sessions) {
 export function createBrowserSession(title = '新会话') {
   const id = `web-${crypto.randomUUID?.() || `${now()}-${Math.random()}`}`;
   return { id, title: title.trim() || '新会话', created_at: now(), updated_at: now(), turns: [] };
+}
+
+export function renameBrowserSession(session, title) {
+  const value = title.trim();
+  if (!value) throw new Error('会话名称不能为空。');
+  session.title = value;
+  session.updated_at = now();
+  return session;
 }
 
 export function findBrowserSession(sessions, requested) {

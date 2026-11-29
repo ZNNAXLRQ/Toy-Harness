@@ -24,7 +24,7 @@ test('each HTML document owns one stylesheet and works as a static navigation ta
     assert.match(html, /<script type="module" src="\.\.\/js\/app\.js"><\/script>/);
     assert.match(html, /<div id="sidebar-slot"><\/div>\s*<main\b/);
     assert.doesNotMatch(html, /class="sidebar\b|id="session-history"/);
-    assert.match(html, /示例模式/);
+    assert.match(html, /Web 模式/);
   }
 });
 

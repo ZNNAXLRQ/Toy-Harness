@@ -15,13 +15,13 @@
   <main id="main" tabindex="-1">
     <header class="masthead">
       <div><h1 id="page-title" tabindex="-1">设置</h1><p>管理本机项目的 OpenAI-compatible Provider 连接。</p></div>
-      <div class="header-tools"><label class="workspace" for="session-select"><span class="sr-only">当前会话</span><select id="session-select" disabled><option>加载中…</option></select></label><span class="badge mode">示例模式</span><span class="avatar" aria-hidden="true">U</span></div>
+      <div class="header-tools"><label class="workspace" for="session-select"><span class="sr-only">当前会话</span><select id="session-select" disabled><option>加载中…</option></select></label><span class="badge mode">Web 模式</span><span class="avatar" aria-hidden="true">U</span></div>
     </header>
     <div class="content">
       <div id="error" class="notice error" role="alert" hidden></div>
       <p id="storage-warning" class="notice error" role="alert" hidden>无法读取或保存标签页状态；此时换页或刷新可能丢失演示进度。</p>
       <div id="status" class="sr-only" role="status"></div>
-      <p id="loading" class="empty">正在加载本地演示…</p>
+      <p id="loading" class="empty">正在加载 Web 页面…</p>
       <button type="button" id="retry" hidden>重试</button>
       <div id="page" data-page="settings" aria-busy="true" hidden>
         <div class="stack">
@@ -30,6 +30,7 @@
             <button type="button" id="runtime-tab" role="tab" aria-controls="runtime-panel" aria-selected="false" tabindex="-1">运行环境</button>
           </div>
           <section class="card panel" id="llm-panel" role="tabpanel" aria-labelledby="llm-tab" tabindex="0"><h2>模型配置</h2><dl id="llm-config" class="kv"></dl><div id="provider-editor"></div></section>
+          <section class="card panel" aria-labelledby="current-session-title"><h2 id="current-session-title">当前会话</h2><dl id="current-session-summary" class="kv"></dl><form id="current-session-form" class="actions"><label class="field grow" for="current-session-name">会话名称<input id="current-session-name" name="name" maxlength="80" required></label><button type="submit" class="primary">保存名称</button><span id="current-session-status" class="meta" role="status"></span></form></section>
           <section class="card panel" id="runtime-panel" role="tabpanel" aria-labelledby="runtime-tab" tabindex="0" hidden><h2>运行环境</h2><dl id="runtime-config" class="kv"></dl></section>
         </div>
       </div>
