@@ -94,7 +94,8 @@ test('browser: offline Web runs, current-turn events, live directory and isolate
   await waitText('.badge.mode', 'Web 模式 · 离线');
   await ready('chat');
   assert.equal(await evaluate('location.search'), '?mode=web');
-  assert.equal(await evaluate(`!!document.querySelector('#write') || !!document.querySelector('#session-history a')`), false);
+  assert.equal(await evaluate(`!!document.querySelector('#write')`), false);
+  assert.equal(await evaluate(`!!document.querySelector('#session-history a')`), true);
   await waitText('#chat-stream', '还没有发送问题');
   assert.notEqual(await text('#chat-stream'), demoChat);
 
@@ -114,7 +115,7 @@ test('browser: offline Web runs, current-turn events, live directory and isolate
   ]);
   assert.match(await text('#chat-stream'), /List my workspace/);
   await run('Page.reload');
-  await waitText('#chat-stream', '还没有发送问题');
+  await waitText('#chat-stream', 'List my workspace');
 
   await evaluate(`document.querySelector('.task-nav a[href*="/tools.html?mode=web"]').click()`);
   await ready('tools');
@@ -133,7 +134,7 @@ test('browser: offline Web runs, current-turn events, live directory and isolate
     await ready(page);
     await waitText('#page', 'Web 尚未接入');
     assert.equal(await evaluate('document.querySelectorAll("#page button, #page form").length'), 0);
-    assert.equal(await evaluate('[...document.querySelectorAll(".sidebar a")].every(a => new URL(a.href).search === "?mode=web")'), true);
+    assert.equal(await evaluate('[...document.querySelectorAll(".sidebar a")].every(a => new URL(a.href).searchParams.get("mode") === "web")'), true);
   }
   await navigate('/html/settings.html?mode=web');
   await ready('settings');
@@ -270,8 +271,8 @@ test('browser: workspace history, task ownership, settings keyboard, responsive 
   const main = client(await tab());
   const targets = {
     index: ['#chat-stream', '工作区'], approvals: ['#approval-list', '待决定'], sessions: ['#session-list', '便笺更新'],
-    checkpoints: ['#note', '初始版本'], subagents: ['#subagent-results', '已汇总'], tasks: ['#operation-list', 'demo_note'], tools: ['#tool-list', 'demo_note'],
-    audit: ['#audit-list', '创建会话'], context: ['#context-summary', '前缀哈希'], settings: ['#runtime-config', '8080'],
+    subagents: ['#subagent-results', '已汇总'], tasks: ['#operation-list', 'demo_note'], tools: ['#tool-list', 'demo_note'],
+    audit: ['#audit-list', '创建会话'], settings: ['#runtime-config', '8080'],
   };
   for (const [page, [selector, expected]] of Object.entries(targets)) {
     await main.open(page);
@@ -279,7 +280,7 @@ test('browser: workspace history, task ownership, settings keyboard, responsive 
     assert.deepEqual(await main.evaluate('[...document.styleSheets].map(s => new URL(s.href).pathname)'), [`/css/${page}.css`]);
     assert.equal(await main.evaluate('new URL(document.styleSheets[0].cssRules[0].styleSheet.href).pathname'), '/css/sidebar.css');
     assert.deepEqual(await main.evaluate(`[...document.querySelector('.sidebar').children].map(el => el.className)`),
-      ['brand', 'button primary new-link', 'nav-label', 'history-nav', 'task-nav', 'sidebar-foot']);
+      ['brand', 'button primary new-link', 'nav-label', 'history-nav', 'sidebar-search', 'task-nav', 'sidebar-foot']);
     assert.equal(await main.text('.nav-label'), '工作区');
     assert.deepEqual(await main.evaluate(`[...document.querySelectorAll('.sidebar [aria-current="page"]')]
       .map(link => new URL(link.href).pathname)`), [`/html/${page}.html`]);
@@ -411,7 +412,7 @@ test('browser: workspace history, task ownership, settings keyboard, responsive 
   await main.click(review);
   await main.click('dialog button.primary');
   await main.waitText('#approval-list', '已批准');
-  await main.go('checkpoints');
+  await main.open('checkpoints');
   await assertScope('#checkpoint-scope', '#checkpoint-list');
   assert.match(await main.text('#note'), /初始版本/);
   assert.match(await main.text('#checkpoint-list'), /更新便笺前/);

@@ -165,14 +165,11 @@ export function searchSnapshot(snapshot, query = '', scope = 'session') {
   if (!term) return [];
   const matches = [];
   const haystack = (value) => JSON.stringify(value ?? '').toLocaleLowerCase().includes(term);
-  if (scope === 'session') {
-    for (const message of snapshot?.messages ?? []) if (haystack(message)) matches.push({ type: 'message', session_id: snapshot.session.id,
-      id: message.id, anchor: `message-${message.id}`, created_at: message.created_at, label: message.content ?? '' });
-    for (const event of snapshot?.events ?? []) if (haystack(event)) matches.push({ type: 'event', session_id: snapshot.session.id,
-      id: event.type, created_at: event.created_at, label: event.type });
-  } else {
-    for (const operation of projectOperations(snapshot)) if (haystack(operation)) matches.push({ type: 'operation', ...operation });
-  }
+  for (const message of snapshot?.messages ?? []) if (haystack(message)) matches.push({ type: 'message', session_id: snapshot.session.id,
+    id: message.id, anchor: `message-${message.id}`, created_at: message.created_at, label: message.content ?? '' });
+  for (const event of snapshot?.events ?? []) if (haystack(event)) matches.push({ type: 'event', session_id: snapshot.session.id,
+    id: event.type, created_at: event.created_at, label: event.type });
+  for (const operation of projectOperations(snapshot)) if (haystack(operation)) matches.push({ type: 'operation', ...operation });
   return matches.sort((a, b) => b.created_at - a.created_at);
 }
 
