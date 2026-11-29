@@ -78,7 +78,7 @@ export function projectOperations(snapshot = {}, { descending = true } = {}) {
   };
   for (let index = 0; index < sourceEvents.length; index++) {
     const event = sourceEvents[index]; const kind = eventKind(event); const payload = eventPayload(event);
-    if (hasDemoTurns && kind === 'rollback_performed') {
+    if (kind === 'rollback_performed') {
       const checkpointId = asString(payload.checkpoint?.id ?? payload.checkpoint_id) ?? 'unknown';
       const eventId = asString(event.id ?? payload.event_id ?? payload.rollback_id);
       const rollbackId = eventId ?? `rollback:${checkpointId}:${index}`;
@@ -90,14 +90,20 @@ export function projectOperations(snapshot = {}, { descending = true } = {}) {
       continue;
     }
     if (hasDemoTurns && kind === 'user_message') startTurn(event, index, `turn:${asString(event.seq ?? payload.seq ?? index)}`, payload.content ?? kind);
-    else if (hasDemoTurns && kind === 'checkpoint_created') {
+    else if (kind === 'checkpoint_created') {
       const checkpointId = asString(payload.checkpoint_id ?? payload.id) ?? `checkpoint:${index}`;
       const parent = resolve(payload.operation_id ?? payload.parent_operation_id);
       current = parent && rows.get(parent)
         ? rows.get(parent)
         : ensure(event, 'checkpoint', 'created', payload.description ?? checkpointId, eventTime(event), checkpointId);
       eventRows.push({ event, row: current, index });
-      if (!parent) activeTurn = null;
+      attach(current, 'events', event, checkpointId);
+      current.checkpoint = payload;
+      // A manual checkpoint is a side operation.  It must not replace an
+      // active turn, especially while that turn is waiting for approval.
+      if (parent) current = rows.get(parent);
+      else current = activeTurn;
+      continue;
     } else if (hasDemoTurns && (kind === 'subagent_started' || kind === 'subagent_finished')) {
       const run = asString(payload.run_id) ?? `run:${index}`;
       current = activeTurn ?? ensure(event, 'subagent', payload.status ?? (kind === 'subagent_started' ? 'running' : 'success'),

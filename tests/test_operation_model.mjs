@@ -159,3 +159,42 @@ test('projects completed-demo rollbacks as independently targetable operations',
     assert.equal(resolveOperationTarget(rows, { session_id: id, operation_id: rollback.id }), rollback);
   }
 });
+
+test('keeps checkpoints and repeated rollbacks independently targetable in a blank session', async () => {
+  const service = createDemoService();
+  const session = await service.createSession('blank');
+  const checkpoint = await service.createCheckpoint(session.id, 'blank checkpoint');
+  await service.rollback(session.id, checkpoint.id);
+  await service.rollback(session.id, checkpoint.id);
+
+  const rows = projectOperations(await service.getSession(session.id), { descending: false });
+  const checkpointRow = rows.find((row) => row.kind === 'checkpoint');
+  const rollbacks = rows.filter((row) => row.kind === 'rollback');
+  assert.ok(checkpointRow);
+  assert.equal(checkpointRow.last_event.type, 'checkpoint_created');
+  assert.equal(rollbacks.length, 2);
+  assert.notEqual(rollbacks[0].id, rollbacks[1].id);
+  assert.ok(rollbacks.every((row) => row.session_id === session.id));
+  assert.ok(rollbacks.every((row) => resolveOperationTarget(rows, {
+    session_id: session.id, operation_id: row.id,
+  }) === row));
+});
+
+test('does not let a checkpoint steal a waiting approval turn', async () => {
+  const service = createDemoService();
+  const id = 'session-010';
+  const initial = await service.getSession(id);
+  const approval = initial.approvals.find(({ decision }) => decision == null);
+  const checkpoint = await service.createCheckpoint(id, 'while waiting');
+  await service.decide(id, approval.id, 'approved');
+  await service.resume(id, approval.id);
+
+  const rows = projectOperations(await service.getSession(id), { descending: false });
+  const turn = rows.find((row) => row.id === 'turn:1');
+  const checkpointRow = rows.find((row) => row.id === checkpoint.id);
+  assert.equal(turn.approval_status, 'approved');
+  assert.equal(turn.status, 'completed');
+  assert.equal(turn.last_event.type, 'turn_completed');
+  assert.equal(checkpointRow.kind, 'checkpoint');
+  assert.deepEqual(checkpointRow.events.map(({ type }) => type), ['checkpoint_created']);
+});
