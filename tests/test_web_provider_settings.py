@@ -38,13 +38,17 @@ def test_api_requires_explicit_same_origin_for_writes(tmp_path: Path):
 
 
 @pytest.mark.parametrize("quote", ["'", '"'])
-def test_multiline_managed_values_are_rejected_without_partial_replacement(tmp_path: Path, quote: str):
+@pytest.mark.parametrize("escaped", [False, True])
+def test_multiline_managed_values_are_rejected_without_partial_replacement(
+    tmp_path: Path, quote: str, escaped: bool
+):
     env = tmp_path / ".env"
+    continuation = "\\" if escaped else ""
     original = (
         "# before\n"
         "OTHER=keep\n"
         f"BASE_URL=https://old.invalid\n"
-        f"OPENAI_API_KEY={quote}old-secret\n"
+        f"OPENAI_API_KEY={quote}old-secret{continuation}\n"
         "old-secret-tail"
         f"{quote}\n"
         "# after\n"
@@ -70,6 +74,34 @@ def test_api_maps_multiline_env_parse_error_without_secret(tmp_path: Path, quote
         f"OPENAI_API_KEY={quote}{secret}\nsecret-tail{quote}\n",
         encoding="utf-8",
     )
+    with TestClient(create_app(tmp_path, offline=True, provider_env_file=env),
+                    base_url="http://127.0.0.1:8080") as client:
+        response = client.get("/api/provider-settings")
+    assert response.status_code == 422
+    assert response.json() == {"error": "invalid_provider_settings"}
+    assert secret not in response.text
+
+
+def test_get_rejects_private_base_url_from_file_without_echoing_it(tmp_path: Path):
+    env = tmp_path / ".env"
+    secret = "file-url-secret"
+    env.write_text(f"BASE_URL=https://user:{secret}@campus.invalid\n", encoding="utf-8")
+    with TestClient(create_app(tmp_path, offline=True, provider_env_file=env),
+                    base_url="http://127.0.0.1:8080") as client:
+        response = client.get("/api/provider-settings")
+    assert response.status_code == 422
+    assert response.json() == {"error": "invalid_provider_settings"}
+    assert secret not in response.text
+
+
+def test_get_rejects_private_base_url_from_process_environment_without_echoing_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    secret = "process-url-secret"
+    monkeypatch.setenv("BASE_URL", f"https://user:{secret}@campus.invalid")
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    env = tmp_path / ".env"
+    env.write_text("# no endpoint in file\n", encoding="utf-8")
     with TestClient(create_app(tmp_path, offline=True, provider_env_file=env),
                     base_url="http://127.0.0.1:8080") as client:
         response = client.get("/api/provider-settings")

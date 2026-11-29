@@ -75,7 +75,11 @@ def _parse(path: Path) -> tuple[list[str], dict[str, str]]:
         cursor, escaped, closed = match.end(), False, False
         while cursor < len(text):
             char = text[cursor]
-            if char == "\n" and not escaped:
+            # A physical newline always ends the assignment.  In particular,
+            # do not let a backslash escape it: python-dotenv may decode that
+            # form as a multiline value, while the writer only replaces one
+            # physical line and could otherwise leave stale secret fragments.
+            if char in "\r\n":
                 break
             if char == quote and not escaped:
                 closed = True
@@ -119,10 +123,14 @@ def read_settings(path: Path = ENV_FILE) -> dict:
     model, model_overridden = _env_value("MODEL", file_values)
     provider, provider_overridden = _env_value("PROVIDER", file_values)
     key, key_overridden = _env_value("OPENAI_API_KEY", file_values)
+    # Never expose an invalid legacy endpoint verbatim.  Besides making the
+    # value unusable for a connection, credentials embedded in an URL must not
+    # reach the browser; the API layer maps this stable error to a generic 422.
+    public_base_url = _validate_url(base_url) if base_url else ""
     return {
         "provider": provider or DEFAULT_PROVIDER,
         "model": model or DEFAULT_MODEL,
-        "base_url": base_url or "",
+        "base_url": public_base_url,
         "api_key_configured": bool(key),
         "overrides": {"provider": provider_overridden, "model": model_overridden,
                       "base_url": base_overridden, "api_key": key_overridden},
