@@ -190,7 +190,7 @@ function initChat() {
   const session = sessions.find((s) => s.id === currentSessionId);
   $('chat-session').textContent = `会话 · ${session.title}`;
   $('operations-title').textContent = '本轮操作';
-  document.querySelector('.event-panel .meta').textContent = '事件按操作归并 · 随结果返回 · 非实时推送';
+  document.querySelector('.event-panel .meta').textContent = '运行中增量显示事件，按操作归并';
   $('write').remove();
   const input = $('message');
   const send = $('send');
@@ -202,9 +202,9 @@ function initChat() {
   messages.setAttribute('aria-label', '当前页面的聊天记录');
   const emptyChat = el('p', { class: 'empty' }, '还没有发送问题。');
   messages.append(emptyChat);
-  // Web returns a complete event batch with each result. Keep the legacy
+  // Web renders each event incrementally as it arrives. Keep the legacy
   // stream node only for transport/empty-state notices; actual events are
-  // rendered once, inside their owning operation below.
+  // rendered inside their owning operation below.
   const eventStream = $('event-stream');
   const eventNote = (text) => eventStream?.replaceChildren(el('p', { class: 'empty' }, text));
   eventNote('暂无本轮操作。');
@@ -272,13 +272,28 @@ function initChat() {
     announced('正在运行本轮。');
     currentOperations = [];
     renderOperations(currentOperations);
-    eventNote('正在运行；事件将在本轮结束后显示。');
+    eventNote('正在运行，等待本轮事件…');
     const ownerId = currentSessionId;
     const turn = { id: stableTurnId(), prompt, response: '', events: [], created_at: Date.now() };
     session.turns.push(turn); session.updated_at = Date.now(); saveSessionHistory(sessions); renderHistory();
     input.value = '';
+    const streamEvents = [];
+    let streamResult;
     try {
-      const { result, events: rows, error } = await service.run(prompt, requestTools());
+      await service.runStream(prompt, {
+        onEvent: (event) => {
+          streamEvents.push(event);
+          currentOperations = projectOperations({ session: { id: event.run_id }, events: streamEvents });
+          renderOperations(currentOperations);
+        },
+        onResult: (result, rows) => {
+          streamResult = result;
+          if (Array.isArray(rows) && rows.length) streamEvents.splice(0, streamEvents.length, ...rows);
+        },
+      }, requestTools());
+      const result = streamResult;
+      const rows = streamEvents;
+      const error = result.error ? (result.error === 'tool_denied' ? '工具被服务端拒绝，本轮已结束。' : 'Agent 未能完成本轮。') : null;
       currentOperations = projectOperations({ session: { id: result.run_id }, events: rows });
       renderOperations(currentOperations);
       eventNote('本轮事件已归入对应操作。');
@@ -291,13 +306,20 @@ function initChat() {
       if (ownerId === currentSessionId) renderHistory();
       announced(result.success ? '已收到本轮答复和事件。' : '本轮失败，已显示服务端返回的事件。');
     } catch (cause) {
-      currentOperations = [];
-      renderOperations(currentOperations);
+      turn.events = streamEvents;
+      if (streamEvents.length) {
+        currentOperations = projectOperations({ session: { id: streamEvents[0].run_id }, events: streamEvents });
+        renderOperations(currentOperations);
+        eventNote('本轮连接中断；已保留收到的事件。');
+      } else {
+        currentOperations = [];
+        renderOperations(currentOperations);
+        eventNote('未收到本轮事件；未收到本轮操作。');
+      }
       turn.response = cause.message;
       saveSessionHistory(sessions);
       if (ownerId === currentSessionId) renderHistory();
       report(cause.message);
-      eventNote('未收到本轮事件；未收到本轮操作。');
       announced('未收到本轮结果。');
     } finally {
       busy = send.disabled = input.readOnly = false;
