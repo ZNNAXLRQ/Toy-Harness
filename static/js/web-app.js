@@ -44,10 +44,86 @@ function currentSession() {
   return found || createSession();
 }
 function sessionUrl(id, anchor = '') { return searchHref({ session_id: id, anchor }, location); }
+function detailUrl(id, anchor = '') {
+  const url = new URL('sessions.html', location.href);
+  url.searchParams.set('mode', 'web');
+  url.searchParams.set('session', id);
+  if (anchor) url.hash = anchor;
+  return `${url.pathname}${url.search}${url.hash}`;
+}
 function searchRows(query, scope = 'workspace') {
   return searchBrowserSessions(sessions, query, { scope, sessionId: currentSessionId });
 }
 function renderSearch(target, rows) { target.replaceChildren(...(rows.length ? rows.map((r) => el('a', { class: 'search-result', href: searchHref(r) }, el('strong', {}, r.label), el('span', { class: 'meta' }, `${r.type} · ${r.session_id}${r.anchor ? ` · ${r.anchor}` : ''}`))) : [el('p', { class: 'empty' }, '没有匹配结果。')])); }
+
+function renderNavigation() {
+  const selector = $('session-select');
+  if (selector) {
+    selector.replaceChildren(...sessions.map((session) => el('option', { value: session.id }, session.title)));
+    selector.value = currentSessionId;
+    selector.disabled = sessions.length === 0;
+    selector.onchange = () => location.assign(sessionUrl(selector.value));
+  }
+  const history = $('session-history');
+  history.replaceChildren(...sessions.map((session) => el('a', {
+    href: sessionUrl(session.id), 'data-session-id': session.id,
+    'aria-current': session.id === currentSessionId ? 'page' : null,
+  }, session.title)));
+  for (const link of sidebar?.querySelectorAll('[data-current-session]') ?? []) {
+    link.href = detailUrl(currentSessionId, link.hash.slice(1));
+  }
+}
+
+function renderSessionTable(rows = sessions) {
+  const body = $('session-list');
+  if (!body) return;
+  body.replaceChildren(...(rows.length ? rows.map((session) => el('tr', { 'data-session-id': session.id },
+    el('th', { scope: 'row' }, session.title),
+    el('td', {}, new Date(session.updated_at).toLocaleString()),
+    el('td', {}, `${session.turns.length} 个问答轮次`),
+    el('td', {}, el('a', { href: sessionUrl(session.id) }, '打开详情')))) :
+    [el('tr', {}, el('td', { colspan: 4 }, el('p', { class: 'empty' }, '还没有会话。')))]));
+}
+
+function renderSessionDetail() {
+  const session = sessions.find((row) => row.id === currentSessionId);
+  if (!session) return;
+  $('session-summary')?.replaceChildren(...[['会话 ID', session.id], ['消息轮次', session.turns.length],
+    ['状态', '浏览器本地历史'], ['最近更新', new Date(session.updated_at).toLocaleString()]]
+    .flatMap(([key, value]) => [el('dt', {}, key), el('dd', {}, value)]));
+  $('recovery-action')?.replaceChildren(el('p', { class: 'notice' },
+    '真实 Web 服务未提供恢复、检查点或回滚 API；当前详情仅展示浏览器保存的历史，不能伪造服务端状态。'));
+  $('context-recovery-action')?.replaceChildren(el('p', { class: 'notice' },
+    'Web 每轮只提交当前问题。上下文、恢复和检查点能力尚未由正式后端提供；本页保留当前会话的可审计正文。'));
+  $('checkpoint-session')?.replaceChildren(session.title);
+  $('checkpoint-count')?.replaceChildren(`${session.turns.length} 个轮次`);
+  $('checkpoint-list')?.replaceChildren(el('p', { class: 'empty' }, '正式 Web 服务未提供检查点。'));
+  $('rollback-result')?.replaceChildren(el('p', { class: 'notice' }, '真实 Web 服务未提供回滚接口。'));
+  $('note')?.replaceChildren('Web 模式没有本地便笺写入。');
+  $('context-session')?.replaceChildren(session.title);
+  $('turn-summary')?.replaceChildren(...[['会话状态', '本地历史'], ['未完成轮次', '无（单轮请求）'],
+    ['消息轮次', session.turns.length]].flatMap(([key, value]) => [el('dt', {}, key), el('dd', {}, value)]));
+}
+
+function initSessionPage() {
+  renderSessionTable();
+  renderSessionDetail();
+  const input = $('session-search');
+  const scope = $('session-search-scope');
+  const result = $('session-search-results');
+  const render = () => {
+    const rows = searchRows(input?.value, scope?.value || 'workspace');
+    renderSearch(result, rows);
+  };
+  input?.addEventListener('input', render);
+  scope?.addEventListener('change', render);
+  $('new-session-form')?.addEventListener('submit', (event) => {
+    event.preventDefault();
+    const created = createSession($('new-session').value);
+    currentSessionId = created.id;
+    location.assign(sessionUrl(created.id));
+  });
+}
 
 function sortToolsByName(tools) {
   return tools.map((tool, index) => ({ tool, index })).sort((a, b) => {
@@ -144,7 +220,7 @@ function initChat() {
     announced('正在运行本轮。');
     eventNote('正在运行；事件将在本轮结束后显示。');
     const ownerId = currentSessionId;
-    const turn = { id: stableTurnId(), prompt, response: '', events: [] };
+    const turn = { id: stableTurnId(), prompt, response: '', events: [], created_at: Date.now() };
     session.turns.push(turn); session.updated_at = Date.now(); saveSessionHistory(sessions); renderHistory();
     input.value = '';
     try {
@@ -216,10 +292,19 @@ async function start() {
   try {
     sessions = loadSessionHistory();
     currentSessionId = currentSession().id;
+    if (route === 'context' || route === 'checkpoints') {
+      const target = new URL('sessions.html', location.href);
+      target.searchParams.set('mode', 'web');
+      target.searchParams.set('session', currentSessionId);
+      target.hash = route === 'context' ? 'context' : 'checkpoint-rollback';
+      location.replace(target.href);
+      return;
+    }
     if (!sidebar) {
       sidebar = await mountSidebar($('sidebar-slot'));
       initSidebar(sidebar);
     }
+    renderNavigation();
     if (Object.hasOwn(descriptions, route) && !['sessions', 'context', 'checkpoints'].includes(route)) {
       page.replaceChildren(el('section', { class: 'card panel stack' }, el('h2', {}, 'Web 尚未接入'),
         el('p', { class: 'empty' }, descriptions[route])));
@@ -227,26 +312,7 @@ async function start() {
       const provider = await service.getRuntime();
       mode.textContent = provider === 'offline' ? 'Web 模式 · 离线' : 'Web 模式 · 已配置 Provider';
       if (route === 'chat') initChat();
-      else if (route === 'sessions') {
-        const current = sessions.find((s) => s.id === currentSessionId);
-        page.querySelector('#session-summary')?.replaceChildren(...[['会话 ID', current.id], ['消息轮次', current.turns.length], ['状态', '本地历史']].flatMap(([k, v]) => [el('dt', {}, k), el('dd', {}, v)]));
-        page.querySelector('#recovery-action')?.replaceChildren(el('p', { class: 'meta' }, '真实 Web 服务未提供恢复 API；只能查看浏览器保存的历史。'));
-        $('new-session-form').onsubmit = (event) => {
-          event.preventDefault();
-          const row = createSession($('new-session').value);
-          location.assign(sessionUrl(row.id));
-        };
-        $('context-recovery-action')?.replaceChildren(el('p', { class: 'notice' }, 'Web 服务未提供恢复、检查点或回滚 API；以下上下文仅来自本浏览器保存的当前会话。'));
-      } else if (route === 'context' || route === 'checkpoints') {
-        const current = sessions.find((s) => s.id === currentSessionId);
-        page.replaceChildren(el('section', { class: 'card panel stack' },
-          el('h2', {}, route === 'context' ? '会话上下文' : '检查点与回滚'),
-          el('p', { class: 'meta' }, `当前会话：${current.title} · ${current.turns.length} 个问答轮次`),
-          el('p', { class: 'notice' }, route === 'context'
-            ? 'Web 每轮只提交当前问题；服务端没有上下文读取或恢复接口。浏览器本地历史可在会话详情查看。'
-            : 'Web 服务没有检查点或回滚接口；真实状态不会被模拟修改。'),
-          el('a', { class: 'button', href: `sessions.html?mode=web&session=${current.id}#${route === 'context' ? 'context' : 'checkpoint-rollback'}` }, '打开会话详情')));
-      }
+      else if (route === 'sessions') initSessionPage();
       else if (route === 'tools') initTools(await service.listTools());
       else if (route === 'settings') initSettings(provider);
     }
