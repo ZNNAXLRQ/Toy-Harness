@@ -14,6 +14,17 @@ const intro = document.querySelector('.masthead p');
 const footer = document.querySelector('main > footer');
 let sessions = [];
 let currentSessionId;
+const TOOL_PREFS = 'toy-harness.web.tools.v1';
+function readToolPrefs() {
+  try { const value = JSON.parse(localStorage.getItem(TOOL_PREFS)); return Array.isArray(value) ? value : null; }
+  catch { $('storage-warning').hidden = false; return null; }
+}
+function writeToolPrefs(value) {
+  try { localStorage.setItem(TOOL_PREFS, JSON.stringify(value)); }
+  catch { $('storage-warning').hidden = false; }
+}
+function selectedTools() { return readToolPrefs() ?? ['read_file', 'list_files']; }
+function requestTools() { return readToolPrefs() ?? undefined; }
 const descriptions = {
   approvals: 'Web 不提供审批队列或人工审批操作；不允许的工具由服务端直接拒绝。',
   tasks: 'Web 不提供操作队列或服务端会话状态；请在聊天页查看本轮事件。',
@@ -233,7 +244,7 @@ function initChat() {
     session.turns.push(turn); session.updated_at = Date.now(); saveSessionHistory(sessions); renderHistory();
     input.value = '';
     try {
-      const { result, events: rows, error } = await service.run(prompt);
+      const { result, events: rows, error } = await service.run(prompt, requestTools());
       if (result.success) turn.response = result.response || '（本轮无文本答复）';
       else {
         turn.response = error;
@@ -267,22 +278,38 @@ function initChat() {
 function initTools(tools) {
   $('tools-title').textContent = '已注册的 Web 工具';
   page.querySelector('.meta').textContent = '来自实际工具注册表；只能通过聊天由 Agent 调用 Web 允许的工具。';
-  page.querySelector('.panel-foot').textContent = '当前限制：只读。标为「未启用」的工具不可调用；此页不提供执行入口。';
+  page.querySelector('.panel-foot').textContent = '当前限制：仅允许既有只读工具；选择会保存并随下一轮聊天请求发送。';
   const columns = page.querySelector('thead tr');
   columns.deleteCell(2);
   const input = $('tool-search');
   const sortedTools = sortToolsByName(tools);
   const render = () => {
     const term = input.value.trim().toLowerCase();
-    table('tool-list', sortedTools.filter(({ schema: { function: { name, description } } }) =>
+    const rows = sortedTools.filter(({ schema: { function: { name, description } } }) =>
       `${name} ${description ?? ''}`.toLowerCase().includes(term))
-      .map(({ schema: { function: { name, description, parameters } }, enabled }) => [name, description ?? '—',
-        el('span', { class: 'badge' }, enabled ? '已启用 · 只读' : '未启用'),
-        el('details', {}, el('summary', {}, '参数 Schema'), code(parameters))]), '没有匹配的工具。');
+       .map(({ schema: { function: { name, description, parameters } }, enabled, selectable }) => {
+         const checked = selectedTools().includes(name);
+         const toggle = el('label', { class: 'tool-toggle' },
+           el('input', { type: 'checkbox', checked, disabled: !selectable, 'aria-label': `${name} 工具开关` }));
+          const status = el('span', { class: 'badge' }, enabled && checked ? '已启用 · 只读' : selectable ? '未启用' : '受限 · 不可用');
+          toggle.querySelector('input').onchange = (event) => {
+           const current = new Set(selectedTools());
+           if (event.target.checked) current.add(name); else current.delete(name);
+           writeToolPrefs([...current].filter((item) => tools.some(({ schema }) => schema.function.name === item &&
+             schema.function.name && READABLE.has(item))));
+            status.textContent = event.target.checked ? '已启用 · 只读' : '未启用';
+         };
+         return [name, description ?? '—',
+            el('span', {}, toggle, status),
+         el('details', {}, el('summary', {}, '参数 Schema'), code(parameters))];
+        });
+    table('tool-list', rows, '没有匹配的工具。');
   };
   input.oninput = render;
   render();
 }
+
+const READABLE = new Set(['read_file', 'list_files']);
 
 function initSettings(provider) {
   const section = el('section', { class: 'card panel stack' }, el('h2', {}, 'Web 运行能力'),
