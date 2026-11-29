@@ -99,6 +99,12 @@ function renderSessionDetail() {
   $('checkpoint-count')?.replaceChildren(`${session.turns.length} 个轮次`);
   $('checkpoint-list')?.replaceChildren(el('p', { class: 'empty' }, '正式 Web 服务未提供检查点。'));
   $('rollback-result')?.replaceChildren(el('p', { class: 'notice' }, '真实 Web 服务未提供回滚接口。'));
+  const checkpointForm = $('checkpoint-form');
+  checkpointForm?.addEventListener('submit', (event) => event.preventDefault());
+  checkpointForm?.querySelectorAll('input, button').forEach((control) => { control.disabled = true; });
+  $('checkpoint-scope')?.setAttribute('disabled', '');
+  $('rollback-target')?.setAttribute('disabled', '');
+  $('rollback-review')?.setAttribute('disabled', '');
   $('note')?.replaceChildren('Web 模式没有本地便笺写入。');
   $('context-session')?.replaceChildren(session.title);
   $('turn-summary')?.replaceChildren(...[['会话状态', '本地历史'], ['未完成轮次', '无（单轮请求）'],
@@ -186,7 +192,10 @@ function initChat() {
   const renderHistory = () => {
     const query = conversationSearch?.value.trim().toLocaleLowerCase() ?? '';
     const turns = session.turns.filter((turn) => !query || `${turn.prompt} ${turn.response}`.toLocaleLowerCase().includes(query));
-    if (conversationResults) conversationResults.textContent = query ? `${turns.length} 个匹配轮次` : '';
+    if (conversationResults) {
+      if (query) renderSearch(conversationResults, searchRows(query, 'session'));
+      else conversationResults.replaceChildren();
+    }
     messages.replaceChildren(...(turns.length ? turns.flatMap((turn) => [
       el('article', { class: 'message', id: `turn-${session.id}-${turn.id}`, 'data-turn-id': turn.id }, el('strong', {}, '你'), el('p', { class: 'message-text' }, turn.prompt)),
       turn.response ? el('article', { class: 'message update', 'data-turn-id': turn.id }, el('strong', {}, 'Harness'), el('p', { class: 'message-text' }, turn.response)) : null,
