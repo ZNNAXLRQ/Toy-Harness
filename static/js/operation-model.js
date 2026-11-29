@@ -49,7 +49,7 @@ export function projectOperations(snapshot = {}, { descending = true } = {}) {
   const messages = Array.isArray(snapshot.messages) ? snapshot.messages : [];
   const hasDemoTurns = messages.some((message) => message?.role === 'user');
   const publicEvents = sourceEvents.some((event) => event?.kind != null || event?.timestamp != null);
-  const eventRows = []; let current = null; let webRound = 0; let closed = false;
+  const eventRows = []; let current = null;
   const resolve = (value) => { const key = asString(value); return key == null ? null : aliases.get(key) ?? key; };
   const ensure = (source, kind, status, label, createdAt, operationId = keyOf(source)) => {
     const raw = asString(operationId) ?? `${kind}:${timeOf(createdAt)}:${rows.size}`;
@@ -77,9 +77,17 @@ export function projectOperations(snapshot = {}, { descending = true } = {}) {
   for (let index = 0; index < sourceEvents.length; index++) {
     const event = sourceEvents[index]; const kind = eventKind(event); const payload = eventPayload(event);
     if (hasDemoTurns && kind === 'user_message') startTurn(event, index, `turn:${asString(event.seq ?? payload.seq ?? index)}`, payload.content ?? kind);
-    else if (publicEvents && (!current || closed)) {
-      const run = asString(event.run_id ?? payload.run_id) ?? 'run';
-      startTurn(event, index, `${run}:round:${webRound++}`, event.name ?? kind);
+    else if (hasDemoTurns && kind === 'checkpoint_created') {
+      const checkpointId = asString(payload.checkpoint_id ?? payload.id) ?? `checkpoint:${index}`;
+      const parent = resolve(payload.operation_id ?? payload.parent_operation_id);
+      current = parent && rows.get(parent)
+        ? rows.get(parent)
+        : ensure(event, 'checkpoint', 'created', payload.description ?? checkpointId, eventTime(event), checkpointId);
+      eventRows.push({ event, row: current, index });
+    } else if (publicEvents) {
+      const run = asString(event.run_id ?? payload.run_id) ?? `event:${asString(event.seq ?? index)}`;
+      current = ensure(event, 'turn', 'running', event.name ?? kind, eventTime(event), run);
+      eventRows.push({ event, row: current, index });
     } else if (!current && (hasDemoTurns || publicEvents)) startTurn(event, index, `turn:${index}`, event.name ?? kind);
     else if (!current && !hasDemoTurns && !publicEvents) {
       const legacyId = keyOf(event) ?? `${kind}:${index}`;
@@ -98,7 +106,6 @@ export function projectOperations(snapshot = {}, { descending = true } = {}) {
       }
       if (kind === 'turn_completed') current.status = 'completed';
       if (kind === 'turn_failed') current.status = 'failed';
-      if (publicEvents && terminalKinds.has(kind)) closed = true;
       if (kind === 'approval_required') current.approval_status = 'pending';
       if (kind === 'approval_decided') current.approval_status = payload.decision ?? payload.status;
       if (kind === 'subagent_started' || kind === 'subagent_finished') current.subagent_summary = {
@@ -109,6 +116,10 @@ export function projectOperations(snapshot = {}, { descending = true } = {}) {
   }
   const turnFor = (source) => {
     if (!hasDemoTurns && !publicEvents) return null;
+    if (publicEvents) {
+      const run = keyOf(source);
+      return run == null ? null : rows.get(resolve(run));
+    }
     const created = timeOf(source?.created_at ?? source?.timestamp);
     return [...rows.values()].filter((row) => row.kind === 'turn' && row.created_at <= created).at(-1) ?? current;
   };
@@ -124,7 +135,17 @@ export function projectOperations(snapshot = {}, { descending = true } = {}) {
     row.approval_status = status; row.approval = value; row.status = status === 'pending' ? 'pending_approval' : status;
   }
   for (const checkpoint of snapshot.checkpoints ?? []) {
-    const row = turnFor(checkpoint) ?? ensure(checkpoint, 'checkpoint', 'created', checkpoint.description ?? checkpoint.id, checkpoint.created_at, checkpoint.id);
+    const checkpointId = asString(checkpoint.id ?? checkpoint.checkpoint_id);
+    const checkpointEventIndex = sourceEvents.findIndex((event) => eventKind(event) === 'checkpoint_created'
+      && asString(eventPayload(event).checkpoint_id ?? eventPayload(event).id) === checkpointId);
+    const demoTurn = hasDemoTurns && checkpointEventIndex >= 0
+      ? [...eventRows].reverse().find(({ row, index }) => row.kind === 'turn' && index < checkpointEventIndex
+        && !eventRows.some(({ event: candidate, index: candidateIndex }) => candidateIndex > index
+          && candidateIndex < checkpointEventIndex && terminalKinds.has(eventKind(candidate))))?.row
+      : null;
+    const row = rows.get(checkpointId)
+      ?? (hasDemoTurns ? (checkpointEventIndex >= 0 ? demoTurn : null) : turnFor(checkpoint))
+      ?? ensure(checkpoint, 'checkpoint', 'created', checkpoint.description ?? checkpoint.id, checkpoint.created_at, checkpointId);
     attach(row, 'checkpoints', checkpoint, checkpoint.id);
   }
   for (const run of snapshot.subagents ?? []) {
@@ -149,8 +170,8 @@ export function resolveOperationTarget(operations, target) {
 const pendingApproval = (operation) => ['pending', 'pending_approval', 'requested', 'required'].includes(String(operation?.approval_status ?? '').toLowerCase());
 export function operationLink(operation, { page, hash, base = '' } = {}) {
   if (!operation?.session_id || !operation?.id) return null;
-  const targetPage = page ?? (pendingApproval(operation) || (operation.approval_status == null && operation.kind === 'event') ? 'approvals.html' : 'tasks.html');
-  const url = new URL(`${base}${targetPage}`, 'http://operation.invalid/');
+  const targetPage = page ?? (pendingApproval(operation) ? 'approvals.html' : 'tasks.html');
+  const url = new URL(`${base || '/html/'}${targetPage}`, 'http://operation.invalid/');
   url.searchParams.set('session', operation.session_id); url.searchParams.set('operation', operation.id); url.hash = hash ?? (pendingApproval(operation) || targetPage === 'approvals.html' ? '#review' : '#operation');
   return `${url.pathname}${url.search}${url.hash}`;
 }

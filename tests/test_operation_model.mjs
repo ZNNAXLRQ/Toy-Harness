@@ -30,7 +30,37 @@ test('link target requires exact id and generated link carries session and opera
   assert.equal(resolveOperationTarget(operations, 'op'), null);
   const target = resolveOperationTarget(operations, 'op-1');
   assert.equal(target.id, 'op-1');
-  assert.equal(operationLink(target), '/approvals.html?session=s&operation=op-1#review');
+  assert.equal(operationLink(target), '/html/tasks.html?session=s&operation=op-1#operation');
+  assert.equal(operationLink({ ...target, approval_status: 'pending' }), '/html/approvals.html?session=s&operation=op-1#review');
+  assert.equal(operationLink({ ...target, approval_status: 'expired' }), '/html/tasks.html?session=s&operation=op-1#operation');
+});
+
+test('groups public events by run_id in order, including interleaved and later-only runs', () => {
+  const snapshot = { session: 's', events: [
+    { run_id: 'A', kind: 'user_query', seq: 1, timestamp: 1 },
+    { run_id: 'B', kind: 'user_query', seq: 2, timestamp: 2 },
+    { run_id: 'B', kind: 'agent_end', seq: 3, timestamp: 3, success: true },
+    { run_id: 'A', kind: 'agent_end', seq: 4, timestamp: 4, success: false },
+  ] };
+  const rows = projectOperations(snapshot, { descending: false });
+  assert.deepEqual(rows.map(({ id }) => id), ['A', 'B']);
+  assert.deepEqual(rows.map((row) => row.events.map(({ run_id }) => run_id)), [['A', 'A'], ['B', 'B']]);
+  assert.equal(rows[0].execution_status, 'failed');
+  assert.equal(rows[1].execution_status, 'success');
+  const onlyB = projectOperations({ session: 's', events: [{ run_id: 'B', kind: 'agent_end', seq: 9, timestamp: 9, success: true }] });
+  assert.equal(onlyB[0].id, 'B');
+});
+
+test('keeps a post-completion manual checkpoint independent from demo turns', () => {
+  const snapshot = { session: 's', messages: [{ role: 'user', seq: 1, created_at: 1 }, { role: 'assistant', seq: 2, created_at: 2 }],
+    events: [
+      { type: 'user_message', seq: 1, created_at: 1, payload: { content: 'one' } },
+      { type: 'turn_completed', seq: 2, created_at: 2 },
+      { type: 'checkpoint_created', seq: 3, created_at: 3, payload: { checkpoint_id: 'cp-1' } },
+    ], checkpoints: [{ id: 'cp-1', description: 'independent', seq: 2, created_at: 3 }] };
+  const rows = projectOperations(snapshot, { descending: false });
+  assert.equal(rows.length, 2);
+  assert.equal(rows.find((row) => row.id === 'cp-1').checkpoints.length, 1);
 });
 
 test('accepts malformed or empty snapshots without mutating them', () => {
