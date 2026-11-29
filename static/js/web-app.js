@@ -18,6 +18,7 @@ const intro = document.querySelector('.masthead p');
 const footer = document.querySelector('main > footer');
 let sessions = [];
 let currentSessionId;
+const NO_SESSION = '__none__';
 const TOOL_PREFS = 'toy-harness.web.tools.v1';
 function readToolPrefs() {
   try { const value = JSON.parse(localStorage.getItem(TOOL_PREFS)); return Array.isArray(value) ? value : null; }
@@ -69,7 +70,7 @@ function detailUrl(id, anchor = '') {
 function settingsUrl(id) {
   const url = new URL('settings.html', location.href);
   url.searchParams.set('mode', 'web');
-  if (id) url.searchParams.set('session', id);
+  url.searchParams.set('session', id ?? NO_SESSION);
   return `${url.pathname}${url.search}${url.hash}`;
 }
 function searchRows(query, scope = 'workspace') {
@@ -438,7 +439,9 @@ async function start() {
   page.setAttribute('aria-busy', 'true');
   try {
     sessions = loadSessionHistory();
-    currentSessionId = location.hash === '#new-session' ? undefined : currentSession()?.id;
+    const requestedSession = new URLSearchParams(location.search).get('session');
+    currentSessionId = location.hash === '#new-session' || (route === 'settings' && requestedSession === NO_SESSION)
+      ? undefined : currentSession()?.id;
     if (route === 'context' || route === 'checkpoints') {
       const target = new URL('sessions.html', location.href);
       target.searchParams.set('mode', 'web');
