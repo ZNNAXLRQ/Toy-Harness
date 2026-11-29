@@ -203,7 +203,7 @@ async function refresh(options = {}) {
     };
     // Queue pages are global by default; they can render all workspace
     // snapshots without a selected session. Detail pages still require one.
-    if (!snapshot && !['tools', 'settings', 'audit', 'approvals', 'checkpoints', 'subagents', 'tasks'].includes(route)) {
+    if (!snapshot && !['tools', 'settings', 'audit', 'approvals', 'checkpoints', 'subagents', 'tasks', 'sessions'].includes(route)) {
       throw new Error('暂无可查看的会话。');
     }
     const viewSnapshot = snapshot ?? {

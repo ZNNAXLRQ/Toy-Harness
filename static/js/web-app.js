@@ -148,7 +148,7 @@ function initChrome() {
   mode.textContent = 'Web 模式';
   document.querySelector('.header-tools .workspace').hidden = true;
   intro.textContent = '通过同源 HTTP 连接本机 Harness；不是静态演示。';
-  footer.textContent = '本机 Harness Web · 不使用演示数据';
+  if (footer) footer.textContent = '本机 Harness Web · 不使用演示数据';
   $('loading').textContent = '正在加载 Web 页面…';
   $('skip').onclick = (event) => { event.preventDefault(); $('main').focus(); };
 }
