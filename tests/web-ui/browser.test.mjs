@@ -157,6 +157,12 @@ test('browser: offline Web runs, current-turn events, live directory and isolate
   assert.equal(await evaluate(`JSON.parse(sessionStorage.getItem("toy-harness.web.sessions.v3")).web.find(({ id }) => id === ${JSON.stringify(secondSession)}).turns[0].prompt`), 'Only second Web body');
   assert.doesNotMatch(await text('#session-detail-content'), /List my workspace/);
   assert.equal(await evaluate('document.querySelectorAll("#session-detail-content .detail-card").length'), 3);
+  assert.match(await text('#recovery-action'), /未提供恢复/);
+  assert.match(await text('#rollback-result'), /未提供回滚/);
+  assert.match(await text('#context'), /上下文/);
+  await run('Emulation.setDeviceMetricsOverride', { width: 320, height: 820, deviceScaleFactor: 1, mobile: false });
+  assert.equal(await evaluate('document.documentElement.scrollWidth <= innerWidth'), true, 'session detail fits at 320px');
+  await run('Emulation.clearDeviceMetricsOverride');
   await evaluate('document.querySelector("#session-chat-link").click()');
   await until(() => evaluate(`location.pathname === '/html/index.html' &&
     new URLSearchParams(location.search).get('mode') === 'web' &&
@@ -210,9 +216,6 @@ test('browser: offline Web runs, current-turn events, live directory and isolate
   }
   await navigate('/html/sessions.html?mode=web');
   await ready('sessions');
-  assert.match(await text('#recovery-action'), /未提供恢复/);
-  assert.match(await text('#rollback-result'), /未提供回滚/);
-  assert.match(await text('#context'), /上下文/);
   await navigate('/html/settings.html?mode=web');
   await ready('settings');
   await waitText('#page', '离线 FakeProvider');
@@ -376,7 +379,18 @@ test('browser: workspace history, task ownership, settings keyboard, responsive 
 
   await main.open('sessions');
   assert.equal(await main.evaluate('document.querySelector("#session-empty").hidden'), false);
-  assert.equal(await main.evaluate('new URL(document.querySelector(".task-nav a[href*=\\"/sessions.html\\"]").href, location.href).searchParams.has("session")'), false);
+  assert.equal(await main.evaluate(`!![...document.querySelectorAll('.task-nav a')]
+    .find((link) => new URL(link.href).pathname === '/html/sessions.html')`), true);
+  assert.equal(await main.evaluate(`(() => {
+    const link = [...document.querySelectorAll('.task-nav a')]
+      .find((candidate) => new URL(candidate.href).pathname === '/html/sessions.html');
+    return new URL(link.href).origin === location.origin;
+  })()`), true);
+  assert.equal(await main.evaluate(`(() => {
+    const link = [...document.querySelectorAll('.task-nav a')]
+      .find((candidate) => new URL(candidate.href).pathname === '/html/sessions.html');
+    return !new URL(link.href).searchParams.has('session');
+  })()`), true);
 
   const filter = (selector, value, event = 'input') => main.evaluate(`{
     const field = document.querySelector(${JSON.stringify(selector)});
@@ -441,9 +455,6 @@ test('browser: workspace history, task ownership, settings keyboard, responsive 
   assert.equal(await main.evaluate('document.querySelectorAll("#audit-list > tr").length'), 1);
 
   await main.click('.new-link');
-  await main.ready('sessions');
-  await until(() => main.evaluate('document.activeElement.id === "new-session"'), 'create form focused');
-  await main.evaluate(`document.querySelector('#new-session').value = '浏览器新会话'; document.querySelector('#new-session-form').requestSubmit()`);
   await main.ready('index');
   await main.waitText('#chat-stream', '空会话');
   const created = await main.selected();
@@ -571,8 +582,6 @@ test('browser: workspace history, task ownership, settings keyboard, responsive 
   assert.doesNotMatch(await other.text('#session-history'), /浏览器新会话/);
   assert.equal(await main.evaluate('document.querySelector("#session-select").selectedIndex'), 0);
   await other.click('.new-link');
-  await other.ready('sessions');
-  await other.evaluate(`document.querySelector('#new-session').value = '独立标签页新会话'; document.querySelector('#new-session-form').requestSubmit()`);
   await other.ready('index');
   const otherCreated = await other.selected();
   await other.opened(otherCreated);
