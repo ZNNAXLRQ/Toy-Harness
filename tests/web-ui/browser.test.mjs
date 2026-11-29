@@ -115,6 +115,16 @@ test('browser: offline Web runs, current-turn events, live directory and isolate
     [`${origin}/api/runs`, { prompt: 'Second independent question' }],
   ]);
   assert.match(await text('#chat-stream'), /List my workspace/);
+
+  // A failed next run must not restore the completed run's operation cards.
+  await run('Network.setBlockedURLs', { urls: [`${origin}/api/runs`] });
+  assert.equal(await send('Disconnected next question'), true);
+  await until(() => evaluate('document.querySelectorAll("#operation-stream > [data-operation-id]").length === 0'), 'clear operations while disconnected');
+  await waitText('#error', '无法连接同源 Web 服务');
+  assert.equal(await evaluate('document.querySelectorAll("#operation-stream > [data-operation-id]").length'), 0);
+  assert.equal(await evaluate('!document.querySelector("#send").disabled && !document.querySelector("#message").readOnly'), true);
+  await run('Network.setBlockedURLs', { urls: [] });
+
   await run('Page.reload');
   await waitText('#chat-stream', '还没有发送问题');
 
@@ -311,6 +321,11 @@ test('browser: workspace history, task ownership, settings keyboard, responsive 
   await until(() => main.evaluate('document.querySelectorAll("#operation-list > article[data-operation-id]").length === 0'), 'operation queue filter');
 
   await main.open('index');
+  assert.equal(await main.evaluate('document.querySelector("#events-title") === null && document.querySelector("#event-filter") === null'), true);
+  assert.equal(await main.evaluate('document.querySelectorAll("#event-stream [data-event]").length'), 0);
+  assert.match(await main.text('#operation-stream'), /子代理：|已汇总/);
+  await main.evaluate('document.querySelector("#operation-stream details")?.setAttribute("open", "")');
+  assert.match(await main.text('#operation-stream'), /subagent_finished/);
   const operationLink = await main.evaluate('document.querySelector("#operation-stream [data-operation-id] a").href');
   assert.match(operationLink, /(?:tasks|approvals)\.html\?session=[^&]+&operation=[^#]+/);
   await main.evaluate('document.querySelector("#operation-stream [data-operation-id] a").click()');

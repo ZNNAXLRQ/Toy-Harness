@@ -134,6 +134,8 @@ function initChat() {
     busy = send.disabled = input.readOnly = true;
     send.textContent = '等待结果…';
     announced('正在运行本轮。');
+    currentOperations = [];
+    renderOperations(currentOperations);
     eventNote('正在运行；事件将在本轮结束后显示。');
     emptyChat.remove();
     addMessage('你', prompt);
@@ -150,6 +152,8 @@ function initChat() {
       }
       announced(result.success ? '已收到本轮答复和事件。' : '本轮失败，已显示服务端返回的事件。');
     } catch (cause) {
+      currentOperations = [];
+      renderOperations(currentOperations);
       report(cause.message);
       addMessage('未收到结果', cause.message);
       eventNote('未收到本轮事件；未收到本轮操作。');

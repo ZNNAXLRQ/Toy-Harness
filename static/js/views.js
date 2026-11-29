@@ -81,12 +81,6 @@ function select(id, value, change, options) {
   control.onchange = () => change(control.value);
 }
 
-const eventTypes = {
-  user_message: '用户消息', model_response: '模型响应', tool_start: '模拟工具开始', tool_end: '模拟工具结束',
-  tool_skipped: '工具未派发', approval_required: '请求审批', approval_decided: '记录审批决定',
-  turn_completed: '轮次完成', turn_failed: '轮次失败', subagent_started: '子代理启动', subagent_finished: '子代理结束',
-  checkpoint_created: '创建检查点', rollback_performed: '完成模拟回滚',
-};
 const pendingFor = (s) => s.approvals.find((a) => a.call_id === s.turn?.pending_call_id);
 function recovery(s, ui, resumeKey = 'resume') {
   const approval = pendingFor(s);
@@ -153,12 +147,6 @@ function chat(s, ui) {
   };
   if (operationInput) operationInput.oninput = renderOperations;
   renderOperations();
-  const render = (type) => list('event-stream', [...s.events].reverse().filter((e) => !type || e.type === type).map((event) =>
-    el('article', { class: 'event', 'data-event': event.type }, rowHead(eventTypes[event.type] ?? event.type, meta(`#${event.seq} · ${time(event.created_at)}`)),
-      disclose(`载荷 · ${event.type}`, event.payload))), '没有符合筛选条件的事件。');
-  select('event-filter', ui.filters.event, (value) => { ui.filters.event = value; render(value); },
-    [['', '全部事件'], ...Object.entries(eventTypes)]);
-  render(ui.filters.event);
 }
 
 function approvals(s, ui) {
