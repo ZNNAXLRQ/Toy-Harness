@@ -27,16 +27,17 @@ def public_text(text):
 
 
 class ReadOnlyTools:
-    def __init__(self, workspace):
+    def __init__(self, workspace, selected=None):
         self.registry = create_builtin_registry(workspace, approval=DenyApproval())
+        self.selected = READ_TOOLS if selected is None else frozenset(selected) & READ_TOOLS
 
     @property
     def schemas(self):
-        return [schema for schema in self.registry.schemas if schema["function"]["name"] in READ_TOOLS]
+        return [schema for schema in self.registry.schemas if schema["function"]["name"] in self.selected]
 
     def execute(self, call_id, name, arguments):
         # Do not dispatch any non-read operation, even if the registry gains new tools.
-        if name not in READ_TOOLS:
+        if name not in self.selected:
             return ToolResult("denied", "Tool is not available in read-only Web mode.", False)
         try:
             result = self.registry.execute(call_id, name, arguments)
@@ -75,12 +76,16 @@ def configured_provider():
         yield OpenAIProvider(client)
 
 
-def offline_provider():
-    return FakeProvider([
-        ModelResponse(tool_calls=[ToolCall("offline-list", "list_files", '{"directory":"."}')],
-                      finish_reason="tool_calls"),
-        ModelResponse(content="Offline demonstration finished. This is a scripted response."),
-    ])
+def offline_provider(selected=None):
+    """Build the scripted provider using only the tools visible in this turn."""
+    responses = []
+    if selected is None or "list_files" in selected:
+        responses.append(ModelResponse(
+            tool_calls=[ToolCall("offline-list", "list_files", '{"directory":"."}')],
+            finish_reason="tool_calls",
+        ))
+    responses.append(ModelResponse(content="Offline demonstration finished. This is a scripted response."))
+    return FakeProvider(responses)
 
 
 def public_events(events, registered_names):
@@ -102,9 +107,11 @@ class Runtime:
         self.tools = ReadOnlyTools(workspace)
         self.offline = offline
         self.fake_provider_factory = fake_provider_factory or offline_provider
+        self._uses_default_offline_provider = fake_provider_factory is None
 
     def directory(self):
-        return [{"schema": schema, "enabled": schema["function"]["name"] in READ_TOOLS}
+        return [{"schema": schema, "enabled": schema["function"]["name"] in READ_TOOLS,
+                 "selectable": schema["function"]["name"] in READ_TOOLS}
                 for schema in self.tools.registry.schemas]
 
     @staticmethod
@@ -112,14 +119,17 @@ class Runtime:
         """Return the stable response for read models not wired to Web yet."""
         return 501, {"error": NOT_CONNECTED, "capability": capability}
 
-    def run(self, prompt):
+    def run(self, prompt, selected=None):
+        tools = ReadOnlyTools(self.tools.registry.workspace, selected)
         sink = MemoryEventSink()
         if self.offline:
-            result = Agent(self.fake_provider_factory(), self.tools, WEB_PROMPT, sink).run_agent(prompt)
+            provider = (self.fake_provider_factory(tools.selected)
+                        if self._uses_default_offline_provider else self.fake_provider_factory())
+            result = Agent(provider, tools, WEB_PROMPT, sink).run_agent(prompt)
         else:
             with configured_provider() as provider:
-                result = Agent(provider, self.tools, WEB_PROMPT, sink).run_agent(prompt)
-        events = public_events(sink.events, self.tools.registry.definitions)
+                result = Agent(provider, tools, WEB_PROMPT, sink).run_agent(prompt)
+        events = public_events(sink.events, tools.registry.definitions)
         status, error = 200, None
         if not result["success"]:
             if any(event.get("approved") is False for event in events):
