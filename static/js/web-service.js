@@ -11,10 +11,10 @@ const object = (value) => value !== null && typeof value === 'object' && !Array.
 const invalid = () => new Error('Web 服务返回了无效的数据。');
 
 export function createWebService(fetcher = globalThis.fetch.bind(globalThis)) {
-  async function request(path, { prompt, method, body } = {}) {
+  async function request(path, { prompt, tools, method, body } = {}) {
     const options = { mode: 'same-origin', redirect: 'error', cache: 'no-store' };
     if (prompt !== undefined) Object.assign(options, {
-      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ prompt }),
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ prompt, ...(tools === undefined ? {} : { tools }) }),
     });
     if (method) Object.assign(options, { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
     let response;
@@ -70,12 +70,22 @@ export function createWebService(fetcher = globalThis.fetch.bind(globalThis)) {
       const { data } = await request(`/api/sessions/${encodeURIComponent(session_id)}`);
       return data;
     },
-    async run(prompt) {
-      const { data: { result, events }, error } = await request('/api/runs', { prompt });
+    async run(prompt, tools) {
+      const { data: { result, events }, error } = await request('/api/runs', { prompt, tools });
       if (typeof result?.run_id !== 'string' || typeof result.response !== 'string' || result.success !== !error ||
           !Array.isArray(events) || !events.every((event) => event?.run_id === result.run_id &&
             Number.isInteger(event.seq) && typeof event.kind === 'string')) throw invalid();
       return { result, events, error };
+    },
+    async runStream(prompt, handlers = {}, tools) {
+      let response;
+      try { response = await fetcher('/api/runs/stream', {
+        method: 'POST', mode: 'same-origin', redirect: 'error', cache: 'no-store',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ prompt, ...(tools === undefined ? {} : { tools }) }),
+      }); } catch { throw new Error('无法连接同源 Web 服务；请确认服务仍在运行。'); }
+      const { consumeRunStream } = await import('./run-stream.js');
+      await consumeRunStream(response, handlers);
     },
   };
 }
