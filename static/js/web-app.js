@@ -73,7 +73,6 @@ function initChat() {
   $('operations-title').textContent = '本轮操作';
   document.querySelector('.event-panel > hr')?.setAttribute('hidden', '');
   $('events-title')?.closest('.section-head')?.remove();
-  $('event-stream')?.remove();
   document.querySelector('.event-panel > hr')?.remove();
   $('write').remove();
   const input = $('message');
@@ -86,7 +85,11 @@ function initChat() {
   messages.setAttribute('aria-label', '当前页面的聊天记录');
   const emptyChat = el('p', { class: 'empty' }, '还没有发送问题。');
   messages.append(emptyChat);
-  const eventNote = (text) => operations.replaceChildren(el('p', { class: 'empty' }, text));
+  // Web returns a complete event batch with each result. Keep the legacy
+  // stream node only for transport/empty-state notices; actual events are
+  // rendered once, inside their owning operation below.
+  const eventStream = $('event-stream');
+  const eventNote = (text) => eventStream?.replaceChildren(el('p', { class: 'empty' }, text));
   eventNote('暂无本轮操作。');
   const renderOperations = (rows) => {
     const term = operationSearch.value.trim().toLowerCase();
@@ -139,6 +142,7 @@ function initChat() {
       const { result, events: rows, error } = await service.run(prompt);
       currentOperations = projectOperations({ session: { id: result.run_id }, events: rows });
       renderOperations(currentOperations);
+      eventNote('本轮事件已归入对应操作。');
       if (result.success) addMessage('Harness', result.response || '（本轮无文本答复）');
       else {
         addMessage('未完成', error);

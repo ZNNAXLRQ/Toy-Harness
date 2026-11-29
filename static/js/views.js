@@ -313,7 +313,9 @@ function tasks(s, ui) {
     // A deep link identifies one operation; do not let a stale free-text
     // filter from a previous visit hide that exact target.
     const term = requestedOperation ? '' : input.value.trim().toLowerCase();
-    const rows = scoped(ui, ui.snapshots.flatMap((snapshot) => (snapshot.operations ?? []).map((operation) => ({ ...operation, snapshot }))),
+    const source = (ui.snapshots ?? []).flatMap((snapshot) => (snapshot.operations ?? []).map((operation) => ({ ...operation, snapshot })));
+    const fallback = Array.isArray(s.operations) ? s.operations.map((operation) => ({ ...operation, snapshot: s })) : [];
+    const rows = scoped(ui, source.length ? source : fallback,
       (operation) => operation.session_id)
       .filter((operation) => (!ui.filters.operationStatus || operation.status === ui.filters.operationStatus) &&
         (!requestedSession || operation.session_id === requestedSession) &&

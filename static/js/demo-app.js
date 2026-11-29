@@ -175,8 +175,18 @@ async function refresh(options = {}) {
       }),
       rollback: openRollback,
     };
-    if (!snapshot && !['tools', 'settings', 'audit'].includes(route)) throw new Error('暂无可查看的会话。');
-    views[route](snapshot, ui);
+    // Queue pages are global by default; they can render all workspace
+    // snapshots without a selected session. Detail pages still require one.
+    if (!snapshot && !['tools', 'settings', 'audit', 'approvals', 'checkpoints', 'subagents', 'tasks'].includes(route)) {
+      throw new Error('暂无可查看的会话。');
+    }
+    const viewSnapshot = snapshot ?? {
+      session: null,
+      operations: snapshots.flatMap((entry) => entry.operations ?? []),
+      approvals: snapshots.flatMap((entry) => entry.approvals ?? []),
+      events: [], messages: [], checkpoints: [], subagents: [],
+    };
+    views[route](viewSnapshot, ui);
     if (route === 'approvals' && location.hash === '#review') {
       const requested = new URLSearchParams(location.search).get('operation');
       const review = [...page.querySelectorAll('[data-session-id]')].find((row) =>
