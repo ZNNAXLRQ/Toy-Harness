@@ -58,6 +58,12 @@ function currentSession() {
   if (requested && !found) throw new Error('此标签页找不到链接中的会话；请从工作区历史打开可用会话。');
   return found || createSession();
 }
+function requestedSession() {
+  const requested = new URLSearchParams(location.search).get('session');
+  const found = findBrowserSession(sessions, requested);
+  if (requested && !found) throw new Error('此标签页找不到链接中的会话；请从工作区历史打开可用会话。');
+  return found;
+}
 function sessionUrl(id, anchor = '') { return searchHref({ session_id: id, anchor }, location); }
 function detailUrl(id, anchor = '') {
   const url = new URL('sessions.html', location.href);
@@ -80,6 +86,7 @@ function renderNavigation() {
     selector.onchange = () => location.assign(sessionUrl(selector.value));
   }
   const history = $('session-history');
+  history.hidden = route === 'sessions';
   history.replaceChildren(...sessions.map((session) => el('a', {
     href: sessionUrl(session.id), 'data-session-id': session.id,
     'aria-current': session.id === currentSessionId ? 'page' : null,
@@ -87,17 +94,6 @@ function renderNavigation() {
   for (const link of sidebar?.querySelectorAll('[data-current-session]') ?? []) {
     link.href = detailUrl(currentSessionId, link.hash.slice(1));
   }
-}
-
-function renderSessionTable(rows = sessions) {
-  const body = $('session-list');
-  if (!body) return;
-  body.replaceChildren(...(rows.length ? rows.map((session) => el('tr', { 'data-session-id': session.id },
-    el('th', { scope: 'row' }, session.title),
-    el('td', {}, new Date(session.updated_at).toLocaleString()),
-    el('td', {}, `${session.turns.length} 个问答轮次`),
-    el('td', {}, el('a', { href: sessionUrl(session.id) }, '打开详情')))) :
-    [el('tr', {}, el('td', { colspan: 4 }, el('p', { class: 'empty' }, '还没有会话。')))]));
 }
 
 function renderSessionDetail() {
@@ -127,24 +123,12 @@ function renderSessionDetail() {
 }
 
 function initSessionPage() {
-  renderSessionTable();
+  if (!currentSessionId) {
+    $('session-detail-content')?.setAttribute('hidden', '');
+    $('session-empty')?.removeAttribute('hidden');
+    return;
+  }
   renderSessionDetail();
-  const input = $('session-search');
-  const scope = $('session-search-scope');
-  const result = $('session-search-results');
-  const render = () => {
-    const rows = searchRows(input?.value, scope?.value || 'workspace');
-    renderSearch(result, rows);
-  };
-  input?.addEventListener('input', render);
-  scope?.addEventListener('change', render);
-  $('new-session-form')?.addEventListener('submit', (event) => {
-    event.preventDefault();
-    const created = createSession($('new-session').value);
-    currentSessionId = created.id;
-    location.assign(sessionUrl(created.id));
-  });
-  if (location.hash === '#new-session') $('new-session')?.focus();
 }
 
 function sortToolsByName(tools) {
@@ -403,7 +387,8 @@ async function start() {
   page.setAttribute('aria-busy', 'true');
   try {
     sessions = loadSessionHistory();
-    currentSessionId = currentSession().id;
+    const session = route === 'sessions' ? requestedSession() : currentSession();
+    currentSessionId = session?.id;
     if (route === 'context' || route === 'checkpoints') {
       const target = new URL('sessions.html', location.href);
       target.searchParams.set('mode', 'web');
