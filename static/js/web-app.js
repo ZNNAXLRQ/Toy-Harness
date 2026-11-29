@@ -123,6 +123,7 @@ function initSessionPage() {
     currentSessionId = created.id;
     location.assign(sessionUrl(created.id));
   });
+  if (location.hash === '#new-session') $('new-session')?.focus();
 }
 
 function sortToolsByName(tools) {
@@ -145,9 +146,8 @@ function initChrome() {
 
 function initSidebar(sidebar) {
   const chat = sidebar.querySelector('.new-link');
-  chat.href = 'index.html';
-  chat.textContent = '返回聊天';
-  if (route === 'chat') chat.setAttribute('aria-current', 'page');
+  chat.href = detailUrl(currentSessionId, 'new-session');
+  chat.textContent = '＋ 新建会话';
   for (const link of sidebar.querySelectorAll('a')) {
     const url = new URL(link.href);
     url.searchParams.set('mode', 'web');

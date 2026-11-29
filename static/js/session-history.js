@@ -1,5 +1,6 @@
-const STORAGE_KEY = 'toy-harness-web-sessions-v2';
-const LEGACY_STORAGE_KEY = 'toy-harness-web-sessions-v1';
+// Web mode owns a tab-local namespace, separate from the demo adapter.
+const STORAGE_KEY = 'toy-harness.web.sessions.v3';
+const LEGACY_STORAGE_KEYS = ['toy-harness-web-sessions-v2', 'toy-harness-web-sessions-v1'];
 
 const now = () => Date.now();
 
@@ -8,7 +9,8 @@ export function loadSessionHistory() {
     // Web sessions belong to one browser tab.  Using sessionStorage prevents a
     // second tab from observing or overwriting the first tab's transcript.
     const storage = globalThis.sessionStorage;
-    const value = JSON.parse(storage.getItem(STORAGE_KEY) || storage.getItem(LEGACY_STORAGE_KEY) || '{}');
+    const legacy = LEGACY_STORAGE_KEYS.map((key) => storage.getItem(key)).find(Boolean);
+    const value = JSON.parse(storage.getItem(STORAGE_KEY) || legacy || '{}');
     return Array.isArray(value.web) ? value.web : [];
   } catch {
     return [];

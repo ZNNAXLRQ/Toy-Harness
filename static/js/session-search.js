@@ -9,7 +9,9 @@ export function searchBrowserSessions(sessions, query, { scope = 'workspace', se
       rows.push({ type: 'session', session_id: session.id, label: session.title, anchor: null });
     }
     for (const turn of session.turns || []) {
-      const body = `${turn.prompt || ''} ${turn.response || ''}`.toLocaleLowerCase();
+      // Search the complete persisted Q&A body, but navigate to one stable
+      // turn anchor rather than to an ephemeral message node.
+      const body = `${turn.prompt || ''} ${turn.response || ''} ${(turn.events || []).map((event) => `${event.kind || ''} ${event.name || ''}`).join(' ')}`.toLocaleLowerCase();
       if (body.includes(term)) rows.push({ type: 'message', session_id: session.id,
         label: turn.prompt || turn.response, id: turn.id, anchor: turnAnchor(session.id, turn.id),
         created_at: turn.created_at || session.updated_at });
