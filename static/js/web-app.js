@@ -77,6 +77,10 @@ function initChat() {
   const send = $('send');
   const messages = $('chat-stream');
   const events = $('event-stream');
+  let requestTools;
+  void service.listTools().then((tools) => {
+    requestTools = tools.filter(({ enabled }) => enabled).map(({ schema }) => schema.function.name);
+  }).catch(() => { requestTools = undefined; });
   input.removeAttribute('maxlength'); // The API limits Unicode code points, not UTF-16 units.
   input.placeholder = '输入单轮问题…';
   messages.setAttribute('aria-label', '当前页面的聊天记录');
@@ -136,7 +140,7 @@ function initChat() {
           terminal = { result, finalRows };
           renderEvents(finalRows);
         },
-      });
+      }, requestTools);
       if (!terminal) throw new Error('增量连接中断；未收到本轮终帧，本轮未自动重试。');
       const { result, finalRows } = terminal;
       if (result.success) addMessage('Harness', result.response || '（本轮无文本答复）');

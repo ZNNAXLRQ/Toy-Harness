@@ -112,7 +112,7 @@ def test_run_tool_selection_is_request_scoped_for_json_and_stream(tmp_path):
     assert {spec["function"]["name"] for spec in stream_provider.requests[0]["tools"]} == {"read_file"}
 
 
-def test_stream_empty_tool_selection_denies_dispatch_and_hides_directory(tmp_path):
+def test_stream_empty_tool_selection_denies_dispatch_and_preserves_registered_name(tmp_path):
     provider = FakeProvider([ModelResponse(tool_calls=[tool_call("read_file", {"file_path": "secret.txt"})])])
     with client_for(tmp_path, lambda: provider) as client:
         response = client.post("/api/runs/stream", json={"prompt": "read", "tools": []})
@@ -121,7 +121,28 @@ def test_stream_empty_tool_selection_denies_dispatch_and_hides_directory(tmp_pat
     result = frames[-1]["result"]
     assert result["error"] == "tool_denied"
     assert provider.requests[0]["tools"] == []
-    assert any(event.get("name") == "unknown" for event in frames[-1]["events"])
+    assert any(event.get("name") == "read_file" for event in frames[-1]["events"])
+
+
+@pytest.mark.parametrize("selected, expected", [
+    (None, {"read_file", "list_files"}),
+    (["read_file"], {"read_file"}),
+    ([], set()),
+])
+def test_directory_query_uses_request_scoped_read_only_tools(tmp_path, selected, expected):
+    provider = FakeProvider([ModelResponse(content="must not be called")])
+    payload = {"prompt": "请列出本轮可用工具"}
+    if selected is not None:
+        payload["tools"] = selected
+    with client_for(tmp_path, lambda: provider) as client:
+        response = client.post("/api/runs/stream", json=payload)
+    assert response.status_code == 200
+    frames = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")]
+    assert [frame["type"] for frame in frames] == ["event", "event", "result"]
+    result = frames[-1]["result"]
+    assert set(result["response"].split("：", 1)[1].split("、")) == expected if expected else result["response"].endswith("无")
+    assert [event["kind"] for event in frames[-1]["events"]] == ["directory_query_start", "directory_query_end"]
+    assert provider.requests == []
 
 
 @pytest.mark.parametrize("selected", [["write_file"], ["read_file", "read_file"], ["unknown"]])

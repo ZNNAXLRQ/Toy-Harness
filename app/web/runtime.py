@@ -1,6 +1,8 @@
 import os
+import re
 from collections.abc import Callable
 from contextlib import contextmanager
+from uuid import uuid4
 
 from app.common.api.runtime import LLMProvider
 from app.common.event.runtime import MemoryEventSink
@@ -127,8 +129,12 @@ class Runtime:
         return configured_provider()
 
     def directory(self):
-        return [{"schema": schema, "enabled": schema["function"]["name"] in READ_TOOLS}
-                for schema in self.tools.registry.schemas]
+        return self.directory_for(self.tools)
+
+    @staticmethod
+    def directory_for(tools):
+        return [{"schema": schema, "enabled": schema["function"]["name"] in tools.enabled}
+                for schema in tools.registry.schemas]
 
     def tools_for(self, selected):
         return ReadOnlyTools(self.workspace, selected)
@@ -141,6 +147,25 @@ class Runtime:
     def public_events(events, registered_names):
         return public_events(events, registered_names)
 
+    def directory_query(self, tools):
+        """Answer a directory question without giving the model a workspace enumeration tool."""
+        run_id = uuid4().hex
+        entries = [item["schema"]["function"] for item in self.directory_for(tools)
+                   if item["schema"]["function"]["name"] in tools.enabled]
+        names = [item["name"] for item in entries]
+        response = "本轮可用工具：" + ("、".join(names) if names else "无")
+        events = [
+            {"seq": 1, "run_id": run_id, "kind": "directory_query_start", "success": True},
+            {"seq": 2, "run_id": run_id, "kind": "directory_query_end", "success": True},
+        ]
+        return {"run_id": run_id, "success": True, "response": response, "tokens": 0,
+                "tool_calls": 0, "iterations": 0, "error": None}, events
+
+    @staticmethod
+    def is_directory_query(prompt):
+        return bool(re.search(r"(?:本轮|当前|可用|启用).{0,8}工具|available\s+tools|tool\s+directory",
+                              prompt, re.IGNORECASE))
+
     @staticmethod
     def unavailable(capability):
         """Return the stable response for read models not wired to Web yet."""
@@ -148,13 +173,16 @@ class Runtime:
 
     def run(self, prompt, selected_tools=None):
         tools = self.tools_for(selected_tools)
+        if self.is_directory_query(prompt):
+            result, events = self.directory_query(tools)
+            return 200, {"result": result, "events": events}
         sink = MemoryEventSink()
         if self.offline:
             result = Agent(self.fake_provider_factory(), tools, WEB_PROMPT, sink).run_agent(prompt)
         else:
             with configured_provider() as provider:
                 result = Agent(provider, tools, WEB_PROMPT, sink).run_agent(prompt)
-        events = public_events(sink.events, tools.enabled)
+        events = public_events(sink.events, tools.registry.definitions)
         status, error = 200, None
         if not result["success"]:
             if any(event.get("approved") is False for event in events):

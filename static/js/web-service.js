@@ -67,11 +67,12 @@ export function createWebService(fetcher = globalThis.fetch.bind(globalThis)) {
             Number.isInteger(event.seq) && typeof event.kind === 'string')) throw invalid();
       return { result, events, error };
     },
-    async runStream(prompt, handlers = {}) {
+    async runStream(prompt, handlers = {}, tools) {
       let response;
       try { response = await fetcher('/api/runs/stream', {
         method: 'POST', mode: 'same-origin', redirect: 'error', cache: 'no-store',
-        headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ prompt }),
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ prompt, ...(tools === undefined ? {} : { tools }) }),
       }); } catch { throw new Error('无法连接同源 Web 服务；请确认服务仍在运行。'); }
       const { consumeRunStream } = await import('./run-stream.js');
       await consumeRunStream(response, handlers);

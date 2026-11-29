@@ -10,6 +10,12 @@ from app.web.runtime import ProviderUnavailable
 def stream_runtime(runtime, prompt, tools=None):
     """Yield redacted SSE frames while preserving the normal run JSON result contract."""
     tools = runtime.tools if tools is None else tools
+    if runtime.is_directory_query(prompt):
+        result, events = runtime.directory_query(tools)
+        for event in events:
+            yield "data: " + json.dumps({"type": "event", "event": event}, ensure_ascii=False) + "\n\n"
+        yield "data: " + json.dumps({"type": "result", "result": result, "events": events}, ensure_ascii=False) + "\n\n"
+        return
     queue = Queue()
     sink = MemoryEventSink()
 
@@ -17,7 +23,7 @@ def stream_runtime(runtime, prompt, tools=None):
 
     def publish(event):
         original_publish(event)
-        queue.put({"type": "event", "event": runtime.public_events([event], tools.enabled)[0]})
+        queue.put({"type": "event", "event": runtime.public_events([event], tools.registry.definitions)[0]})
 
     sink.publish = publish
     result_box = {}
@@ -43,7 +49,7 @@ def stream_runtime(runtime, prompt, tools=None):
                 yield "data: " + json.dumps({"type": "error", "error": code}, ensure_ascii=False) + "\n\n"
                 return
             result = result_box["result"]
-            events = runtime.public_events(sink.events, tools.enabled)
+            events = runtime.public_events(sink.events, tools.registry.definitions)
             public_result = {
                 "run_id": result["run_id"], "success": result["success"],
                 "response": runtime.public_text(result["response"]) if result["success"] else "",

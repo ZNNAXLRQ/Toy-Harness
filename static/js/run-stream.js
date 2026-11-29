@@ -4,7 +4,15 @@ export async function consumeRunStream(response, { onEvent, onResult } = {}) {
   const decoder = new TextDecoder();
   let buffer = '';
   let terminal = false;
+  let eventRunId;
   const interrupted = (cause) => new Error('增量连接中断；本轮未自动重试。', { cause });
+  const object = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
+  const validEvent = (event) => object(event) && typeof event.run_id === 'string' &&
+    Number.isInteger(event.seq) && typeof event.kind === 'string';
+  const validResult = (result, events) => object(result) && typeof result.run_id === 'string' &&
+    typeof result.success === 'boolean' && typeof result.response === 'string' && Array.isArray(events) &&
+    events.every((event) => validEvent(event) && event.run_id === result.run_id) &&
+    (eventRunId === undefined || eventRunId === result.run_id);
   const parseFrame = (raw) => {
     for (const line of raw.split(/\r?\n/)) {
       if (!line.trim() || line.startsWith(':')) continue;
@@ -13,14 +21,23 @@ export async function consumeRunStream(response, { onEvent, onResult } = {}) {
       try { value = JSON.parse(payload); }
       catch (error) { throw interrupted(error); }
       if (value.type === 'result') {
+        if (!validResult(value.result, value.events)) throw interrupted(new Error('invalid result frame'));
         terminal = true;
-        onResult?.(value.result, value.events ?? []);
+        onResult?.(value.result, value.events);
       } else if (value.type === 'error') {
+        if (typeof value.error !== 'string') throw interrupted(new Error('invalid error frame'));
         terminal = true;
         throw new Error(value.error === 'provider_unavailable'
           ? '服务端模型未能初始化，请检查服务端配置。'
           : 'Web 服务内部错误。');
-      } else onEvent?.(value.event ?? value);
+      } else if (value.type === 'event' || value.event !== undefined) {
+        const event = value.event ?? value;
+        if (terminal || !validEvent(event) || (eventRunId !== undefined && event.run_id !== eventRunId)) {
+          throw interrupted(new Error('invalid event frame'));
+        }
+        eventRunId = event.run_id;
+        onEvent?.(event);
+      } else throw interrupted(new Error('unknown stream frame'));
     }
   };
   try {
