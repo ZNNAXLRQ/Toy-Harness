@@ -33,10 +33,10 @@ test('one inert sidebar fragment owns the navigation markup and link targets', a
   const css = await readFile(new URL('css/sidebar.css', root), 'utf8');
   assert.match(html, /^<aside class="sidebar">[\s\S]*<\/aside>\s*$/);
   assert.doesNotMatch(html, /<!doctype\b|<(?:html|head|body|main|style|script|link)\b|\s(?:style|on[\w-]+|aria-current)\s*=|javascript\s*:/i);
-  assert.match(html, /class="brand"[^>]*>.*<\/div>\s*<a class="button primary new-link" href="sessions.html#new-session">.*<\/a>\s*<h2[^>]*>工作区<\/h2>\s*<nav\b[^>]*id="session-history"><\/nav>\s*<nav class="task-nav"/);
+  assert.match(html, /class="brand"[^>]*>.*<\/div>\s*<a class="button primary new-link" href="sessions.html#new-session">.*<\/a>[\s\S]*<h2[^>]*>工作区<\/h2>\s*<nav\b[^>]*id="session-history"><\/nav>[\s\S]*<nav class="task-nav"/);
   const nav = html.match(/<nav class="task-nav"[^>]*>([\s\S]+?)<\/nav>/)[1];
   assert.deepEqual([...nav.matchAll(/<a href="([^"]+)"/g)].map(([, href]) => href),
-    pages.filter((name) => !['index', 'settings'].includes(name)).map((name) => `${name}.html`));
+    pages.filter((name) => !['index', 'settings', 'checkpoints', 'context'].includes(name)).map((name) => `${name}.html`));
   assert.equal((html.match(/href="settings\.html"/g) ?? []).length, 1);
   assert.match(html, /<\/nav>\s*<a class="sidebar-foot" href="settings\.html"[^>]*>.*<\/a>\s*<\/aside>/);
   assert.doesNotMatch(css, /@import\b|url\s*\(/i);

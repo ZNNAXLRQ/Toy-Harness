@@ -16,6 +16,7 @@ LOCAL_HOST = re.compile(r"(?:localhost|127\.0\.0\.1|\[::1\])(?::[0-9]{1,5})?", r
 class RunRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, str_strip_whitespace=True)
     prompt: str = Field(min_length=1, max_length=8192)
+    tools: list[str] | None = None
 
 
 def reject(status, code):
@@ -103,7 +104,7 @@ def create_app(workspace, *, offline=False, fake_provider_factory=None):
     def run(body: RunRequest):
         # A synchronous route runs the blocking Provider and Agent in a worker thread.
         try:
-            status, result = runtime.run(body.prompt)
+            status, result = runtime.run(body.prompt, body.tools)
             return JSONResponse(result, status_code=status)
         except ProviderUnavailable:
             return reject(503, "provider_unavailable")

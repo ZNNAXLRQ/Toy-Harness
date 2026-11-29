@@ -229,7 +229,10 @@ function sessions(s, ui) {
   searchScope.onchange = renderSearch;
   fill('session-summary', ...pairs([['会话 ID', s.session.id], ['消息数', s.messages.length],
     ['创建时间', time(s.session.created_at)], ['状态', badge(s.session.status)]]));
-  fill('recovery-action', recovery(s, ui) ?? empty('当前没有待恢复的轮次。'));
+  fill($('context-recovery-action') ? 'context-recovery-action' : 'recovery-action', recovery(s, ui) ?? empty('当前没有待恢复的轮次。'));
+  // Session details are the single home for recovery, rollback, and context.
+  checkpoints(s, ui);
+  context(s, ui);
 }
 
 function checkpoints(s, ui) {
@@ -403,7 +406,7 @@ function context(s, ui) {
   $('agents-content').textContent = doc.content;
   fill('turn-summary', ...pairs([['会话状态', badge(session.status)], ['未完成轮次', s.turn?.status], ['等待的调用', s.turn?.pending_call_id],
     ['迭代次数', s.turn?.iteration ?? s.outcome?.iterations], ['本轮用量（非持久化）', s.outcome?.tokens], ['错误', s.outcome?.error]]));
-  fill('recovery-action', recovery(s, ui) ?? empty('没有待恢复的轮次。'));
+  fill($('context-recovery-action') ? 'context-recovery-action' : 'recovery-action', recovery(s, ui) ?? empty('没有待恢复的轮次。'));
 }
 
 function settings(s, ui) {

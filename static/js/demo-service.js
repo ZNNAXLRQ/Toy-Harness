@@ -79,15 +79,22 @@ export function searchSnapshot(snapshot, query = '', scope = 'session') {
   if (!term) return [];
   const matches = [];
   const haystack = (value) => JSON.stringify(value ?? '').toLocaleLowerCase().includes(term);
-  if (scope === 'session') {
-    for (const message of snapshot?.messages ?? []) if (haystack(message)) matches.push({ type: 'message', session_id: snapshot.session.id,
-      id: message.id, anchor: `message-${message.id}`, created_at: message.created_at, label: message.content ?? '' });
-    for (const event of snapshot?.events ?? []) if (haystack(event)) matches.push({ type: 'event', session_id: snapshot.session.id,
-      id: event.type, created_at: event.created_at, label: event.type });
-  } else {
-    for (const operation of projectOperations(snapshot)) if (haystack(operation)) matches.push({ type: 'operation', ...operation });
-  }
-  return matches.sort((a, b) => b.created_at - a.created_at);
+  const messages = snapshot?.messages ?? [];
+  // Search results point at the complete question/answer turn.  A response
+  // may contain the hit while its preceding user message is the durable
+  // boundary used by both the demo and Web chat renderers.
+  const turnAnchor = (message) => {
+    const user = [...messages].reverse().find((candidate) => candidate.seq <= message.seq && candidate.role === 'user');
+    return `message-${user?.id ?? message.id}`;
+  };
+  for (const message of messages) if (haystack(message)) matches.push({ type: 'message', session_id: snapshot.session.id,
+    id: message.id, anchor: turnAnchor(message), created_at: message.created_at, label: message.content ?? '' });
+  for (const event of snapshot?.events ?? []) if (haystack(event)) matches.push({ type: 'event', session_id: snapshot.session.id,
+    id: event.type, created_at: event.created_at, label: event.type });
+  for (const operation of projectOperations(snapshot)) if (haystack(operation)) matches.push({ type: 'operation', ...operation });
+  // A body hit is the useful result: operations/events are supplementary and
+  // must not hide the stable message target used by the chat view.
+  return matches.sort((a, b) => (a.type === 'message' ? -1 : 1) - (b.type === 'message' ? -1 : 1) || b.created_at - a.created_at);
 }
 
 export function createDemoService({ snapshot, save } = {}) {
