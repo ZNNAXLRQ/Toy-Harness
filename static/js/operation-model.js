@@ -1,5 +1,4 @@
-// Pure operation read-model projection.  It accepts both demo snapshots and
-// the flattened event records returned by the Web API; it never mutates input.
+// Pure operation read-model projection for demo snapshots and Web public events.
 
 const asString = (value) => value == null ? null : String(value);
 const payloadOf = (event) => event?.payload && typeof event.payload === 'object' ? event.payload : {};
@@ -8,147 +7,151 @@ const detailOf = (entry) => {
   try { return JSON.parse(entry.detail); } catch { return {}; }
 };
 const timeOf = (value) => Number.isFinite(Number(value)) ? Number(value) : 0;
+const eventKind = (event) => asString(event?.kind ?? event?.type) ?? 'event';
+const eventTime = (event) => timeOf(event?.timestamp ?? event?.created_at);
+const eventPayload = (event) => ({ ...payloadOf(event), ...event });
 
 function sessionIdOf(snapshot, source = {}) {
   const session = snapshot?.session ?? source.session_id ?? source.parent_session_id;
   return asString(typeof session === 'object' ? session?.id : session);
 }
-
 function keyOf(source) {
   const payload = payloadOf(source);
   return asString(source?.operation_id ?? payload.operation_id ?? source?.call_id ?? payload.call_id
     ?? source?.tool_call_id ?? payload.tool_call_id ?? source?.approval_id ?? payload.approval_id
-    ?? source?.run_id ?? payload.run_id
-    ?? source?.checkpoint_id ?? payload.checkpoint_id ?? source?.id ?? payload.id);
+    ?? source?.run_id ?? payload.run_id ?? source?.checkpoint_id ?? payload.checkpoint_id
+    ?? source?.id ?? payload.id);
 }
-
 function approvalStatus(snapshot, approval) {
-  if (approval?.status) return String(approval.status);
-  if (approval?.decision) return String(approval.decision);
+  if (approval?.status) return String(approval.status).toLowerCase();
+  if (approval?.decision) return String(approval.decision).toLowerCase();
   const id = asString(approval?.id);
   for (const entry of snapshot?.audit ?? []) {
     const detail = detailOf(entry);
-    if (detail.approval_id === id && entry.action === 'approval_expired') return 'expired';
+    if (detail?.approval_id === id && entry.action === 'approval_expired') return 'expired';
   }
   for (const event of snapshot?.events ?? []) {
     const payload = payloadOf(event);
-    if (['approval_cancelled', 'approval_canceled'].includes(event?.type)
+    if (['approval_cancelled', 'approval_canceled'].includes(eventKind(event))
       && asString(payload.approval_id ?? payload.id) === id) return 'cancelled';
   }
   return 'pending';
 }
-
 const executionStatus = (call) => call?.status ?? call?.execution_status ?? null;
+const terminalKinds = new Set(['agent_end', 'turn_completed', 'turn_failed']);
 
 /** Convert one snapshot into stable operation rows, newest first by default. */
 export function projectOperations(snapshot = {}, { descending = true } = {}) {
   snapshot ??= {};
-  const rows = new Map();
-  const aliases = new Map();
+  const rows = new Map(); const aliases = new Map();
   const session_id = sessionIdOf(snapshot);
-  const resolve = (value) => {
-    const key = asString(value);
-    return key == null ? null : aliases.get(key) ?? key;
-  };
+  const sourceEvents = Array.isArray(snapshot.events) ? snapshot.events : [];
+  const messages = Array.isArray(snapshot.messages) ? snapshot.messages : [];
+  const hasDemoTurns = messages.some((message) => message?.role === 'user');
+  const publicEvents = sourceEvents.some((event) => event?.kind != null || event?.timestamp != null);
+  const eventRows = []; let current = null; let webRound = 0; let closed = false;
+  const resolve = (value) => { const key = asString(value); return key == null ? null : aliases.get(key) ?? key; };
   const ensure = (source, kind, status, label, createdAt, operationId = keyOf(source)) => {
     const raw = asString(operationId) ?? `${kind}:${timeOf(createdAt)}:${rows.size}`;
-    const id = resolve(raw) ?? raw;
-    let row = rows.get(id);
+    const id = resolve(raw) ?? raw; let row = rows.get(id);
     if (!row) {
       row = { id, operation_key: id, session_id, kind, label: label ?? id,
         status: status ?? 'unknown', approval_status: null, execution_status: null,
         created_at: timeOf(createdAt), detail: source ?? null, events: [], approvals: [],
         tool_calls: [], checkpoints: [], subagents: [], subagent_summary: null,
-        progress: null, last_event: null };
-      rows.set(id, row);
+        progress: null, last_event: null }; rows.set(id, row);
     }
     if (operationId != null) aliases.set(asString(operationId), id);
-    if (createdAt != null) row.created_at = Math.min(row.created_at, timeOf(createdAt));
+    if (createdAt != null && row.created_at === 0) row.created_at = timeOf(createdAt);
     return row;
   };
   const attach = (row, collection, value, alias) => {
-    row[collection].push(value);
-    if (alias != null) aliases.set(asString(alias), row.id);
-    row.created_at = Math.min(row.created_at, timeOf(value?.created_at));
+    row[collection].push(value); if (alias != null) aliases.set(asString(alias), row.id);
+    const timestamp = value?.timestamp ?? value?.created_at;
+    if (row.created_at === 0 && timestamp != null) row.created_at = timeOf(timestamp);
   };
-
+  const startTurn = (event, index, id, label) => {
+    current = ensure(event, 'turn', 'running', label, eventTime(event), id);
+    eventRows.push({ event, row: current, index }); return current;
+  };
+  for (let index = 0; index < sourceEvents.length; index++) {
+    const event = sourceEvents[index]; const kind = eventKind(event); const payload = eventPayload(event);
+    if (hasDemoTurns && kind === 'user_message') startTurn(event, index, `turn:${asString(event.seq ?? payload.seq ?? index)}`, payload.content ?? kind);
+    else if (publicEvents && (!current || closed)) {
+      const run = asString(event.run_id ?? payload.run_id) ?? 'run';
+      startTurn(event, index, `${run}:round:${webRound++}`, event.name ?? kind);
+    } else if (!current && (hasDemoTurns || publicEvents)) startTurn(event, index, `turn:${index}`, event.name ?? kind);
+    else if (!current && !hasDemoTurns && !publicEvents) {
+      const legacyId = keyOf(event) ?? `${kind}:${index}`;
+      const approval = (snapshot.approvals ?? []).find((item) => asString(item.id) === asString(payload.approval_id ?? payload.id));
+      current = approval ? ensure(approval, 'approval', approvalStatus(snapshot, approval), approval.tool_name, approval.created_at, approval.call_id ?? approval.id)
+        : ensure(event, 'event', payload.status ?? kind, event.name ?? kind, event.created_at, legacyId);
+    }
+    if (current) {
+      current.last_event = event; current.detail = payload;
+      current.progress = payload.progress ?? payload.steps ?? payload.iteration ?? current.progress;
+      attach(current, 'events', event, keyOf(event) ?? event.run_id ?? event.seq);
+      if (payload.status) current.status = payload.status;
+      if (kind === 'agent_end') {
+        current.execution_status = event.success == null ? (payload.success == null ? null : (payload.success ? 'success' : 'failed')) : (event.success ? 'success' : 'failed');
+        current.status = current.execution_status ?? current.status;
+      }
+      if (kind === 'turn_completed') current.status = 'completed';
+      if (kind === 'turn_failed') current.status = 'failed';
+      if (publicEvents && terminalKinds.has(kind)) closed = true;
+      if (kind === 'approval_required') current.approval_status = 'pending';
+      if (kind === 'approval_decided') current.approval_status = payload.decision ?? payload.status;
+      if (kind === 'subagent_started' || kind === 'subagent_finished') current.subagent_summary = {
+        run_id: payload.run_id, status: payload.status ?? (kind === 'subagent_started' ? 'running' : 'success'),
+        summary: payload.summary ?? null, tokens: payload.tokens ?? 0, steps: payload.steps ?? 0,
+      };
+    }
+  }
+  const turnFor = (source) => {
+    if (!hasDemoTurns && !publicEvents) return null;
+    const created = timeOf(source?.created_at ?? source?.timestamp);
+    return [...rows.values()].filter((row) => row.kind === 'turn' && row.created_at <= created).at(-1) ?? current;
+  };
   for (const call of snapshot.tool_calls ?? []) {
-    const row = ensure(call, 'tool', executionStatus(call), call.tool_name ?? call.name, call.created_at, call.id);
-    attach(row, 'tool_calls', call, call.id);
-    row.label = call.tool_name ?? call.name ?? row.label;
-    row.execution_status = executionStatus(call);
-    row.status = row.execution_status ?? row.status;
-    row.detail = call;
+    const row = turnFor(call) ?? ensure(call, 'tool', executionStatus(call), call.tool_name ?? call.name, call.created_at);
+    attach(row, 'tool_calls', call, call.id); row.execution_status = executionStatus(call) ?? row.execution_status;
   }
   for (const approval of snapshot.approvals ?? []) {
     const status = approvalStatus(snapshot, approval);
-    const row = ensure(approval, 'approval', status, approval.tool_name, approval.created_at,
-      resolve(approval.call_id) ?? approval.call_id ?? approval.id);
-    const value = { ...approval, status };
-    attach(row, 'approvals', value, approval.id);
-    if (approval.call_id != null) aliases.set(asString(approval.call_id), row.id);
-    row.approval_status = status;
-    row.approval = value;
-    row.status = status;
+    const linked = resolve(approval.call_id);
+    const row = (linked && rows.get(linked)) ?? turnFor(approval) ?? ensure(approval, 'approval', status, approval.tool_name, approval.created_at);
+    const value = { ...approval, status }; attach(row, 'approvals', value, approval.id);
+    row.approval_status = status; row.approval = value; row.status = status === 'pending' ? 'pending_approval' : status;
   }
   for (const checkpoint of snapshot.checkpoints ?? []) {
-    const row = ensure(checkpoint, 'checkpoint', 'created', checkpoint.description ?? checkpoint.id,
-      checkpoint.created_at, checkpoint.id);
+    const row = turnFor(checkpoint) ?? ensure(checkpoint, 'checkpoint', 'created', checkpoint.description ?? checkpoint.id, checkpoint.created_at, checkpoint.id);
     attach(row, 'checkpoints', checkpoint, checkpoint.id);
   }
   for (const run of snapshot.subagents ?? []) {
-    const task = run.task ?? run;
-    const runId = task.id ?? run.result?.run_id ?? run.id;
+    const task = run.task ?? run; const result = run.result ?? run; const runId = task.id ?? result.run_id ?? run.id;
     const parent = resolve(task.parent_call_id ?? task.parent_operation_id);
-    const result = run.result ?? run;
-    const row = ensure(task, parent ? 'tool' : 'subagent', result.status ?? 'running', task.prompt,
-      run.created_at ?? task.created_at, parent ?? runId);
-    attach(row, 'subagents', run, runId);
-    row.subagent = run;
-    row.subagent_summary = { run_id: runId, status: result.status ?? 'running',
-      summary: result.summary ?? result.content ?? null, tokens: result.tokens ?? 0, steps: result.steps ?? 0 };
-    if (!parent) row.label = task.prompt ?? row.label;
+    const row = (parent && rows.get(parent)) ?? turnFor(run) ?? ensure(task, 'subagent', result.status ?? 'running', task.prompt, run.created_at, parent ?? runId);
+    attach(row, 'subagents', run, runId); row.subagent = run;
+    row.subagent_summary = { run_id: runId, status: result.status ?? 'running', summary: result.summary ?? result.content ?? null, tokens: result.tokens ?? 0, steps: result.steps ?? 0 };
     row.status = result.status ?? row.status;
   }
-  for (const event of snapshot.events ?? []) {
-    const payload = payloadOf(event);
-    const row = ensure(event, 'event', payload.status ?? event.type, event.type, event.created_at,
-      resolve(keyOf(event)) ?? keyOf(event));
-    attach(row, 'events', event, keyOf(event));
-    row.last_event = event;
-    row.detail = payload;
-    row.progress = payload.progress ?? payload.steps ?? payload.iteration ?? row.progress;
-    if (event.type === 'approval_required') row.approval_status = 'pending';
-    if (event.type === 'approval_decided') row.approval_status = payload.decision ?? payload.status;
-    if (payload.status) row.status = payload.status;
-    if (event.type === 'subagent_started' || event.type === 'subagent_finished') row.subagent_summary = {
-      run_id: payload.run_id, status: payload.status ?? (event.type === 'subagent_started' ? 'running' : 'success'),
-      summary: payload.summary ?? null, tokens: payload.tokens ?? 0, steps: payload.steps ?? 0,
-    };
-  }
-  const result = [...rows.values()].map((row) => {
-    row.approval_status ??= row.approvals.at(-1)?.status ?? null;
-    row.execution_status ??= row.tool_calls.at(-1)?.status ?? null;
-    return row;
-  });
-  return result.sort((a, b) => (descending ? b.created_at - a.created_at : a.created_at - b.created_at)
-    || String(a.id).localeCompare(String(b.id)));
+  return [...rows.values()].map((row) => { row.approval_status ??= row.approvals.at(-1)?.status ?? null; row.execution_status ??= row.tool_calls.at(-1)?.status ?? null; return row; })
+    .sort((a, b) => (descending ? b.created_at - a.created_at : a.created_at - b.created_at) || String(a.id).localeCompare(String(b.id)));
 }
 
-/** Resolve only an exact operation id/key; partial labels never match. */
 export function resolveOperationTarget(operations, target) {
-  const id = asString(typeof target === 'object' ? target?.operation_id ?? target?.id : target);
-  if (id == null) return null;
-  return (operations ?? []).find((row) => row.id === id || row.operation_key === id) ?? null;
+  const operationId = asString(typeof target === 'object' ? target?.operation_id ?? target?.id : target);
+  const sessionId = asString(typeof target === 'object' ? target?.session_id ?? target?.session : null);
+  if (operationId == null) return null;
+  const matches = (operations ?? []).filter((row) => (row.id === operationId || row.operation_key === operationId) && (sessionId == null || asString(row.session_id) === sessionId));
+  return matches.length === 1 ? matches[0] : null;
 }
-
-export function operationLink(operation, { page = 'approvals.html', hash = '#review' } = {}) {
+const pendingApproval = (operation) => ['pending', 'pending_approval', 'requested', 'required'].includes(String(operation?.approval_status ?? '').toLowerCase());
+export function operationLink(operation, { page, hash, base = '' } = {}) {
   if (!operation?.session_id || !operation?.id) return null;
-  const url = new URL(page, 'http://operation.invalid/');
-  url.searchParams.set('session', operation.session_id);
-  url.searchParams.set('operation', operation.id);
-  url.hash = hash;
+  const targetPage = page ?? (pendingApproval(operation) || (operation.approval_status == null && operation.kind === 'event') ? 'approvals.html' : 'tasks.html');
+  const url = new URL(`${base}${targetPage}`, 'http://operation.invalid/');
+  url.searchParams.set('session', operation.session_id); url.searchParams.set('operation', operation.id); url.hash = hash ?? (pendingApproval(operation) || targetPage === 'approvals.html' ? '#review' : '#operation');
   return `${url.pathname}${url.search}${url.hash}`;
 }
-
 export const projectOperation = (snapshot, ...args) => projectOperations(snapshot, ...args);
