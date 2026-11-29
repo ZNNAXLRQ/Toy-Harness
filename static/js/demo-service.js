@@ -52,16 +52,6 @@ function prepareContext({ prefix, messages, tool_calls }) {
   return { prefix, messages: recent, estimated_tokens, trimmed_messages: start, summarized: false };
 }
 
-// A stable read model shared by queues, session details and search.  The demo
-// store intentionally keeps the source records separate, while the UI only
-// needs one operation timeline.
-export function projectOperation(snapshot, source, kind, status, label, created_at, detail = null) {
-  const session = snapshot?.session ?? source?.session_id ?? source?.parent_session_id ?? null;
-  const session_id = typeof session === 'string' ? session : session?.id;
-  return { id: source?.id ?? source?.task?.id ?? `${kind}-${created_at}`, session_id, kind, status,
-    label, created_at: created_at ?? source?.created_at ?? 0, detail: detail ?? source };
-}
-
 function approvalStatus(snapshot, approval) {
   if (approval?.status) return approval.status;
   if (approval?.decision) return approval.decision;

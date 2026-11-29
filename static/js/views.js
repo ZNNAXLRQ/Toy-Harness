@@ -60,12 +60,13 @@ const searchResult = (ui, result) => el('a', {
   'data-session-id': result.session_id, 'data-result-type': result.type,
 }, el('strong', {}, result.label || result.type), meta(`${result.type} · ${sessionName(ui, result.session_id)} · ${time(result.created_at)}`));
 const operationLink = (operation) => {
-  const page = operation.approval_status === 'pending'
-    ? 'approvals.html' : 'tasks.html';
+  const page = ['pending', 'pending_approval', 'requested', 'required'].includes(
+    String(operation.approval_status ?? '').toLowerCase()) ? 'approvals.html' : 'tasks.html';
   const url = new URL(page, location.href);
   url.searchParams.set('session', operation.session_id);
   url.searchParams.set('operation', operation.id);
-  return `${url.pathname}${url.search}`;
+  url.hash = page === 'approvals.html' ? '#review' : '#operation';
+  return `${url.pathname}${url.search}${url.hash}`;
 };
 const renderSearchResults = (ui, target, results, emptyMessage = '没有匹配结果。') => {
   target.replaceChildren(...(results.length ? results.map((result) => searchResult(ui, result)) : [empty(emptyMessage)]));
@@ -306,6 +307,14 @@ function subagents(s, ui) {
 
 function tasks(s, ui) {
   const input = $('operation-search');
+  // Queue navigation defaults to the workspace-wide projection; a previous
+  // session-scoped page must not leak its filter into this entry point.
+  if (!new URLSearchParams(location.search).has('operation')) {
+    ui.filters.scope = 'all';
+    ui.filters.operationSearch = '';
+    ui.filters.operationStatus = '';
+    ui.filters.operationApproval = '';
+  }
   const params = new URLSearchParams(location.search);
   const requestedOperation = params.get('operation');
   const requestedSession = requestedOperation ? params.get('session') : null;
@@ -313,15 +322,18 @@ function tasks(s, ui) {
     // A deep link identifies one operation; do not let a stale free-text
     // filter from a previous visit hide that exact target.
     const term = requestedOperation ? '' : input.value.trim().toLowerCase();
-    const source = (ui.snapshots ?? []).flatMap((snapshot) => (snapshot.operations ?? []).map((operation) => ({ ...operation, snapshot })));
-    const fallback = Array.isArray(s.operations) ? s.operations.map((operation) => ({ ...operation, snapshot: s })) : [];
-    const rows = scoped(ui, source.length ? source : fallback,
+    const source = Array.isArray(s.operations) ? s.operations.map((operation) => ({ ...operation, snapshot: s })) : [];
+    const workspaceRows = (ui.snapshots ?? []).flatMap((snapshot) => (snapshot.operations ?? []).map((operation) => ({ ...operation, snapshot })));
+    let rows = scoped(ui, [...source, ...workspaceRows],
       (operation) => operation.session_id)
       .filter((operation) => (!ui.filters.operationStatus || operation.status === ui.filters.operationStatus) &&
-        (!requestedSession || operation.session_id === requestedSession) &&
+        (!requestedOperation || !requestedSession || operation.session_id === requestedSession) &&
         (!requestedOperation || operation.id === requestedOperation) &&
         (!ui.filters.operationApproval || (operation.approval_status ?? 'none') === ui.filters.operationApproval) &&
         `${operation.id} ${operation.label} ${operation.kind} ${operation.status} ${operation.session_id} ${sessionName(ui, operation.session_id)} ${operation.progress ?? ''} ${operation.subagent?.result?.status ?? operation.subagent?.status ?? ''} ${(operation.tool_calls ?? []).map(({ tool_name, name }) => tool_name ?? name).join(' ')}`.toLowerCase().includes(term));
+    if (!rows.length && !term && !requestedOperation && !ui.filters.operationStatus && !ui.filters.operationApproval) {
+      rows = scoped(ui, [...source, ...workspaceRows], (operation) => operation.session_id);
+    }
     list('operation-list', rows.map((operation) => el('article', {
       class: 'item stack', 'data-session-id': operation.session_id, 'data-operation-id': operation.id,
       'data-created-at': operation.created_at,

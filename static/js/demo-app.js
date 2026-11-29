@@ -149,7 +149,8 @@ async function refresh(options = {}) {
     const rows = workspace.sessions;
     const snapshots = await Promise.all((sessionPages.has(route) ? rows.map((row) => row.id)
       : id && !['tools', 'settings', 'audit'].includes(route) ? [id] : []).map((key) => service.getSession(key)));
-    const snapshot = snapshots.find((s) => s.session.id === id);
+    const queuePage = sessionPages.has(route);
+    const snapshot = queuePage ? null : snapshots.find((s) => s.session.id === id);
     if (version !== loadVersion) return;
     sessionRows = rows;
     renderNavigation(sessionRows);
@@ -181,10 +182,13 @@ async function refresh(options = {}) {
       throw new Error('暂无可查看的会话。');
     }
     const viewSnapshot = snapshot ?? {
-      session: null,
+      session: snapshots[0]?.session ?? null,
       operations: snapshots.flatMap((entry) => entry.operations ?? []),
       approvals: snapshots.flatMap((entry) => entry.approvals ?? []),
-      events: [], messages: [], checkpoints: [], subagents: [],
+      events: [], messages: [],
+      checkpoints: snapshots.flatMap((entry) => entry.checkpoints ?? []),
+      subagents: snapshots.flatMap((entry) => entry.subagents ?? []),
+      demo: snapshots[0]?.demo ?? { note: null, rollback: null },
     };
     views[route](viewSnapshot, ui);
     if (route === 'approvals' && location.hash === '#review') {
@@ -201,9 +205,10 @@ async function refresh(options = {}) {
       $('new-session').focus();
     }
   } catch (cause) {
+    console.error('demo refresh failed', cause.stack || cause);
     if (version !== loadVersion) return;
     error(`无法加载此页面：${cause.message}`);
-    page.hidden = true;
+    page.hidden = false;
     $('loading').hidden = true;
     $('retry').hidden = false;
   } finally {
