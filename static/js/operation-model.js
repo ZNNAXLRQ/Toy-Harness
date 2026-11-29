@@ -78,6 +78,17 @@ export function projectOperations(snapshot = {}, { descending = true } = {}) {
   };
   for (let index = 0; index < sourceEvents.length; index++) {
     const event = sourceEvents[index]; const kind = eventKind(event); const payload = eventPayload(event);
+    if (hasDemoTurns && kind === 'rollback_performed') {
+      const checkpointId = asString(payload.checkpoint?.id ?? payload.checkpoint_id) ?? 'unknown';
+      const eventId = asString(event.id ?? payload.event_id ?? payload.rollback_id);
+      const rollbackId = eventId ?? `rollback:${checkpointId}:${index}`;
+      current = ensure(event, 'rollback', payload.failed?.length ? 'failed' : 'completed',
+        `rollback:${checkpointId}`, eventTime(event), rollbackId);
+      eventRows.push({ event, row: current, index });
+      attach(current, 'events', event, rollbackId);
+      current.rollback = payload;
+      continue;
+    }
     if (hasDemoTurns && kind === 'user_message') startTurn(event, index, `turn:${asString(event.seq ?? payload.seq ?? index)}`, payload.content ?? kind);
     else if (hasDemoTurns && kind === 'checkpoint_created') {
       const checkpointId = asString(payload.checkpoint_id ?? payload.id) ?? `checkpoint:${index}`;

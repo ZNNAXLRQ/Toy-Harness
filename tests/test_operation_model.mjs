@@ -17,6 +17,7 @@ test('folds calls, approvals, events and child-agent summaries by stable operati
   assert.equal(row.events.length, 1);
 });
 
+
 test('preserves expired/cancelled approval states and sorts newest first', () => {
   const snapshot = { session: 's', audit: [{ action: 'approval_expired', detail: { approval_id: 'a' } }],
     events: [{ type: 'approval_cancelled', payload: { approval_id: 'b' }, created_at: 4 }],
@@ -131,4 +132,30 @@ test('keeps calls and approvals in their own completed demo turns across a secon
   assert.notEqual(first.tool_calls[0].id, second.tool_calls[0].id);
   assert.equal(first.approval_status, 'approved');
   assert.equal(second.approval_status, 'pending');
+});
+
+test('projects completed-demo rollbacks as independently targetable operations', async () => {
+  const service = createDemoService();
+  const id = 'session-010';
+  const initial = await service.getSession(id);
+  const approval = initial.approvals.find(({ decision }) => decision == null);
+  await service.decide(id, approval.id, 'approved');
+  await service.resume(id, approval.id);
+  const checkpointId = (await service.getSession(id)).checkpoints[0].id;
+  await service.rollback(id, checkpointId);
+  await service.rollback(id, checkpointId);
+
+  const rows = projectOperations(await service.getSession(id), { descending: false });
+  const turn = rows.find((row) => row.id === 'turn:1');
+  const rollbacks = rows.filter((row) => row.kind === 'rollback');
+  assert.equal(turn.last_event.type, 'turn_completed');
+  assert.equal(rollbacks.length, 2);
+  assert.notEqual(rollbacks[0].id, rollbacks[1].id);
+  assert.deepEqual(rollbacks[0].detail.checkpoint.id, checkpointId);
+  assert.deepEqual(rollbacks[0].detail.reverted, ['call-014']);
+  assert.deepEqual(rollbacks[0].detail.failed, []);
+  for (const rollback of rollbacks) {
+    assert.equal(rollback.session_id, id);
+    assert.equal(resolveOperationTarget(rows, { session_id: id, operation_id: rollback.id }), rollback);
+  }
 });
