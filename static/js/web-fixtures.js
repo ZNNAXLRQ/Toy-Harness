@@ -97,7 +97,7 @@ export function searchSnapshot(snapshot, query = '', scope = 'session') {
   return matches.sort((a, b) => (a.type === 'message' ? -1 : 1) - (b.type === 'message' ? -1 : 1) || b.created_at - a.created_at);
 }
 
-export function createDemoService({ snapshot, save } = {}) {
+export function createWebFixtureService({ snapshot, save } = {}) {
   const sessions = new Map(snapshot?.sessions.map((state) => [
     state.row.id, { ...state, compensated: new Set(state.compensated) },
   ]));

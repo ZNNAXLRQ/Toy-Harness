@@ -19,14 +19,14 @@
     </header>
     <div class="content">
       <div id="error" class="notice error" role="alert" hidden></div>
-      <p id="storage-warning" class="notice error" role="alert" hidden>无法读取或保存标签页状态；此时换页或刷新可能丢失演示进度。</p>
+      <p id="storage-warning" class="notice error" role="alert" hidden>无法读取或保存标签页状态；此时换页或刷新可能丢失当前页面进度。</p>
       <div id="status" class="sr-only" role="status"></div>
-      <p id="loading" class="empty">正在加载本地演示…</p>
+      <p id="loading" class="empty">正在加载 Web 页面…</p>
       <button type="button" id="retry" hidden>重试</button>
       <div id="page" data-page="context" aria-busy="true" hidden>
         <div class="grid equal context-grid">
           <section class="card panel" aria-labelledby="recovery-title">
-            <h2 id="recovery-title">会话恢复</h2><p class="meta">当前标签页中可继续的演示状态</p>
+            <h2 id="recovery-title">会话恢复</h2><p class="meta">当前标签页中的会话状态</p>
             <strong id="context-session" class="metric"></strong>
             <dl id="turn-summary" class="kv"></dl>
             <div class="actions recovery-links"><div id="recovery-action"></div><a class="button" href="checkpoints.html">查看检查点</a><a class="button" href="index.html">查看会话历史</a><a href="sessions.html">返回会话列表</a></div>
@@ -41,21 +41,21 @@
             </div>
           </section>
           <section class="card panel" aria-labelledby="agents-title">
-            <h2 id="agents-title">项目说明</h2><p class="meta">演示提供的 AGENTS.md 和 Skills</p>
+            <h2 id="agents-title">项目说明</h2><p class="meta">Web 服务提供的项目说明</p>
             <div class="inset"><h3>AGENTS.md</h3><dl id="agents-summary" class="kv"></dl></div>
             <details><summary>查看文档内容</summary><pre id="agents-content"></pre></details>
           </section>
           <section class="card panel" aria-labelledby="policy-title">
-            <h2 id="policy-title">上下文策略</h2><p class="meta">本地演示实际使用的规则</p>
+            <h2 id="policy-title">上下文策略</h2><p class="meta">Web 服务实际使用的规则</p>
             <dl class="policy-list"><dt>稳定前缀</dt><dd>使用固定前缀和项目说明构造上下文。</dd>
               <dt>历史裁剪</dt><dd>保留近期消息，避免留下没有对应调用的工具观察。</dd>
               <dt>状态存储</dt><dd>会话和检查点存于当前标签页，不调用后端。</dd></dl>
           </section>
         </div>
       </div>
-      <noscript><p class="notice error">此演示需要启用 JavaScript。</p></noscript>
+      <noscript><p class="notice error">此 Web 页面需要启用 JavaScript。</p></noscript>
     </div>
-    <footer>本地演示 · 不连接后端</footer>
+    <footer>本机 Web · 通过同源服务运行</footer>
   </main>
   <dialog id="dialog" aria-labelledby="dialog-title" aria-describedby="dialog-description">
     <header class="dialog-head"><span class="dialog-mark" aria-hidden="true">!</span><div><h2 id="dialog-title"></h2><p id="dialog-description"></p></div><button type="button" id="dialog-close" class="icon-button" aria-label="关闭弹窗" autofocus>×</button></header>

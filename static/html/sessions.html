@@ -14,18 +14,18 @@
   <div id="sidebar-slot"></div>
   <main id="main" tabindex="-1">
     <header class="masthead">
-      <div><h1 id="page-title" tabindex="-1">会话与恢复</h1><p>切换独立会话、查看历史，并继续挂起的演示轮次。</p></div>
+      <div><h1 id="page-title" tabindex="-1">会话与恢复</h1><p>切换会话并查看当前历史轮次。</p></div>
       <div class="header-tools"><label class="workspace" for="session-select"><span class="sr-only">当前会话</span><select id="session-select" disabled><option>加载中…</option></select></label><span class="badge mode">Web 模式</span><span class="avatar" aria-hidden="true">U</span></div>
     </header>
     <div class="content">
       <div id="error" class="notice error" role="alert" hidden></div>
-      <p id="storage-warning" class="notice error" role="alert" hidden>无法读取或保存标签页状态；此时换页或刷新可能丢失演示进度。</p>
+      <p id="storage-warning" class="notice error" role="alert" hidden>无法读取或保存标签页状态；此时换页或刷新可能丢失当前页面进度。</p>
       <div id="status" class="sr-only" role="status"></div>
-      <p id="loading" class="empty">正在加载本地演示…</p>
+      <p id="loading" class="empty">正在加载 Web 页面…</p>
       <button type="button" id="retry" hidden>重试</button>
       <div id="page" data-page="sessions" aria-busy="true" hidden>
         <section class="card panel full-panel" aria-labelledby="sessions-title">
-          <h2 id="sessions-title">所有演示会话</h2>
+          <h2 id="sessions-title">所有 Web 会话</h2>
           <p class="meta">保存于当前标签页。切换会话后可查看历史或恢复未完成轮次。</p>
           <div class="filters">
             <label class="field grow" for="session-search"><span class="sr-only">搜索工作区</span><input id="session-search" type="search" placeholder="搜索工作区会话、消息或操作"></label>
@@ -63,9 +63,9 @@
             </section>
         </section>
       </div>
-      <noscript><p class="notice error">此演示需要启用 JavaScript。</p></noscript>
+      <noscript><p class="notice error">此 Web 页面需要启用 JavaScript。</p></noscript>
     </div>
-    <footer>本地演示 · 不连接后端</footer>
+    <footer>本机 Web · 通过同源服务运行</footer>
   </main>
   <dialog id="dialog" aria-labelledby="dialog-title" aria-describedby="dialog-description">
     <header class="dialog-head"><span class="dialog-mark" aria-hidden="true">!</span><div><h2 id="dialog-title"></h2><p id="dialog-description"></p></div><button type="button" id="dialog-close" class="icon-button" aria-label="关闭弹窗" autofocus>×</button></header>

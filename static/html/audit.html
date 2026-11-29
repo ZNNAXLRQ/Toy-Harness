@@ -19,9 +19,9 @@
     </header>
     <div class="content">
       <div id="error" class="notice error" role="alert" hidden></div>
-      <p id="storage-warning" class="notice error" role="alert" hidden>无法读取或保存标签页状态；此时换页或刷新可能丢失演示进度。</p>
+      <p id="storage-warning" class="notice error" role="alert" hidden>无法读取或保存标签页状态；此时换页或刷新可能丢失当前页面进度。</p>
       <div id="status" class="sr-only" role="status"></div>
-      <p id="loading" class="empty">正在加载本地演示…</p>
+      <p id="loading" class="empty">正在加载 Web 页面…</p>
       <button type="button" id="retry" hidden>重试</button>
       <div id="page" data-page="audit" aria-busy="true" hidden>
         <section class="card panel full-panel" aria-labelledby="audit-title">
@@ -36,12 +36,12 @@
             <thead><tr><th scope="col">时间</th><th scope="col">操作者</th><th scope="col">动作</th><th scope="col">会话与详情</th><th scope="col">结果</th></tr></thead>
             <tbody id="audit-list"></tbody>
           </table>
-          <p class="panel-foot meta">记录仅来自本地演示，不会上传或同步。</p>
+          <p class="panel-foot meta">记录仅来自当前 Web 页面，不会上传或同步。</p>
         </section>
       </div>
-      <noscript><p class="notice error">此演示需要启用 JavaScript。</p></noscript>
+      <noscript><p class="notice error">此 Web 页面需要启用 JavaScript。</p></noscript>
     </div>
-    <footer>本地演示 · 不连接后端</footer>
+    <footer>本机 Web · 通过同源服务运行</footer>
   </main>
 </body>
 </html>

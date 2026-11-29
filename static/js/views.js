@@ -88,7 +88,7 @@ function recovery(s, ui, resumeKey = 'resume') {
     return button('查看待审批请求', (e) => ui.approval(approval, e.currentTarget), { 'data-focus': 'review', class: 'primary' });
   }
   if (s.turn?.status === 'open' || approval?.decision) {
-    return button('恢复演示轮次', () => ui.resume(s.session.id, approval?.id), { 'data-focus': resumeKey, class: 'primary' });
+    return button('恢复未完成轮次', () => ui.resume(s.session.id, approval?.id), { 'data-focus': resumeKey, class: 'primary' });
   }
   return null;
 }

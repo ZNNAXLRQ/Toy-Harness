@@ -160,8 +160,8 @@ function initChrome() {
   document.body.dataset.mode = 'web';
   mode.textContent = 'Web 模式';
   document.querySelector('.header-tools .workspace').hidden = true;
-  intro.textContent = '通过同源 HTTP 连接本机 Harness；不是静态演示。';
-  footer.textContent = '本机 Harness Web · 不使用演示数据';
+  intro.textContent = '通过同源 HTTP 连接本机 Harness。';
+  footer.textContent = '本机 Harness Web · 通过同源服务运行';
   $('loading').textContent = '正在加载 Web 页面…';
   $('skip').onclick = (event) => { event.preventDefault(); $('main').focus(); };
 }

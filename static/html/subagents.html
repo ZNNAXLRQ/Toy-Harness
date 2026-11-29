@@ -19,9 +19,9 @@
     </header>
     <div class="content">
       <div id="error" class="notice error" role="alert" hidden></div>
-      <p id="storage-warning" class="notice error" role="alert" hidden>无法读取或保存标签页状态；此时换页或刷新可能丢失演示进度。</p>
+      <p id="storage-warning" class="notice error" role="alert" hidden>无法读取或保存标签页状态；此时换页或刷新可能丢失当前页面进度。</p>
       <div id="status" class="sr-only" role="status"></div>
-      <p id="loading" class="empty">正在加载本地演示…</p>
+      <p id="loading" class="empty">正在加载 Web 页面…</p>
       <button type="button" id="retry" hidden>重试</button>
       <div id="page" data-page="subagents" aria-busy="true" hidden>
         <div class="grid delegation-grid">
@@ -32,13 +32,13 @@
           </section>
           <div class="stack side-panels">
             <section class="card panel" aria-labelledby="subagent-detail-title"><h2 id="subagent-detail-title" tabindex="-1">所选子代理</h2><div id="subagent-detail"></div></section>
-            <section class="card panel" aria-labelledby="subagent-results-title"><h2 id="subagent-results-title">结果摘要</h2><p class="meta">已返回的演示任务结果</p><div id="subagent-results" class="stack"></div></section>
+            <section class="card panel" aria-labelledby="subagent-results-title"><h2 id="subagent-results-title">结果摘要</h2><p class="meta">Web 服务返回的任务结果</p><div id="subagent-results" class="stack"></div></section>
           </div>
         </div>
       </div>
-      <noscript><p class="notice error">此演示需要启用 JavaScript。</p></noscript>
+      <noscript><p class="notice error">此 Web 页面需要启用 JavaScript。</p></noscript>
     </div>
-    <footer>本地演示 · 不连接后端</footer>
+    <footer>本机 Web · 通过同源服务运行</footer>
   </main>
 </body>
 </html>
