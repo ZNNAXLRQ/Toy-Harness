@@ -104,9 +104,15 @@ export function projectOperations(snapshot = {}, { descending = true } = {}) {
         : ensure(event, 'event', payload.status ?? kind, event.name ?? kind, event.created_at, legacyId);
     }
     if (current) {
-      current.last_event = event; current.detail = payload;
-      current.progress = payload.progress ?? payload.steps ?? payload.iteration ?? current.progress;
       attach(current, 'events', event, keyOf(event) ?? event.run_id ?? event.seq);
+      if (kind === 'model_response') {
+        for (const call of payload.tool_calls ?? []) {
+          const callId = call?.id ?? call?.tool_call_id;
+          if (callId != null) aliases.set(asString(callId), current.id);
+        }
+      }
+      if (payload.call_id != null) aliases.set(asString(payload.call_id), current.id);
+      if (payload.approval_id != null) aliases.set(asString(payload.approval_id), current.id);
       if (payload.status) current.status = payload.status;
       if (kind === 'agent_end') {
         current.execution_status = event.success == null ? (payload.success == null ? null : (payload.success ? 'success' : 'failed')) : (event.success ? 'success' : 'failed');
@@ -131,13 +137,15 @@ export function projectOperations(snapshot = {}, { descending = true } = {}) {
     return activeTurn;
   };
   for (const call of snapshot.tool_calls ?? []) {
-    const row = turnFor(call) ?? ensure(call, 'tool', executionStatus(call), call.tool_name ?? call.name, call.created_at);
+    const row = (resolve(call.id) && rows.get(resolve(call.id)))
+      ?? ensure(call, 'tool', executionStatus(call), call.tool_name ?? call.name, call.created_at, call.id);
     attach(row, 'tool_calls', call, call.id); row.execution_status = executionStatus(call) ?? row.execution_status;
   }
   for (const approval of snapshot.approvals ?? []) {
     const status = approvalStatus(snapshot, approval);
     const linked = resolve(approval.call_id);
-    const row = (linked && rows.get(linked)) ?? turnFor(approval) ?? ensure(approval, 'approval', status, approval.tool_name, approval.created_at);
+    const row = (linked && rows.get(linked))
+      ?? ensure(approval, 'approval', status, approval.tool_name, approval.created_at, approval.call_id ?? approval.id);
     const value = { ...approval, status }; attach(row, 'approvals', value, approval.id);
     row.approval_status = status; row.approval = value;
     if (status === 'pending' && !row.execution_status && !row.events.some((event) => terminalKinds.has(eventKind(event)))) {
@@ -170,6 +178,19 @@ export function projectOperations(snapshot = {}, { descending = true } = {}) {
   return [...rows.values()].map((row) => {
     row.events.sort((a, b) => (timeOf(a.seq ?? payloadOf(a).seq) - timeOf(b.seq ?? payloadOf(b).seq))
       || (eventTime(a) - eventTime(b)));
+    const latest = row.events.at(-1);
+    if (latest) {
+      row.last_event = latest;
+      row.detail = eventPayload(latest);
+    }
+    const progressEvent = [...row.events].reverse().find((event) => {
+      const payload = eventPayload(event);
+      return payload.progress != null || payload.steps != null || payload.iteration != null;
+    });
+    if (progressEvent) {
+      const payload = eventPayload(progressEvent);
+      row.progress = payload.progress ?? payload.steps ?? payload.iteration;
+    }
     const terminal = [...row.events].reverse().find((event) => terminalKinds.has(eventKind(event)));
     if (terminal) {
       const kind = eventKind(terminal); const payload = eventPayload(terminal);

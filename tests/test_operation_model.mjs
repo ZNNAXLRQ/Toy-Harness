@@ -100,11 +100,35 @@ test('keeps approval metadata separate from completed execution and honors termi
   assert.equal(resumed.status, 'completed');
 
   const row = projectOperations({ session: 's', events: [
-    { run_id: 'r', kind: 'agent_end', success: false, seq: 3, timestamp: 3 },
-    { run_id: 'r', kind: 'tool_end', payload: { status: 'success' }, seq: 2, timestamp: 2 },
+    { run_id: 'r', kind: 'agent_end', success: false, payload: { progress: 5 }, seq: 3, timestamp: 3 },
+    { run_id: 'r', kind: 'tool_end', payload: { status: 'success', progress: 2 }, seq: 2, timestamp: 2 },
   ] })[0];
   assert.equal(row.status, 'failed');
   assert.equal(row.execution_status, 'failed');
   assert.equal(row.created_at, 2);
   assert.deepEqual(row.events.map(({ seq }) => seq), [2, 3]);
+  assert.equal(row.last_event.kind, 'agent_end');
+  assert.equal(row.detail.kind, 'agent_end');
+  assert.equal(row.progress, 5);
+});
+
+test('keeps calls and approvals in their own completed demo turns across a second round', async () => {
+  const service = createDemoService();
+  const id = 'session-010';
+  const initial = await service.getSession(id);
+  const firstApproval = initial.approvals.find(({ decision }) => decision == null);
+  await service.decide(id, firstApproval.id, 'approved');
+  await service.resume(id, firstApproval.id);
+  await service.send(id, 'another goal', { demoWrite: true });
+
+  const rows = projectOperations(await service.getSession(id), { descending: false });
+  const first = rows.find((row) => row.id === 'turn:1');
+  const second = rows.find((row) => row.id === 'turn:5');
+  assert.equal(first.tool_calls.length, 1);
+  assert.equal(first.approvals.length, 1);
+  assert.equal(second.tool_calls.length, 1);
+  assert.equal(second.approvals.length, 1);
+  assert.notEqual(first.tool_calls[0].id, second.tool_calls[0].id);
+  assert.equal(first.approval_status, 'approved');
+  assert.equal(second.approval_status, 'pending');
 });
