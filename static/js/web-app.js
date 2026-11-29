@@ -163,15 +163,16 @@ function initTools(tools) {
          const checked = selectedTools().includes(name);
          const toggle = el('label', { class: 'tool-toggle' },
            el('input', { type: 'checkbox', checked, disabled: !selectable, 'aria-label': `${name} 工具开关` }));
-         toggle.querySelector('input').onchange = (event) => {
+          const status = el('span', { class: 'badge' }, enabled && checked ? '已启用 · 只读' : selectable ? '未启用' : '受限 · 不可用');
+          toggle.querySelector('input').onchange = (event) => {
            const current = new Set(selectedTools());
            if (event.target.checked) current.add(name); else current.delete(name);
            writeToolPrefs([...current].filter((item) => tools.some(({ schema }) => schema.function.name === item &&
              schema.function.name && READABLE.has(item))));
-           render();
+            status.textContent = event.target.checked ? '已启用 · 只读' : '未启用';
          };
          return [name, description ?? '—',
-         el('span', {}, toggle, el('span', { class: 'badge' }, enabled && checked ? '已启用 · 只读' : selectable ? '未启用' : '受限 · 不可用')),
+            el('span', {}, toggle, status),
          el('details', {}, el('summary', {}, '参数 Schema'), code(parameters))];
         });
     table('tool-list', rows, '没有匹配的工具。');

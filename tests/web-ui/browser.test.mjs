@@ -126,6 +126,26 @@ test('browser: offline Web runs, current-turn events, live directory and isolate
     .map(({ schema, enabled, selectable }) => [schema.function.name,
       selectable ? (enabled ? '已启用 · 只读' : '未启用') : '受限 · 不可用']));
   assert.ok(requests.some(({ url }) => url === `${origin}/api/tools`));
+  const listToggle = 'input[aria-label="list_files 工具开关"]';
+  assert.equal(await evaluate(`document.querySelector(${JSON.stringify(listToggle)}).checked`), true);
+  await evaluate(`document.querySelector(${JSON.stringify(listToggle)}).focus()`);
+  for (const type of ['rawKeyDown', 'keyUp']) {
+    await run('Input.dispatchKeyEvent', { type, key: ' ', code: 'Space', windowsVirtualKeyCode: 32 });
+  }
+  assert.equal(await evaluate(`document.activeElement === document.querySelector(${JSON.stringify(listToggle)})`), true);
+  assert.equal(await evaluate(`document.querySelector(${JSON.stringify(listToggle)}).checked`), false);
+  assert.equal(await evaluate(`document.querySelector(${JSON.stringify(listToggle)}).closest('td').textContent.includes('未启用')`), true);
+  for (const type of ['rawKeyDown', 'keyUp']) {
+    await run('Input.dispatchKeyEvent', { type, key: ' ', code: 'Space', windowsVirtualKeyCode: 32 });
+  }
+  assert.equal(await evaluate(`document.activeElement === document.querySelector(${JSON.stringify(listToggle)})`), true);
+  assert.equal(await evaluate(`document.querySelector(${JSON.stringify(listToggle)}).checked`), true);
+  await evaluate('document.querySelector("#tool-search").value = "list_files"; document.querySelector("#tool-search").dispatchEvent(new Event("input", { bubbles: true }))');
+  assert.deepEqual(await evaluate('[...document.querySelectorAll("#tool-list tr")].map(row => row.cells[0].textContent)'), ['list_files']);
+  await evaluate('document.querySelector("#tool-search").value = ""; document.querySelector("#tool-search").dispatchEvent(new Event("input", { bubbles: true }))');
+  await run('Page.reload');
+  await ready('tools');
+  assert.equal(await evaluate(`document.querySelector(${JSON.stringify(listToggle)}).checked`), true);
   for (const page of ['approvals', 'sessions', 'checkpoints', 'subagents', 'audit', 'context']) {
     await navigate(`/html/${page}.html?mode=web`);
     await ready(page);
