@@ -30,9 +30,8 @@ def stream_runtime(runtime, prompt, tools=None):
 
     def work():
         try:
-            with runtime.configured_provider_context(tools) as provider:
-                if callable(provider):
-                    provider = provider()
+            with runtime.configured_provider_context(tools) as (provider, private_values):
+                result_box["private_values"] = private_values
                 result_box["result"] = Agent(provider, tools, runtime.WEB_PROMPT, sink).run_agent(prompt)
         except Exception as error:
             result_box["error"] = error
@@ -52,7 +51,7 @@ def stream_runtime(runtime, prompt, tools=None):
             events = runtime.public_events(sink.events, tools.registry.definitions)
             public_result = {
                 "run_id": result["run_id"], "success": result["success"],
-                "response": runtime.public_text(result["response"]) if result["success"] else "",
+                "response": runtime.public_text(result["response"], result_box["private_values"]) if result["success"] else "",
                 "tokens": result["tokens"], "tool_calls": result["tool_calls"],
                 "iterations": result["iterations"],
                 "error": None if result["success"] else ("tool_denied" if any(e.get("approved") is False for e in events) else "run_failed"),

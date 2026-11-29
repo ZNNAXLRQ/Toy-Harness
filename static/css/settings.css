@@ -85,6 +85,8 @@ h2 + .meta, .section-head h2 + .meta { margin-top: 4px; }
 .filters { margin: 9px 0 12px; }
 .field { display: grid; gap: 5px; min-width: 0; font-size: 12px; }
 .field input, .field select { width: 100%; }
+.provider-form { max-width: 680px; margin-top: 12px; }
+.provider-form .notice { margin-top: 4px; }
 .field.grow { flex: 1 1 220px; }
 .meta, .muted { color: var(--muted); }
 .kv { display: grid; grid-template-columns: minmax(0, 135px) minmax(0, 1fr); gap: 8px 12px; margin: 8px 0; font-size: 13px; }

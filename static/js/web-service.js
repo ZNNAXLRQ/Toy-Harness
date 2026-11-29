@@ -11,11 +11,12 @@ const object = (value) => value !== null && typeof value === 'object' && !Array.
 const invalid = () => new Error('Web 服务返回了无效的数据。');
 
 export function createWebService(fetcher = globalThis.fetch.bind(globalThis)) {
-  async function request(path, { prompt, tools } = {}) {
+  async function request(path, { prompt, tools, method, body } = {}) {
     const options = { mode: 'same-origin', redirect: 'error', cache: 'no-store' };
     if (prompt !== undefined) Object.assign(options, {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ prompt, ...(tools === undefined ? {} : { tools }) }),
     });
+    if (method) Object.assign(options, { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
     let response;
     try { response = await fetcher(path, options); }
     catch { throw new Error('无法连接同源 Web 服务；请确认服务仍在运行。'); }
@@ -31,6 +32,15 @@ export function createWebService(fetcher = globalThis.fetch.bind(globalThis)) {
   }
 
   return {
+    async getProviderSettings() {
+      const { data } = await request('/api/provider-settings');
+      if (typeof data?.provider !== 'string' || typeof data?.model !== 'string' || typeof data?.base_url !== 'string') throw invalid();
+      return data;
+    },
+    async saveProviderSettings(payload) {
+      const { data } = await request('/api/provider-settings', { method: 'PUT', body: payload });
+      return data;
+    },
     async getRuntime() {
       const { data } = await request('/api/runtime');
       const caps = data.capabilities;

@@ -2,6 +2,7 @@ import { mountSidebar } from './sidebar.js';
 import { code, el, kv, table } from './views.js';
 import { createWebService } from './web-service.js';
 import { projectOperations } from './operation-model.js';
+import { mountProviderSettings } from './settings-provider.js';
 import { createBrowserSession, findBrowserSession, loadSessionHistory, saveSessionHistory, stableTurnId } from './session-history.js';
 import { searchBrowserSessions, searchHref } from './session-search.js';
 import { renderMarkdown } from './markdown.js';
@@ -329,6 +330,37 @@ function initChat() {
   bindChatInput(input, $('composer'));
 }
 
+function initSettings(provider) {
+  const tabs = [...document.querySelectorAll('[role="tab"]')];
+  const activate = (index, focus = false) => {
+    tabs.forEach((tab, i) => {
+      tab.setAttribute('aria-selected', String(i === index));
+      tab.tabIndex = i === index ? 0 : -1;
+      $(tab.getAttribute('aria-controls')).hidden = i !== index;
+    });
+    if (focus) tabs[index].focus();
+  };
+  tabs.forEach((tab, index) => {
+    tab.onclick = () => activate(index, true);
+    tab.onkeydown = (event) => {
+      const next = { ArrowLeft: (index + tabs.length - 1) % tabs.length,
+        ArrowRight: (index + 1) % tabs.length, Home: 0, End: tabs.length - 1 };
+      if (next[event.key] === undefined) return;
+      event.preventDefault();
+      activate(next[event.key], true);
+    };
+  });
+  $('runtime-config').replaceChildren(...kv([
+    ['Provider 模式', provider === 'offline' ? '离线 FakeProvider（脚本化回放）' : '服务端配置的 Provider'],
+    ['聊天', '单轮'], ['工具策略', '只读'], ['事件返回', '增量事件与最终结果'], ['会话恢复', '不支持'],
+  ]).childNodes);
+  const editor = mountProviderSettings({ get: service.getProviderSettings,
+    save: service.saveProviderSettings, report });
+  void editor.load().catch((error) => report(`无法加载 Provider 设置：${error.message}`));
+}
+
+const READABLE = new Set(['read_file', 'list_files']);
+
 function initTools(tools) {
   $('tools-title').textContent = '已注册的 Web 工具';
   page.querySelector('.meta').textContent = '来自实际工具注册表；只能通过聊天由 Agent 调用 Web 允许的工具。';
@@ -361,19 +393,6 @@ function initTools(tools) {
   };
   input.oninput = render;
   render();
-}
-
-const READABLE = new Set(['read_file', 'list_files']);
-
-function initSettings(provider) {
-  const tabs = [...page.querySelectorAll('[role="tab"]')];
-  const activate = (index, focus = true) => {
-    tabs.forEach((tab, i) => { tab.setAttribute('aria-selected', String(i === index)); tab.tabIndex = i === index ? 0 : -1; $(tab.getAttribute('aria-controls')).hidden = i !== index; });
-    if (focus) tabs[index].focus();
-  };
-  tabs.forEach((tab, i) => { tab.onclick = () => activate(i); tab.onkeydown = (event) => { const next = { ArrowLeft: (i + tabs.length - 1) % tabs.length, ArrowRight: (i + 1) % tabs.length, Home: 0, End: tabs.length - 1 }[event.key]; if (next === undefined) return; event.preventDefault(); activate(next); }; });
-  $('llm-config').replaceWith(kv([['Provider 模式', provider === 'offline' ? '离线 FakeProvider（脚本化回复）' : '服务端配置的 Provider'], ['聊天', '单轮'], ['工具策略', '只读'], ['事件返回', '随结果返回'], ['会话恢复', '不支持']]));
-  $('runtime-config').replaceWith(kv([['页面限制', '不读取或修改模型配置'], ['密钥', '不显示或接收']]));
 }
 
 let sidebar;
