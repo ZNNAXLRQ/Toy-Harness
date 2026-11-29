@@ -190,7 +190,7 @@ function initChat() {
   const session = sessions.find((s) => s.id === currentSessionId);
   $('chat-session').textContent = `会话 · ${session.title}`;
   $('operations-title').textContent = '本轮操作';
-  document.querySelector('.event-panel .meta').textContent = '事件按操作归并 · 随结果返回 · 非实时推送';
+  document.querySelector('.event-panel .meta').textContent = '运行中增量显示事件，按操作归并';
   $('write').remove();
   const input = $('message');
   const send = $('send');
@@ -202,9 +202,9 @@ function initChat() {
   messages.setAttribute('aria-label', '当前页面的聊天记录');
   const emptyChat = el('p', { class: 'empty' }, '还没有发送问题。');
   messages.append(emptyChat);
-  // Web returns a complete event batch with each result. Keep the legacy
+  // Web renders each event incrementally as it arrives. Keep the legacy
   // stream node only for transport/empty-state notices; actual events are
-  // rendered once, inside their owning operation below.
+  // rendered inside their owning operation below.
   const eventStream = $('event-stream');
   const eventNote = (text) => eventStream?.replaceChildren(el('p', { class: 'empty' }, text));
   eventNote('暂无本轮操作。');
@@ -272,7 +272,7 @@ function initChat() {
     announced('正在运行本轮。');
     currentOperations = [];
     renderOperations(currentOperations);
-    eventNote('正在运行；事件将在本轮结束后显示。');
+    eventNote('正在运行，等待本轮事件…');
     const ownerId = currentSessionId;
     const turn = { id: stableTurnId(), prompt, response: '', events: [], created_at: Date.now() };
     session.turns.push(turn); session.updated_at = Date.now(); saveSessionHistory(sessions); renderHistory();

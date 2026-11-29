@@ -96,6 +96,7 @@ test('browser: offline Web runs, current-turn events, live directory and isolate
   assert.equal(await evaluate('location.search'), '?mode=web');
   assert.equal(await evaluate(`!!document.querySelector('#write')`), false);
   assert.equal(await evaluate(`!!document.querySelector('#session-history a')`), true);
+  assert.match(await text('.event-panel .meta'), /增量/);
   await waitText('#chat-stream', '还没有发送问题');
   assert.notEqual(await text('#chat-stream'), demoChat);
 
