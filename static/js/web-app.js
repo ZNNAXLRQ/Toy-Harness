@@ -37,6 +37,10 @@ function createSession(title = '新会话') {
 function currentSession() {
   const requested = new URLSearchParams(location.search).get('session');
   const found = findBrowserSession(sessions, requested);
+  // A stale/deep-linked id must never silently open another session.  This is
+  // important for isolation when a tab is refreshed after its sessionStorage
+  // has been cleared or when a link came from a different tab.
+  if (requested && !found) throw new Error('此标签页找不到链接中的会话；请从工作区历史打开可用会话。');
   return found || createSession();
 }
 function sessionUrl(id, anchor = '') { return searchHref({ session_id: id, anchor }, location); }

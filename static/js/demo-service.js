@@ -170,7 +170,9 @@ export function searchSnapshot(snapshot, query = '', scope = 'session') {
   for (const event of snapshot?.events ?? []) if (haystack(event)) matches.push({ type: 'event', session_id: snapshot.session.id,
     id: event.type, created_at: event.created_at, label: event.type });
   for (const operation of projectOperations(snapshot)) if (haystack(operation)) matches.push({ type: 'operation', ...operation });
-  return matches.sort((a, b) => b.created_at - a.created_at);
+  // A body hit is the useful result: operations/events are supplementary and
+  // must not hide the stable message target used by the chat view.
+  return matches.sort((a, b) => (a.type === 'message' ? -1 : 1) - (b.type === 'message' ? -1 : 1) || b.created_at - a.created_at);
 }
 
 export function createDemoService({ snapshot, save } = {}) {

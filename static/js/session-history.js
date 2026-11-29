@@ -1,10 +1,14 @@
-const STORAGE_KEY = 'toy-harness-web-sessions-v1';
+const STORAGE_KEY = 'toy-harness-web-sessions-v2';
+const LEGACY_STORAGE_KEY = 'toy-harness-web-sessions-v1';
 
 const now = () => Date.now();
 
 export function loadSessionHistory() {
   try {
-    const value = JSON.parse(localStorage.getItem(STORAGE_KEY) || '{}');
+    // Web sessions belong to one browser tab.  Using sessionStorage prevents a
+    // second tab from observing or overwriting the first tab's transcript.
+    const storage = globalThis.sessionStorage;
+    const value = JSON.parse(storage.getItem(STORAGE_KEY) || storage.getItem(LEGACY_STORAGE_KEY) || '{}');
     return Array.isArray(value.web) ? value.web : [];
   } catch {
     return [];
@@ -12,7 +16,7 @@ export function loadSessionHistory() {
 }
 
 export function saveSessionHistory(sessions) {
-  localStorage.setItem(STORAGE_KEY, JSON.stringify({ web: sessions }));
+  globalThis.sessionStorage.setItem(STORAGE_KEY, JSON.stringify({ web: sessions }));
 }
 
 export function createBrowserSession(title = '新会话') {
@@ -21,7 +25,8 @@ export function createBrowserSession(title = '新会话') {
 }
 
 export function findBrowserSession(sessions, requested) {
-  return sessions.find((session) => session.id === requested) || sessions[0] || null;
+  if (requested) return sessions.find((session) => session.id === requested) || null;
+  return sessions[0] || null;
 }
 
 export function stableTurnId() {

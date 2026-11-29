@@ -11,7 +11,8 @@ export function searchBrowserSessions(sessions, query, { scope = 'workspace', se
     for (const turn of session.turns || []) {
       const body = `${turn.prompt || ''} ${turn.response || ''}`.toLocaleLowerCase();
       if (body.includes(term)) rows.push({ type: 'message', session_id: session.id,
-        label: turn.prompt || turn.response, id: turn.id, anchor: turnAnchor(session.id, turn.id) });
+        label: turn.prompt || turn.response, id: turn.id, anchor: turnAnchor(session.id, turn.id),
+        created_at: turn.created_at || session.updated_at });
     }
     return rows;
   });
