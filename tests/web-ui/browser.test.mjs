@@ -134,18 +134,35 @@ test('browser: offline Web runs, current-turn events, live directory and isolate
   // renders only that session's detail.
   await navigate('/html/index.html?mode=web');
   await ready('chat');
+  const previousSession = await evaluate('new URLSearchParams(location.search).get("session")');
   await evaluate('document.querySelector(".new-link").click()');
+  await until(async () => {
+    const next = await evaluate('new URLSearchParams(location.search).get("session")');
+    return next && next !== previousSession;
+  }, 'new Web session URL');
   await ready('chat');
   await send('Only second Web body');
   await waitText('#chat-stream', 'Only second Web body');
   const secondSession = await evaluate('new URLSearchParams(location.search).get("session")');
+  await until(() => evaluate(`JSON.parse(sessionStorage.getItem("toy-harness.web.sessions.v3")).web.some(({ id }) => id === ${JSON.stringify(secondSession)})`), 'persisted second Web session');
   await navigate(`/html/sessions.html?mode=web&session=${encodeURIComponent(secondSession)}`);
-  await ready('sessions');
+  await until(() => evaluate(`location.pathname === '/html/sessions.html' &&
+    new URLSearchParams(location.search).get('session') === ${JSON.stringify(secondSession)}`), 'session detail URL');
+  await sleep(100);
+  await until(() => evaluate(`document.querySelector('#session-summary dd') ||
+    !document.querySelector('#error').hidden`), 'sessions');
+  assert.equal(await evaluate('document.querySelector("#error").hidden'), true, await text('#error'));
   assert.equal(await evaluate('document.querySelector("#session-summary").textContent.includes(new URLSearchParams(location.search).get("session"))'), true);
   assert.equal(await evaluate(`JSON.parse(sessionStorage.getItem("toy-harness.web.sessions.v3")).web.find(({ id }) => id === ${JSON.stringify(secondSession)}).turns.length`), 1);
   assert.equal(await evaluate(`JSON.parse(sessionStorage.getItem("toy-harness.web.sessions.v3")).web.find(({ id }) => id === ${JSON.stringify(secondSession)}).turns[0].prompt`), 'Only second Web body');
   assert.doesNotMatch(await text('#session-detail-content'), /List my workspace/);
   assert.equal(await evaluate('document.querySelectorAll("#session-detail-content .detail-card").length'), 3);
+  await evaluate('document.querySelector("#session-chat-link").click()');
+  await until(() => evaluate(`location.pathname === '/html/index.html' &&
+    new URLSearchParams(location.search).get('mode') === 'web' &&
+    new URLSearchParams(location.search).get('session') === ${JSON.stringify(secondSession)}`), 'session chat deep link');
+  await ready('chat');
+  assert.match(await text('#chat-stream'), /Only second Web body/);
 
   await navigate('/html/sessions.html?mode=web');
   await ready('sessions');
@@ -309,7 +326,7 @@ test('browser: workspace history, task ownership, settings keyboard, responsive 
     const evaluate = (expression) => evaluateIn(run, expression);
     const ready = (page) => until(() => evaluate(`location.pathname === '/html/${page}.html' &&
       document.querySelector('#page:not([hidden])[aria-busy="false"]') !== null`), `${page} renders`);
-    const open = async (page) => { await run('Page.navigate', { url: `${origin}/html/${page}.html` }); await ready(page); };
+    const open = async (page) => { await run('Page.navigate', { url: `${origin}/html/${page}.html?mode=web` }); await ready(page); };
     const go = async (page) => {
       await click(page === 'index' ? '#session-history a[aria-current]' : page === 'settings' ? '.sidebar-foot'
         : `.task-nav a[href*="/${page}.html?"]`);
@@ -347,13 +364,19 @@ test('browser: workspace history, task ownership, settings keyboard, responsive 
       .map(link => new URL(link.href).pathname)`), [`/html/${page}.html`]);
     assert.equal(await main.evaluate(`[...document.querySelectorAll('.sidebar a:not(.new-link)')].every(link => {
       const url = new URL(link.href);
-      return url.origin === location.origin && url.searchParams.has('session');
+      const selected = new URLSearchParams(location.search).has('session');
+      return url.origin === location.origin && (selected || !url.searchParams.has('session') ||
+        url.pathname === '/html/sessions.html' || link.closest('.history-nav'));
     })`), true);
     await main.run('Emulation.setDeviceMetricsOverride', { width: 320, height: 820, deviceScaleFactor: 1, mobile: false });
     assert.equal(await main.evaluate('document.documentElement.scrollWidth <= innerWidth'), true, `${page} fits at 320px`);
     assert.equal(await main.evaluate('document.querySelector(".sidebar-foot").checkVisibility()'), true);
     await main.run('Emulation.clearDeviceMetricsOverride');
   }
+
+  await main.open('sessions');
+  assert.equal(await main.evaluate('document.querySelector("#session-empty").hidden'), false);
+  assert.equal(await main.evaluate('new URL(document.querySelector(".task-nav a[href*=\\"/sessions.html\\"]").href, location.href).searchParams.has("session")'), false);
 
   const filter = (selector, value, event = 'input') => main.evaluate(`{
     const field = document.querySelector(${JSON.stringify(selector)});

@@ -100,6 +100,8 @@ function renderNavigation() {
 function renderSessionDetail() {
   const session = sessions.find((row) => row.id === currentSessionId);
   if (!session) return;
+  const chatLink = $('session-chat-link');
+  if (chatLink) chatLink.href = sessionUrl(session.id);
   $('session-summary')?.replaceChildren(...[['会话 ID', session.id], ['消息轮次', session.turns.length],
     ['状态', '浏览器本地历史'], ['最近更新', new Date(session.updated_at).toLocaleString()]]
     .flatMap(([key, value]) => [el('dt', {}, key), el('dd', {}, value)]));
