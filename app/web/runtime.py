@@ -146,7 +146,9 @@ class Runtime:
 
     @staticmethod
     def directory_for(tools):
-        return [{"schema": schema, "enabled": schema["function"]["name"] in tools.enabled}
+        return [{"schema": schema,
+                 "enabled": schema["function"]["name"] in tools.enabled,
+                 "selectable": schema["function"]["name"] in READ_TOOLS}
                 for schema in tools.registry.schemas]
 
     def tools_for(self, selected):
