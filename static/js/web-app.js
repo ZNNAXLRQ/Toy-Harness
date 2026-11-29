@@ -147,7 +147,11 @@ function initSessionPage() {
 }
 
 function sortToolsByName(tools) {
-  return [...tools].sort((a, b) => a.schema.function.name.localeCompare(b.schema.function.name));
+  return tools.map((tool, index) => ({ tool, index })).sort((a, b) => {
+    const left = a.tool.schema.function.name;
+    const right = b.tool.schema.function.name;
+    return left < right ? -1 : left > right ? 1 : a.index - b.index;
+  }).map(({ tool }) => tool);
 }
 
 function initChrome() {
