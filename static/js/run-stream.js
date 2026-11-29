@@ -5,6 +5,8 @@ export async function consumeRunStream(response, { onEvent, onResult } = {}) {
   let buffer = '';
   let terminal = false;
   let eventRunId;
+  let resultValue;
+  let resultEvents;
   const interrupted = (cause) => new Error('增量连接中断；本轮未自动重试。', { cause });
   const object = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
   const validEvent = (event) => object(event) && typeof event.run_id === 'string' &&
@@ -20,10 +22,12 @@ export async function consumeRunStream(response, { onEvent, onResult } = {}) {
       let value;
       try { value = JSON.parse(payload); }
       catch (error) { throw interrupted(error); }
+      if (terminal) throw interrupted(new Error('invalid frame after terminal frame'));
       if (value.type === 'result') {
         if (!validResult(value.result, value.events)) throw interrupted(new Error('invalid result frame'));
         terminal = true;
-        onResult?.(value.result, value.events);
+        resultValue = value.result;
+        resultEvents = value.events;
       } else if (value.type === 'error') {
         if (typeof value.error !== 'string') throw interrupted(new Error('invalid error frame'));
         terminal = true;
@@ -51,6 +55,7 @@ export async function consumeRunStream(response, { onEvent, onResult } = {}) {
     }
     if (buffer.trim()) parseFrame(buffer);
     if (!terminal) throw interrupted(new Error('stream ended without a terminal frame'));
+    onResult?.(resultValue, resultEvents);
   } catch (error) {
     if (error.message === '服务端模型未能初始化，请检查服务端配置。' || error.message === 'Web 服务内部错误。') throw error;
     if (error.message === '增量连接中断；本轮未自动重试。') throw error;

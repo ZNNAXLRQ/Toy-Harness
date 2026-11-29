@@ -163,8 +163,22 @@ class Runtime:
 
     @staticmethod
     def is_directory_query(prompt):
-        return bool(re.search(r"(?:本轮|当前|可用|启用).{0,8}工具|available\s+tools|tool\s+directory",
-                              prompt, re.IGNORECASE))
+        normalized = re.sub(r"\s+", " ", prompt.strip().lower())
+        normalized = re.sub(r"[？?!！。；;，,、]+$", "", normalized).strip()
+        normalized = re.sub(r"^(?:请|请问|麻烦|能否|可以|could you|can you|please)\s*", "", normalized)
+        chinese = re.fullmatch(
+            r"(?:列出|显示|查看|告诉我)?(?:(?:本轮|当前|已启用)?可用工具|"
+            r"(?:本轮|当前|已启用)工具)(?:列表|目录)?(?:有哪些|是什么)?",
+            normalized,
+        )
+        english = re.fullmatch(
+            r"(?:what\s+tools\s+are\s+available|which\s+tools\s+are\s+available|"
+            r"(?:list|show|display)\s+(?:the\s+)?(?:available\s+)?tools|"
+            r"available\s+tools|tool\s+directory)",
+            normalized,
+            re.IGNORECASE,
+        )
+        return bool(chinese or english)
 
     @staticmethod
     def unavailable(capability):

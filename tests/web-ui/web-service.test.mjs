@@ -76,3 +76,24 @@ test('stream consumer rejects invalid terminal frames after retaining valid even
     }), /增量连接中断；本轮未自动重试/);
   assert.notEqual(result, 'called');
 });
+
+test('stream consumer rejects frames after the first result without committing it', async () => {
+  let resultCalls = 0;
+  const stream = [
+    'data: {"type":"result","result":{"run_id":"first","success":true,"response":"first"},"events":[]}\n\n',
+    'data: {"type":"result","result":{"run_id":"second","success":true,"response":"second"},"events":[]}\n\n',
+  ].join('');
+  await assert.rejects(
+    consumeRunStream(new Response(stream), {
+      onResult: () => { resultCalls += 1; },
+    }), /增量连接中断；本轮未自动重试/);
+  assert.equal(resultCalls, 0);
+
+  let result;
+  await consumeRunStream(new Response(
+    'data: {"type":"result","result":{"run_id":"only","success":true,"response":"done"},"events":[]}\n\n',
+  ), {
+    onResult: (value) => { result = value; },
+  });
+  assert.equal(result.run_id, 'only');
+});

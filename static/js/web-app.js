@@ -12,6 +12,23 @@ const service = createWebService();
 const mode = document.querySelector('.badge.mode');
 const intro = document.querySelector('.masthead p');
 const footer = document.querySelector('main > footer');
+const TOOL_PREFS = 'toy-harness.web.tools.v1';
+function readToolPrefs() {
+  try {
+    const value = JSON.parse(localStorage.getItem(TOOL_PREFS));
+    return Array.isArray(value) ? value : null;
+  } catch {
+    $('storage-warning').hidden = false;
+    return null;
+  }
+}
+function writeToolPrefs(value) {
+  try { localStorage.setItem(TOOL_PREFS, JSON.stringify(value)); }
+  catch { $('storage-warning').hidden = false; }
+}
+function selectedTools() { return readToolPrefs() ?? ['read_file', 'list_files']; }
+function requestTools() { return readToolPrefs() ?? undefined; }
+const READABLE = new Set(['read_file', 'list_files']);
 const descriptions = {
   approvals: 'Web 不提供审批队列或人工审批操作；不允许的工具由服务端直接拒绝。',
   tasks: 'Web 不提供操作队列或服务端会话状态；请在聊天页查看本轮事件。',
@@ -77,10 +94,6 @@ function initChat() {
   const send = $('send');
   const messages = $('chat-stream');
   const events = $('event-stream');
-  let requestTools;
-  void service.listTools().then((tools) => {
-    requestTools = tools.filter(({ enabled }) => enabled).map(({ schema }) => schema.function.name);
-  }).catch(() => { requestTools = undefined; });
   input.removeAttribute('maxlength'); // The API limits Unicode code points, not UTF-16 units.
   input.placeholder = '输入单轮问题…';
   messages.setAttribute('aria-label', '当前页面的聊天记录');
@@ -140,7 +153,7 @@ function initChat() {
           terminal = { result, finalRows };
           renderEvents(finalRows);
         },
-      }, requestTools);
+      }, requestTools());
       if (!terminal) throw new Error('增量连接中断；未收到本轮终帧，本轮未自动重试。');
       const { result, finalRows } = terminal;
       if (result.success) addMessage('Harness', result.response || '（本轮无文本答复）');
@@ -166,18 +179,31 @@ function initChat() {
 function initTools(tools) {
   $('tools-title').textContent = '已注册的 Web 工具';
   page.querySelector('.meta').textContent = '来自实际工具注册表；只能通过聊天由 Agent 调用 Web 允许的工具。';
-  page.querySelector('.panel-foot').textContent = '当前限制：只读。标为「未启用」的工具不可调用；此页不提供执行入口。';
+  page.querySelector('.panel-foot').textContent = '当前限制：仅允许既有只读工具；选择会保存并随下一轮聊天请求发送。';
   const columns = page.querySelector('thead tr');
   columns.deleteCell(2);
   const input = $('tool-search');
   const sortedTools = sortToolsByName(tools);
   const render = () => {
     const term = input.value.trim().toLowerCase();
-    table('tool-list', sortedTools.filter(({ schema: { function: { name, description } } }) =>
+    const rows = sortedTools.filter(({ schema: { function: { name, description } } }) =>
       `${name} ${description ?? ''}`.toLowerCase().includes(term))
-      .map(({ schema: { function: { name, description, parameters } }, enabled }) => [name, description ?? '—',
-        el('span', { class: 'badge' }, enabled ? '已启用 · 只读' : '未启用'),
-        el('details', {}, el('summary', {}, '参数 Schema'), code(parameters))]), '没有匹配的工具。');
+      .map(({ schema: { function: { name, description, parameters } }, enabled }) => {
+        const checked = selectedTools().includes(name);
+        const toggle = el('label', { class: 'tool-toggle' },
+          el('input', { type: 'checkbox', checked, disabled: !READABLE.has(name), 'aria-label': `${name} 工具开关` }));
+        toggle.querySelector('input').onchange = (event) => {
+          const current = new Set(selectedTools());
+          if (event.target.checked) current.add(name); else current.delete(name);
+          writeToolPrefs([...current].filter((item) => READABLE.has(item)));
+          render();
+        };
+        return [name, description ?? '—',
+          el('span', {}, toggle, el('span', { class: 'badge' },
+            enabled && checked ? '已启用 · 只读' : '未启用')),
+          el('details', {}, el('summary', {}, '参数 Schema'), code(parameters))];
+      });
+    table('tool-list', rows, '没有匹配的工具。');
   };
   input.oninput = render;
   render();

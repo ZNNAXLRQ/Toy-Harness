@@ -145,6 +145,26 @@ def test_directory_query_uses_request_scoped_read_only_tools(tmp_path, selected,
     assert provider.requests == []
 
 
+@pytest.mark.parametrize("prompt", [
+    "把 available tools 翻译成中文",
+    "用可用工具检查 README.md",
+    "请解释 tool directory 这个短语",
+])
+def test_directory_phrases_in_regular_prompts_reach_provider(tmp_path, prompt):
+    provider = FakeProvider([ModelResponse(content="provider answer"), ModelResponse(content="provider answer")])
+    with client_for(tmp_path, lambda: provider) as client:
+        json_response = client.post("/api/runs", json={"prompt": prompt})
+        stream_response = client.post("/api/runs/stream", json={"prompt": prompt})
+
+    assert json_response.status_code == 200
+    assert json_response.json()["result"]["response"] == "provider answer"
+    frames = [json.loads(line[6:]) for line in stream_response.text.splitlines()
+              if line.startswith("data: ")]
+    assert frames[-1]["type"] == "result"
+    assert frames[-1]["result"]["response"] == "provider answer"
+    assert len(provider.requests) == 2
+
+
 @pytest.mark.parametrize("selected", [["write_file"], ["read_file", "read_file"], ["unknown"]])
 def test_stream_rejects_tools_outside_read_only_selection(tmp_path, selected):
     with client_for(tmp_path, lambda: pytest.fail("Invalid tool selection reached Provider")) as client:

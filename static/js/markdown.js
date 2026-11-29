@@ -7,7 +7,7 @@ const safeUrl = (value) => {
 
 const inline = (text) => {
   const fragment = document.createDocumentFragment();
-  const pattern = /(`[^`\n]+`|\*\*[^*\n]+\*\*|__[^_\n]+__|\*[^*\n]+\*|_[^_\n]+_|\[([^\]\n]+)\]\(([^)\n]+)\))/g;
+  const pattern = /(`[^`\n]+`|\*\*[^*\n]+\*\*|(?<![\p{L}\p{N}_])__[^_\n]+__(?![\p{L}\p{N}_])|\*[^*\n]+\*|(?<![\p{L}\p{N}_])_[^_\n]+_(?![\p{L}\p{N}_])|\[([^\]\n]+)\]\(([^)\n]+)\))/gu;
   let cursor = 0;
   for (const match of text.matchAll(pattern)) {
     fragment.append(text.slice(cursor, match.index));

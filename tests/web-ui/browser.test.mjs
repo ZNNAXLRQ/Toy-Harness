@@ -109,8 +109,8 @@ test('browser: offline Web runs, current-turn events, live directory and isolate
     (await text('#event-stream')).includes('agent_end'), 'new run events');
   const posts = requests.filter(({ method }) => method === 'POST');
   assert.deepEqual(posts.map(({ url, postData }) => [url, JSON.parse(postData)]), [
-    [`${origin}/api/runs/stream`, { prompt: 'List my workspace', tools: ['read_file', 'list_files'] }],
-    [`${origin}/api/runs/stream`, { prompt: 'Second independent question', tools: ['read_file', 'list_files'] }],
+    [`${origin}/api/runs/stream`, { prompt: 'List my workspace' }],
+    [`${origin}/api/runs/stream`, { prompt: 'Second independent question' }],
   ]);
   assert.match(await text('#chat-stream'), /List my workspace/);
   await run('Page.reload');
@@ -125,6 +125,15 @@ test('browser: offline Web runs, current-turn events, live directory and isolate
   assert.deepEqual(directory, expected.map(({ schema, enabled }) => [schema.function.name, enabled ? '已启用 · 只读' : '未启用'])
     .sort(([a], [b]) => a.localeCompare(b)));
   assert.ok(requests.some(({ url }) => url === `${origin}/api/tools`));
+  await evaluate(`([...document.querySelectorAll('#tool-list tr')].find((row) => row.cells[0].textContent.trim() === 'list_files')
+    .querySelector('input[type="checkbox"]').click())`);
+  assert.deepEqual(await evaluate('JSON.parse(localStorage.getItem("toy-harness.web.tools.v1"))'), ['read_file']);
+  await navigate('/?mode=web');
+  await ready('chat');
+  assert.equal(await send('请列出本轮可用工具'), true);
+  await waitText('#chat-stream', '本轮可用工具：read_file');
+  const selectedPost = requests.filter(({ method, url }) => method === 'POST' && url.endsWith('/api/runs/stream')).at(-1);
+  assert.deepEqual(JSON.parse(selectedPost.postData), { prompt: '请列出本轮可用工具', tools: ['read_file'] });
   for (const page of ['approvals', 'sessions', 'checkpoints', 'subagents', 'audit', 'context']) {
     await navigate(`/html/${page}.html?mode=web`);
     await ready(page);
