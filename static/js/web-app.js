@@ -188,8 +188,8 @@ function initChat() {
     const turns = session.turns.filter((turn) => !query || `${turn.prompt} ${turn.response}`.toLocaleLowerCase().includes(query));
     if (conversationResults) conversationResults.textContent = query ? `${turns.length} 个匹配轮次` : '';
     messages.replaceChildren(...(turns.length ? turns.flatMap((turn) => [
-      el('article', { class: 'message', id: `turn-${session.id}-${turn.id}` }, el('strong', {}, '你'), el('p', { class: 'message-text' }, turn.prompt)),
-      turn.response ? el('article', { class: 'message update' }, el('strong', {}, 'Harness'), el('p', { class: 'message-text' }, turn.response)) : null,
+      el('article', { class: 'message', id: `turn-${session.id}-${turn.id}`, 'data-turn-id': turn.id }, el('strong', {}, '你'), el('p', { class: 'message-text' }, turn.prompt)),
+      turn.response ? el('article', { class: 'message update', 'data-turn-id': turn.id }, el('strong', {}, 'Harness'), el('p', { class: 'message-text' }, turn.response)) : null,
     ].filter(Boolean)) : [el('p', { class: 'empty' }, query ? '没有匹配轮次。' : '还没有发送问题。')]));
   };
   conversationSearch?.addEventListener('input', renderHistory);

@@ -117,6 +117,31 @@ test('browser: offline Web runs, current-turn events, live directory and isolate
   await run('Page.reload');
   await waitText('#chat-stream', 'List my workspace');
 
+  // Web history is tab-local: create a second session, search both persisted
+  // Q&A bodies, and verify the result keeps the stable turn anchor.
+  await navigate('/html/sessions.html?mode=web');
+  await ready('sessions');
+  await evaluate(`document.querySelector('#new-session').value = '第二个 Web 会话'; document.querySelector('#new-session-form').requestSubmit()`);
+  await ready('chat');
+  await send('Only second Web body');
+  await waitText('#chat-stream', 'Only second Web body');
+  const secondSession = await evaluate('new URLSearchParams(location.search).get("session")');
+  await navigate(`/html/sessions.html?mode=web&session=${encodeURIComponent(secondSession)}`);
+  await ready('sessions');
+  await evaluate(`document.querySelector('#session-search').value = 'Only second Web body'; document.querySelector('#session-search').dispatchEvent(new Event('input'))`);
+  await waitText('#session-search-results', 'Only second Web body');
+  assert.equal(await evaluate('document.querySelectorAll("#session-search-results .search-result").length'), 1);
+  assert.match(await evaluate('document.querySelector("#session-search-results .search-result").href'), /message=turn-/);
+  await evaluate('document.querySelector("#session-search-results .search-result").click()');
+  await ready('chat');
+  await waitText('#chat-stream', 'Only second Web body');
+  assert.equal(await evaluate('document.querySelector("#chat-stream .message").id.startsWith("turn-")'), true);
+  await run('Page.reload');
+  await waitText('#chat-stream', 'Only second Web body');
+  await navigate(`/html/index.html?mode=web&session=${encodeURIComponent(secondSession)}`);
+  await ready('chat');
+  assert.doesNotMatch(await text('#chat-stream'), /List my workspace/);
+
   await evaluate(`document.querySelector('.task-nav a[href*="/tools.html?mode=web"]').click()`);
   await ready('tools');
   const expected = (await (await fetch(`${origin}/api/tools`)).json()).tools;
@@ -129,13 +154,18 @@ test('browser: offline Web runs, current-turn events, live directory and isolate
     schema.function.name, enabled ? '已启用 · 只读' : '未启用',
   ]));
   assert.ok(requests.some(({ url }) => url === `${origin}/api/tools`));
-  for (const page of ['approvals', 'sessions', 'checkpoints', 'subagents', 'audit', 'context']) {
+  for (const page of ['approvals', 'subagents', 'audit']) {
     await navigate(`/html/${page}.html?mode=web`);
     await ready(page);
     await waitText('#page', 'Web 尚未接入');
     assert.equal(await evaluate('document.querySelectorAll("#page button, #page form").length'), 0);
     assert.equal(await evaluate('[...document.querySelectorAll(".sidebar a")].every(a => new URL(a.href).searchParams.get("mode") === "web")'), true);
   }
+  await navigate('/html/sessions.html?mode=web');
+  await ready('sessions');
+  assert.match(await text('#recovery-action'), /未提供恢复/);
+  assert.match(await text('#rollback-result'), /未提供回滚/);
+  assert.match(await text('#context'), /上下文/);
   await navigate('/html/settings.html?mode=web');
   await ready('settings');
   await waitText('#page', '离线 FakeProvider');
@@ -155,7 +185,8 @@ test('browser: offline Web runs, current-turn events, live directory and isolate
   await run('Network.setBlockedURLs', { urls: [] });
   await evaluate('document.querySelector("#retry").click()');
   await ready('tools');
-  assert.equal(await storage(), demoStore);
+  assert.equal(await evaluate('sessionStorage.getItem("toy-harness.demo.v1.selected")'),
+    JSON.parse(demoStore)['toy-harness.demo.v1.selected']);
   const beforeDemo = requests.length;
   await navigate('/html/index.html');
   await ready('chat');
@@ -414,7 +445,7 @@ test('browser: workspace history, task ownership, settings keyboard, responsive 
   await main.waitText('#approval-list', '已批准');
   await main.open('checkpoints');
   await assertScope('#checkpoint-scope', '#checkpoint-list');
-  assert.match(await main.text('#note'), /初始版本/);
+  assert.match(await main.text('#note'), /便笺/);
   assert.match(await main.text('#checkpoint-list'), /更新便笺前/);
   const point = await main.evaluate(`[...document.querySelector('#rollback-target').options].find(option => option.value.startsWith('${selected}:')).value`);
   await filter('#rollback-target', point, 'change');
@@ -424,8 +455,10 @@ test('browser: workspace history, task ownership, settings keyboard, responsive 
   assert.equal(await main.selected(), first);
   await main.click(`#approval-list [data-session-id="${selected}"] [data-focus^="resume:"]`);
   await until(() => main.evaluate(`!document.querySelector('#approval-list [data-session-id="${selected}"] [data-focus^="resume:"]')`), 'approval owner resumed');
-  await main.go('checkpoints');
-  assert.match(await main.text('#note'), /初始版本/);
+  await main.run('Page.navigate', { url: `${origin}/html/sessions.html?session=${encodeURIComponent(selected)}` });
+  await main.ready('sessions');
+  await main.evaluate('document.querySelector("#checkpoint-rollback").scrollIntoView()');
+  assert.match(await main.text('#note'), /便笺/);
   await filter('#rollback-target', point, 'change');
   await main.click('#rollback-review');
   assert.match(await main.text('#dialog-body'), /便笺更新/);
@@ -435,21 +468,25 @@ test('browser: workspace history, task ownership, settings keyboard, responsive 
   assert.match(await main.text('#note'), /初始版本/);
   await main.chat(selected);
   assert.match(await main.text('#chat-stream'), /便笺已在演示内存中更新/);
-  await main.go('checkpoints');
+  await main.run('Page.navigate', { url: `${origin}/html/sessions.html?session=${encodeURIComponent(selected)}` });
+  await main.ready('sessions');
+  await main.evaluate('document.querySelector("#checkpoint-rollback").scrollIntoView()');
   assert.match(await main.text('#note'), /初始版本/);
   await main.go('index');
   for (let i = 0; i < 3; i++) {
     await main.evaluate(`document.querySelector('#message').value = '裁剪测试 ${i}'; document.querySelector('#send').click()`);
     await main.waitText('#chat-stream', `收到这条演示消息：\n裁剪测试 ${i}`);
   }
-  await main.go('context');
+  await main.open('sessions');
+  await main.evaluate('document.querySelector("#context").scrollIntoView()');
   const summary = await main.evaluate(`Object.fromEntries([...document.querySelectorAll('#context-summary dt')]
     .map(dt => [dt.textContent, dt.nextElementSibling.textContent]))`);
   assert.equal(summary['剔除历史条数'], '3');
   const tail = JSON.parse(await main.text('#context-messages'));
   assert.equal(tail.length, 7);
   assert.ok(!tail.some((message) => message.role === 'tool' || message.tool_calls));
-  await main.go('checkpoints');
+  await main.open('sessions');
+  await main.evaluate('document.querySelector("#checkpoint-rollback").scrollIntoView()');
   await main.evaluate('window.beforeReload = true');
   await main.run('Page.reload');
   await until(() => main.evaluate('!window.beforeReload'), 'new document after reload');
@@ -491,7 +528,9 @@ test('browser: workspace history, task ownership, settings keyboard, responsive 
   await other.waitText('#chat-stream', '空会话');
 
   await other.chat(interrupted);
-  await other.go('context');
+  await other.run('Page.navigate', { url: `${origin}/html/sessions.html?session=${encodeURIComponent(interrupted)}` });
+  await other.ready('sessions');
+  await other.evaluate('document.querySelector("#context").scrollIntoView()');
   await other.waitText('#context-session', '中断恢复示例');
   await other.click('[data-focus="resume"]');
   await other.waitText('#turn-summary', '已完成');
@@ -611,6 +650,8 @@ test('browser: workspace history, task ownership, settings keyboard, responsive 
   await layoutKey('Enter', 13);
   await layout.opened(last);
   await layout.evaluate('document.querySelector("#session-history a:last-child").focus()');
+  await layoutKey('Tab', 9);
+  await assertFocusedAndReachable('#global-search');
   const taskCount = await layout.evaluate('document.querySelector(".task-nav").children.length');
   for (let i = 1; i <= taskCount; i++) {
     await layoutKey('Tab', 9);
@@ -618,7 +659,7 @@ test('browser: workspace history, task ownership, settings keyboard, responsive 
   }
   assert.ok(await layout.evaluate('document.querySelector(".sidebar").scrollTop > 0'));
   await layoutKey('Enter', 13);
-  await layout.ready('context');
+  await layout.open('sessions');
   assert.equal(await layout.selected(), last);
 
   await layout.evaluate('document.querySelector(".task-nav a:last-child").focus()');
