@@ -1,13 +1,14 @@
 import os
 from collections.abc import Callable
 from contextlib import contextmanager
+from pathlib import Path
 
 from app.common.api.runtime import LLMProvider
 from app.common.event.runtime import MemoryEventSink
 from app.common.model.runtime import ModelResponse, ToolCall, ToolResult
 from app.common.security import redact
 from app.core.agent import Agent
-from app.core.provider import FakeProvider, OpenAIProvider, create_client
+from app.core.provider import FakeProvider, OpenAIProvider, normalize_base_url
 from app.tools.approval import DenyApproval
 from app.tools.registry import create_builtin_registry
 
@@ -20,8 +21,31 @@ WEB_PROMPT = (
 
 
 def create_web_client(env_file=None):
-    """Keep the Web seam injectable while selecting strict gateway URLs."""
-    return create_client(env_file, append_default=False)
+    """Build a per-turn Web client from the settings snapshot.
+
+    Unlike the CLI factory this never loads values into ``os.environ``.  The
+    settings page may therefore be applied on the next Web turn without
+    changing the process-wide CLI/redaction configuration.
+    """
+    from openai import OpenAI
+    from app.web.provider_settings import effective_config
+
+    config = effective_config(env_file or Path(__file__).resolve().parents[2] / ".env")
+    client = OpenAI(
+        api_key=config["api_key"],
+        base_url=normalize_base_url(config["base_url"], append_default=False),
+        timeout=60.0,
+        max_retries=0,
+    )
+    client._harness_model = config["model"]
+    client._harness_api_key = config["api_key"]
+    client._harness_base_url = config["base_url"]
+    return client
+
+
+# Compatibility seam for existing Web tests/integrations.  This is an alias to
+# the one Web factory above, not the CLI factory from app.core.provider.
+create_client = create_web_client
 
 
 def public_text(text, private_values=()):
@@ -75,13 +99,7 @@ NOT_CONNECTED = "not_connected"
 @contextmanager
 def configured_provider(env_file=None):
     try:
-        try:
-            client = create_web_client(env_file)
-        except TypeError as error:
-            # Preserve the injectable test/client seam used by existing callers.
-            if "append_default" not in str(error):
-                raise
-            client = create_client() if env_file is None else create_client(env_file)
+        client = create_client() if env_file is None else create_client(env_file)
     except Exception:
         raise ProviderUnavailable from None
     with client:

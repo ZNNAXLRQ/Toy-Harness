@@ -64,16 +64,20 @@ def _parse(path: Path) -> tuple[list[str], dict[str, str]]:
         raise ProviderSettingsError("env_unreadable") from exc
     # Use the same dotenv decoder as the runtime.  The raw lines are retained
     # separately so comments and keys outside the Web-managed set survive.
-    for match in re.finditer(r"(?m)^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*\"", text):
+    for match in re.finditer(
+        r"(?m)^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([\"'])",
+        text,
+    ):
         key = match.group(1)
         if key not in MANAGED_KEYS:
             continue
+        quote = match.group(2)
         cursor, escaped, closed = match.end(), False, False
         while cursor < len(text):
             char = text[cursor]
             if char == "\n" and not escaped:
                 break
-            if char == '"' and not escaped:
+            if char == quote and not escaped:
                 closed = True
                 break
             if char == "\\" and not escaped:

@@ -79,7 +79,10 @@ def create_app(workspace, *, offline=False, fake_provider_factory=None, provider
 
     @app.get("/api/provider-settings")
     def provider_settings():
-        return read_settings(provider_env_file) if provider_env_file else read_settings()
+        try:
+            return read_settings(provider_env_file) if provider_env_file else read_settings()
+        except (ProviderSettingsError, ValueError, TypeError):
+            return reject(422, "invalid_provider_settings")
 
     @app.put("/api/provider-settings")
     async def update_provider_settings(request: Request):

@@ -22,25 +22,22 @@ def normalize_base_url(value, *, append_default=True):
 
 
 def create_client(env_file=None, *, append_default=True):
-    from openai import OpenAI
-    from app.web.provider_settings import effective_config
+    """Create the CLI client using the established process-environment contract.
 
-    # Read the file on every call: explicit process variables win, but an edited
-    # .env is visible to the next runtime turn instead of being import-cached.
-    config = effective_config(env_file or Path(__file__).resolve().parents[2] / ".env")
-    api_key, base_url, model = config["api_key"], config["base_url"], config["model"]
+    The CLI deliberately remains separate from the Web settings snapshot.  Its
+    existing redaction path depends on the credential being present in the
+    process environment, and ``load_dotenv`` preserves explicit environment
+    variables while loading the project's fixed ``.env`` file.
+    """
+    from dotenv import load_dotenv
+    from openai import OpenAI
+
+    load_dotenv(env_file or Path(__file__).resolve().parents[2] / ".env", override=False)
+    api_key, base_url = os.getenv("OPENAI_API_KEY"), os.getenv("BASE_URL")
     if not api_key or api_key == "replace-with-your-own-key" or not base_url:
         raise ValueError("Configure OPENAI_API_KEY and BASE_URL in the process environment or Project/.env")
     client = OpenAI(api_key=api_key, base_url=normalize_base_url(base_url, append_default=append_default), timeout=60.0, max_retries=0)
-    client._harness_model = model
-    client._harness_api_key = api_key
-    client._harness_base_url = base_url
     return client
-
-
-def create_web_client(env_file=None):
-    """Build a Web client using the configured gateway path verbatim."""
-    return create_client(env_file, append_default=False)
 
 
 class OpenAIProvider:
