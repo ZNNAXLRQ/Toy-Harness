@@ -20,14 +20,9 @@ function inline(document, value) {
     const index = match.index;
     if (index > position) fragment.append(document.createTextNode(value.slice(position, index)));
     if (match[1] !== undefined) {
-      const href = safeHref(match[2]);
-      if (href) {
-        const image = document.createElement('img');
-        image.setAttribute('src', href);
-        image.setAttribute('alt', match[1]);
-        if (match[3]) image.setAttribute('title', match[3]);
-        fragment.append(image);
-      } else fragment.append(document.createTextNode(text));
+      // Do not create image elements: rendering assistant content must not
+      // trigger implicit requests to attacker-controlled or tracking URLs.
+      fragment.append(document.createTextNode(text));
     } else if (match[4] !== undefined) {
       const href = safeHref(match[5]);
       if (href) {

@@ -56,13 +56,17 @@ test('renderMarkdown returns DOM nodes for common block and inline Markdown', ()
 });
 
 test('renderMarkdown treats raw HTML as text and rejects unsafe link protocols', () => {
-  const source = '<script>alert(1)</script> [bad](javascript:alert) [also-bad](data:text/html,x) [good](mailto:user@example.com)';
+  const source = '<script>alert(1)</script> ![remote](https://example.invalid/pixel) ![relative](//cdn.example.invalid/pixel) ![local](/pixel) [bad](javascript:alert) [also-bad](data:text/html,x) [good](mailto:user@example.com)';
   const fragment = renderMarkdown(source, document);
 
   assert.deepEqual(elementNames(fragment), ['p']);
   assert.equal(fragment.children[0].children.some((node) => node.nodeName === 'SCRIPT'), false);
   assert.match(fragment.children[0].textContent, /<script>alert\(1\)<\/script>/);
   assert.equal(fragment.children[0].children.filter((node) => node.nodeName === 'A').length, 1);
+  assert.equal(fragment.children[0].children.some((node) => node.nodeName === 'IMG'), false);
+  assert.match(fragment.children[0].textContent, /!\[remote\]\(https:\/\/example\.invalid\/pixel\)/);
+  assert.match(fragment.children[0].textContent, /!\[relative\]\(\/\/cdn\.example\.invalid\/pixel\)/);
+  assert.match(fragment.children[0].textContent, /!\[local\]\(\/pixel\)/);
   assert.equal(fragment.children[0].children.find((node) => node.nodeName === 'A').getAttribute('href'), 'mailto:user@example.com');
   assert.match(fragment.children[0].textContent, /\[bad\]\(javascript:alert\)/);
 });
@@ -121,6 +125,11 @@ test('bindChatInput ignores non-Enter keys and event-level composing state', () 
   bindChatInput(input, form);
   input.emit('keydown', { key: 'a', isComposing: false, preventDefault() { throw new Error('must not prevent'); } });
   input.emit('keydown', { key: 'Enter', isComposing: true, preventDefault() { throw new Error('must not prevent'); } });
+  input.emit('compositionstart');
+  input.emit('compositionend');
+  input.emit('keydown', { key: 'Enter', keyCode: 229, isComposing: false, preventDefault() { throw new Error('must not prevent'); } });
   assert.equal(form.submits, 0);
+  input.emit('keydown', { key: 'Enter', keyCode: 13, isComposing: false, prevented: false, preventDefault() { this.prevented = true; } });
+  assert.equal(form.submits, 1);
   assert.throws(() => bindChatInput(null, form), /requires an input and form/);
 });

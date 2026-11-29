@@ -4,7 +4,7 @@ export function bindChatInput(input, form) {
   const onCompositionStart = () => { composing = true; };
   const onCompositionEnd = () => { composing = false; };
   const onKeyDown = (event) => {
-    if (event.key !== 'Enter' || event.shiftKey || composing || event.isComposing) return;
+    if (event.key !== 'Enter' || event.shiftKey || composing || event.isComposing || event.keyCode === 229) return;
     event.preventDefault();
     if (typeof form.requestSubmit === 'function') form.requestSubmit();
   };
