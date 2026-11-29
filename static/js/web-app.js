@@ -4,6 +4,8 @@ import { createWebService } from './web-service.js';
 import { projectOperations } from './operation-model.js';
 import { createBrowserSession, findBrowserSession, loadSessionHistory, saveSessionHistory, stableTurnId } from './session-history.js';
 import { searchBrowserSessions, searchHref } from './session-search.js';
+import { renderMarkdown } from './markdown.js';
+import { bindChatInput } from './chat-input.js';
 
 const $ = (id) => document.getElementById(id);
 const page = $('page');
@@ -237,7 +239,7 @@ function initChat() {
     if (conversationResults) query ? renderSearch(conversationResults, searchRows(query, 'session')) : conversationResults.replaceChildren();
     messages.replaceChildren(...(turns.length ? turns.flatMap((turn) => [
       el('article', { class: 'message', id: `turn-${session.id}-${turn.id}`, 'data-turn-id': turn.id }, el('strong', {}, '你'), el('p', { class: 'message-text' }, turn.prompt)),
-      turn.response ? el('article', { class: 'message update', 'data-turn-id': turn.id }, el('strong', {}, 'Harness'), el('p', { class: 'message-text' }, turn.response)) : null,
+      turn.response ? (() => { const article = el('article', { class: 'message update', 'data-turn-id': turn.id }, el('strong', {}, 'Harness')); const body = el('div', { class: 'message-text' }); body.append(renderMarkdown(turn.response, document)); article.append(body); return article; })() : null,
     ].filter(Boolean)) : [el('p', { class: 'empty' }, query ? '没有匹配轮次。' : '还没有发送问题。')]));
   };
   conversationSearch?.addEventListener('input', renderHistory);
@@ -245,10 +247,14 @@ function initChat() {
   const messageQuery = new URLSearchParams(location.search).get('message');
   if (messageQuery) queueMicrotask(() => document.getElementById(messageQuery)?.scrollIntoView({ block: 'center' }));
 
-  const addMessage = (role, text) => {
-    messages.append(el('article', { class: 'message' }, el('strong', {}, role),
-      el('p', { class: 'message-text' }, text)));
-    messages.scrollTop = messages.scrollHeight;
+  const renderEvents = (rows, runId = '') => {
+    events.replaceChildren(el('p', { class: 'meta' }, runId ? `运行 ID：${runId}` : '本轮事件'),
+      ...(rows.length ? rows.map(({ seq, kind, name, status, approved, success }) =>
+        el('article', { class: 'event', 'data-event': kind }, el('h3', {}, `#${seq} ${kind}`),
+          el('p', { class: 'meta' }, [name, status, typeof approved === 'boolean' && `策略允许：${approved ? '是' : '否'}`,
+            typeof success === 'boolean' && `成功：${success ? '是' : '否'}`].filter(Boolean).join(' · ')))) :
+        [el('p', { class: 'empty' }, '本轮没有返回事件。')]));
+    events.scrollTop = 0;
   };
   let busy = false;
   $('composer').onsubmit = async (event) => {
@@ -288,7 +294,6 @@ function initChat() {
       currentOperations = [];
       renderOperations(currentOperations);
       turn.response = cause.message;
-      turn.events = [];
       saveSessionHistory(sessions);
       if (ownerId === currentSessionId) renderHistory();
       report(cause.message);
@@ -299,6 +304,7 @@ function initChat() {
       send.textContent = '发送消息';
     }
   };
+  bindChatInput(input, $('composer'));
 }
 
 function initTools(tools) {
@@ -317,7 +323,7 @@ function initTools(tools) {
          const checked = selectedTools().includes(name);
          const toggle = el('label', { class: 'tool-toggle' },
            el('input', { type: 'checkbox', checked, disabled: !selectable, 'aria-label': `${name} 工具开关` }));
-          const status = el('span', { class: 'badge' }, enabled && checked ? '已启用 · 只读' : selectable ? '未启用' : '受限 · 不可用');
+          const status = el('span', { class: 'badge' }, selectable && enabled && checked ? '已启用 · 只读' : selectable ? '未启用' : '受限 · 不可用');
           toggle.querySelector('input').onchange = (event) => {
            const current = new Set(selectedTools());
            if (event.target.checked) current.add(name); else current.delete(name);
@@ -338,11 +344,14 @@ function initTools(tools) {
 const READABLE = new Set(['read_file', 'list_files']);
 
 function initSettings(provider) {
-  const section = el('section', { class: 'card panel stack' }, el('h2', {}, 'Web 运行能力'),
-    kv([['Provider 模式', provider === 'offline' ? '离线 FakeProvider（脚本化回复）' : '服务端配置的 Provider'],
-      ['聊天', '单轮'], ['工具策略', '只读'], ['事件返回', '随结果返回'], ['会话恢复', '不支持']]),
-    el('p', { class: 'meta' }, '此页面不读取或修改模型配置，也不显示或接收密钥。'));
-  page.replaceChildren(section);
+  const tabs = [...page.querySelectorAll('[role="tab"]')];
+  const activate = (index, focus = true) => {
+    tabs.forEach((tab, i) => { tab.setAttribute('aria-selected', String(i === index)); tab.tabIndex = i === index ? 0 : -1; $(tab.getAttribute('aria-controls')).hidden = i !== index; });
+    if (focus) tabs[index].focus();
+  };
+  tabs.forEach((tab, i) => { tab.onclick = () => activate(i); tab.onkeydown = (event) => { const next = { ArrowLeft: (i + tabs.length - 1) % tabs.length, ArrowRight: (i + 1) % tabs.length, Home: 0, End: tabs.length - 1 }[event.key]; if (next === undefined) return; event.preventDefault(); activate(next); }; });
+  $('llm-config').replaceWith(kv([['Provider 模式', provider === 'offline' ? '离线 FakeProvider（脚本化回复）' : '服务端配置的 Provider'], ['聊天', '单轮'], ['工具策略', '只读'], ['事件返回', '随结果返回'], ['会话恢复', '不支持']]));
+  $('runtime-config').replaceWith(kv([['页面限制', '不读取或修改模型配置'], ['密钥', '不显示或接收']]));
 }
 
 let sidebar;
