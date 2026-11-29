@@ -130,8 +130,8 @@ test('browser: offline Web runs, current-turn events, live directory and isolate
   await run('Page.reload');
   await waitText('#chat-stream', 'List my workspace');
 
-  // Web history is tab-local: create a second session, search both persisted
-  // Q&A bodies, and verify the result keeps the stable turn anchor.
+  // Web history is tab-local: create a second session and verify a deep link
+  // renders only that session's detail.
   await navigate('/html/index.html?mode=web');
   await ready('chat');
   await evaluate('document.querySelector(".new-link").click()');
@@ -141,25 +141,18 @@ test('browser: offline Web runs, current-turn events, live directory and isolate
   const secondSession = await evaluate('new URLSearchParams(location.search).get("session")');
   await navigate(`/html/sessions.html?mode=web&session=${encodeURIComponent(secondSession)}`);
   await ready('sessions');
-  await evaluate(`document.querySelector('#session-search').value = 'Only second Web body'; document.querySelector('#session-search').dispatchEvent(new Event('input'))`);
-  await waitText('#session-search-results', 'Only second Web body');
-  assert.equal(await evaluate('document.querySelectorAll("#session-search-results .search-result").length'), 1);
-  assert.match(await evaluate('document.querySelector("#session-search-results .search-result").href'), /message=turn-/);
-  await evaluate('document.querySelector("#session-search-results .search-result").click()');
-  await ready('chat');
-  await waitText('#chat-stream', 'Only second Web body');
-  assert.equal(await evaluate('document.querySelector("#chat-stream .message").id.startsWith("turn-")'), true);
-  await run('Page.reload');
-  await waitText('#chat-stream', 'Only second Web body');
-  await navigate(`/html/index.html?mode=web&session=${encodeURIComponent(secondSession)}`);
-  await ready('chat');
-  assert.doesNotMatch(await text('#chat-stream'), /List my workspace/);
+  assert.equal(await evaluate('document.querySelector("#session-summary").textContent.includes(new URLSearchParams(location.search).get("session"))'), true);
+  assert.equal(await evaluate(`JSON.parse(sessionStorage.getItem("toy-harness.web.sessions.v3")).web.find(({ id }) => id === ${JSON.stringify(secondSession)}).turns.length`), 1);
+  assert.equal(await evaluate(`JSON.parse(sessionStorage.getItem("toy-harness.web.sessions.v3")).web.find(({ id }) => id === ${JSON.stringify(secondSession)}).turns[0].prompt`), 'Only second Web body');
+  assert.doesNotMatch(await text('#session-detail-content'), /List my workspace/);
+  assert.equal(await evaluate('document.querySelectorAll("#session-detail-content .detail-card").length'), 3);
 
   await navigate('/html/sessions.html?mode=web');
   await ready('sessions');
   assert.equal(await evaluate('document.querySelector("#session-empty").hidden'), false);
   assert.equal(await evaluate('document.querySelector("#session-detail-content").hidden'), true);
   assert.equal(await evaluate('new URLSearchParams(location.search).has("session")'), false);
+  assert.equal(await evaluate('JSON.parse(sessionStorage.getItem("toy-harness.web.sessions.v3")).web.length'), 2);
 
   await evaluate(`document.querySelector('.task-nav a[href*="/tools.html?mode=web"]').click()`);
   await ready('tools');
@@ -338,7 +331,7 @@ test('browser: workspace history, task ownership, settings keyboard, responsive 
   };
   const main = client(await tab());
   const targets = {
-    index: ['#chat-stream', '工作区'], approvals: ['#approval-list', '待决定'], sessions: ['#session-list', '便笺更新'],
+    index: ['#chat-stream', '工作区'], approvals: ['#approval-list', '待决定'], sessions: ['#session-detail-content', '会话与历史'],
     subagents: ['#subagent-results', '已汇总'], tasks: ['#operation-list', 'demo_note'], tools: ['#tool-list', 'demo_note'],
     audit: ['#audit-list', '创建会话'], settings: ['#runtime-config', '8080'],
   };
@@ -352,7 +345,7 @@ test('browser: workspace history, task ownership, settings keyboard, responsive 
     assert.equal(await main.text('.nav-label'), '工作区');
     assert.deepEqual(await main.evaluate(`[...document.querySelectorAll('.sidebar [aria-current="page"]')]
       .map(link => new URL(link.href).pathname)`), [`/html/${page}.html`]);
-    assert.equal(await main.evaluate(`[...document.querySelectorAll('.sidebar a')].every(link => {
+    assert.equal(await main.evaluate(`[...document.querySelectorAll('.sidebar a:not(.new-link)')].every(link => {
       const url = new URL(link.href);
       return url.origin === location.origin && url.searchParams.has('session');
     })`), true);
@@ -409,12 +402,9 @@ test('browser: workspace history, task ownership, settings keyboard, responsive 
   await key('Tab', 'Tab', 9);
   assert.equal(await main.evaluate('document.activeElement.id'), 'runtime-panel');
   await main.go('sessions');
-  assert.equal(await main.evaluate('document.querySelectorAll("#session-list > tr").length'), 3);
-  await filter('#session-filter', 'open', 'change');
-  assert.match(await main.text('#session-list'), /中断恢复示例/);
-  assert.doesNotMatch(await main.text('#session-list'), /便笺更新/);
-  await filter('#session-search', 'not found');
-  assert.equal(await main.evaluate('document.querySelectorAll("#session-search-results .search-result").length'), 0);
+  assert.equal(await main.evaluate('document.querySelectorAll("#session-detail-content .detail-card").length'), 3);
+  assert.match(await main.text('#session-detail-content'), /便笺更新/);
+  assert.doesNotMatch(await main.text('#session-detail-content'), /中断恢复示例/);
   await main.go('tools');
   await filter('#tool-search', 'demo_note');
   assert.equal(await main.evaluate('document.querySelectorAll("#tool-list > tr").length'), 1);

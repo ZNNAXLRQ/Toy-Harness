@@ -60,6 +60,7 @@ function currentSession() {
 }
 function requestedSession() {
   const requested = new URLSearchParams(location.search).get('session');
+  if (!requested) return null;
   const found = findBrowserSession(sessions, requested);
   if (requested && !found) throw new Error('此标签页找不到链接中的会话；请从工作区历史打开可用会话。');
   return found;
@@ -151,11 +152,17 @@ function initChrome() {
 
 function initSidebar(sidebar) {
   const chat = sidebar.querySelector('.new-link');
-  chat.href = detailUrl(currentSessionId, 'new-session');
+  chat.href = `index.html?mode=web&session=${encodeURIComponent(currentSessionId)}`;
   chat.textContent = '＋ 新建会话';
+  chat.onclick = (event) => {
+    event.preventDefault();
+    const created = createSession();
+    location.assign(`index.html?mode=web&session=${encodeURIComponent(created.id)}`);
+  };
   for (const link of sidebar.querySelectorAll('a')) {
     const url = new URL(link.href);
     url.searchParams.set('mode', 'web');
+    if (link !== chat && currentSessionId) url.searchParams.set('session', currentSessionId);
     link.href = url.href;
   }
   sidebar.querySelector('.nav-label').textContent = '本机 Web';
