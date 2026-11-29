@@ -1,6 +1,8 @@
 import { mountSidebar } from './sidebar.js';
 import { code, el, kv, table } from './views.js';
 import { createWebService } from './web-service.js';
+import { createBrowserSession, findBrowserSession, loadSessionHistory, saveSessionHistory, stableTurnId } from './session-history.js';
+import { searchBrowserSessions, searchHref } from './session-search.js';
 
 const $ = (id) => document.getElementById(id);
 const page = $('page');
@@ -10,6 +12,8 @@ const service = createWebService();
 const mode = document.querySelector('.badge.mode');
 const intro = document.querySelector('.masthead p');
 const footer = document.querySelector('main > footer');
+let sessions = [];
+let currentSessionId;
 const TOOL_PREFS = 'toy-harness.web.tools.v1';
 function readToolPrefs() {
   try { const value = JSON.parse(localStorage.getItem(TOOL_PREFS)); return Array.isArray(value) ? value : null; }
@@ -24,7 +28,7 @@ function requestTools() { return readToolPrefs() ?? undefined; }
 const descriptions = {
   approvals: 'Web 不提供审批队列或人工审批操作；不允许的工具由服务端直接拒绝。',
   tasks: 'Web 不提供操作队列或服务端会话状态；请在聊天页查看本轮事件。',
-  sessions: 'Web 不提供服务端会话列表、持久化或恢复；聊天仅在当前页面展示。',
+  sessions: 'Web 详情使用浏览器本地历史；服务端未提供恢复、检查点或回滚能力。',
   checkpoints: 'Web 不提供检查点或回滚操作。',
   subagents: 'Web 不提供子代理任务或结果查询。',
   audit: 'Web 不提供审计日志；只在聊天页显示最近一次请求随结果返回的事件摘要。',
@@ -37,6 +41,107 @@ function report(message = '') {
 }
 
 function announced(message) { $('status').textContent = message; }
+
+function createSession(title = '新会话') {
+  const row = createBrowserSession(title); sessions.unshift(row); saveSessionHistory(sessions); return row;
+}
+function currentSession() {
+  const requested = new URLSearchParams(location.search).get('session');
+  const found = findBrowserSession(sessions, requested);
+  // A stale/deep-linked id must never silently open another session.  This is
+  // important for isolation when a tab is refreshed after its sessionStorage
+  // has been cleared or when a link came from a different tab.
+  if (requested && !found) throw new Error('此标签页找不到链接中的会话；请从工作区历史打开可用会话。');
+  return found || createSession();
+}
+function sessionUrl(id, anchor = '') { return searchHref({ session_id: id, anchor }, location); }
+function detailUrl(id, anchor = '') {
+  const url = new URL('sessions.html', location.href);
+  url.searchParams.set('mode', 'web');
+  url.searchParams.set('session', id);
+  if (anchor) url.hash = anchor;
+  return `${url.pathname}${url.search}${url.hash}`;
+}
+function searchRows(query, scope = 'workspace') {
+  return searchBrowserSessions(sessions, query, { scope, sessionId: currentSessionId });
+}
+function renderSearch(target, rows) { target.replaceChildren(...(rows.length ? rows.map((r) => el('a', { class: 'search-result', href: searchHref(r) }, el('strong', {}, r.label), el('span', { class: 'meta' }, `${r.type} · ${r.session_id}${r.anchor ? ` · ${r.anchor}` : ''}`))) : [el('p', { class: 'empty' }, '没有匹配结果。')])); }
+
+function renderNavigation() {
+  const selector = $('session-select');
+  if (selector) {
+    selector.replaceChildren(...sessions.map((session) => el('option', { value: session.id }, session.title)));
+    selector.value = currentSessionId;
+    selector.disabled = sessions.length === 0;
+    selector.onchange = () => location.assign(sessionUrl(selector.value));
+  }
+  const history = $('session-history');
+  history.replaceChildren(...sessions.map((session) => el('a', {
+    href: sessionUrl(session.id), 'data-session-id': session.id,
+    'aria-current': session.id === currentSessionId ? 'page' : null,
+  }, session.title)));
+  for (const link of sidebar?.querySelectorAll('[data-current-session]') ?? []) {
+    link.href = detailUrl(currentSessionId, link.hash.slice(1));
+  }
+}
+
+function renderSessionTable(rows = sessions) {
+  const body = $('session-list');
+  if (!body) return;
+  body.replaceChildren(...(rows.length ? rows.map((session) => el('tr', { 'data-session-id': session.id },
+    el('th', { scope: 'row' }, session.title),
+    el('td', {}, new Date(session.updated_at).toLocaleString()),
+    el('td', {}, `${session.turns.length} 个问答轮次`),
+    el('td', {}, el('a', { href: sessionUrl(session.id) }, '打开详情')))) :
+    [el('tr', {}, el('td', { colspan: 4 }, el('p', { class: 'empty' }, '还没有会话。')))]));
+}
+
+function renderSessionDetail() {
+  const session = sessions.find((row) => row.id === currentSessionId);
+  if (!session) return;
+  $('session-summary')?.replaceChildren(...[['会话 ID', session.id], ['消息轮次', session.turns.length],
+    ['状态', '浏览器本地历史'], ['最近更新', new Date(session.updated_at).toLocaleString()]]
+    .flatMap(([key, value]) => [el('dt', {}, key), el('dd', {}, value)]));
+  $('recovery-action')?.replaceChildren(el('p', { class: 'notice' },
+    '真实 Web 服务未提供恢复、检查点或回滚 API；当前详情仅展示浏览器保存的历史，不能伪造服务端状态。'));
+  $('context-recovery-action')?.replaceChildren(el('p', { class: 'notice' },
+    'Web 每轮只提交当前问题。上下文、恢复和检查点能力尚未由正式后端提供；本页保留当前会话的可审计正文。'));
+  $('checkpoint-session')?.replaceChildren(session.title);
+  $('checkpoint-count')?.replaceChildren(`${session.turns.length} 个轮次`);
+  $('checkpoint-list')?.replaceChildren(el('p', { class: 'empty' }, '正式 Web 服务未提供检查点。'));
+  $('rollback-result')?.replaceChildren(el('p', { class: 'notice' }, '真实 Web 服务未提供回滚接口。'));
+  const checkpointForm = $('checkpoint-form');
+  checkpointForm?.addEventListener('submit', (event) => event.preventDefault());
+  checkpointForm?.querySelectorAll('input, button').forEach((control) => { control.disabled = true; });
+  $('checkpoint-scope')?.setAttribute('disabled', '');
+  $('rollback-target')?.setAttribute('disabled', '');
+  $('rollback-review')?.setAttribute('disabled', '');
+  $('note')?.replaceChildren('Web 模式没有本地便笺写入。');
+  $('context-session')?.replaceChildren(session.title);
+  $('turn-summary')?.replaceChildren(...[['会话状态', '本地历史'], ['未完成轮次', '无（单轮请求）'],
+    ['消息轮次', session.turns.length]].flatMap(([key, value]) => [el('dt', {}, key), el('dd', {}, value)]));
+}
+
+function initSessionPage() {
+  renderSessionTable();
+  renderSessionDetail();
+  const input = $('session-search');
+  const scope = $('session-search-scope');
+  const result = $('session-search-results');
+  const render = () => {
+    const rows = searchRows(input?.value, scope?.value || 'workspace');
+    renderSearch(result, rows);
+  };
+  input?.addEventListener('input', render);
+  scope?.addEventListener('change', render);
+  $('new-session-form')?.addEventListener('submit', (event) => {
+    event.preventDefault();
+    const created = createSession($('new-session').value);
+    currentSessionId = created.id;
+    location.assign(sessionUrl(created.id));
+  });
+  if (location.hash === '#new-session') $('new-session')?.focus();
+}
 
 function sortToolsByName(tools) {
   return tools.map((tool, index) => ({ tool, index })).sort((a, b) => {
@@ -58,9 +163,8 @@ function initChrome() {
 
 function initSidebar(sidebar) {
   const chat = sidebar.querySelector('.new-link');
-  chat.href = 'index.html';
-  chat.textContent = '返回聊天';
-  if (route === 'chat') chat.setAttribute('aria-current', 'page');
+  chat.href = detailUrl(currentSessionId, 'new-session');
+  chat.textContent = '＋ 新建会话';
   for (const link of sidebar.querySelectorAll('a')) {
     const url = new URL(link.href);
     url.searchParams.set('mode', 'web');
@@ -68,8 +172,9 @@ function initSidebar(sidebar) {
   }
   sidebar.querySelector('.nav-label').textContent = '本机 Web';
   const history = $('session-history');
-  history.setAttribute('aria-label', 'Web 会话说明');
-  history.append(el('p', { class: 'meta' }, '没有可恢复的会话'));
+  history.setAttribute('aria-label', 'Web 会话历史');
+  history.replaceChildren(...sessions.map((s) => el('a', { href: sessionUrl(s.id), 'data-session-id': s.id, 'aria-current': s.id === currentSessionId ? 'page' : null }, s.title)));
+  $('global-search').oninput = () => renderSearch($('global-search-results'), searchRows($('global-search').value));
   const settings = sidebar.querySelector('.sidebar-foot');
   settings.setAttribute('aria-label', 'Web 设置');
   settings.querySelector('strong').textContent = 'Web 设置';
@@ -78,8 +183,9 @@ function initSidebar(sidebar) {
 
 function initChat() {
   heading.textContent = '聊天与本轮事件';
-  intro.textContent = '每次请求独立，模型不会收到前几轮。聊天只保留在当前页面；刷新、离开页面或关闭标签页都不可恢复。';
-  $('chat-session').textContent = '单轮请求 · 仅发送当前问题';
+  intro.textContent = '聊天按 Web 模式保存在本浏览器；每次请求仍只发送当前问题。';
+  const session = sessions.find((s) => s.id === currentSessionId);
+  $('chat-session').textContent = `会话 · ${session.title}`;
   $('events-title').textContent = '本轮事件';
   document.querySelector('.event-panel .meta').textContent = '随结果返回 · 非实时推送';
   $('event-filter').closest('label').hidden = true;
@@ -88,12 +194,28 @@ function initChat() {
   const send = $('send');
   const messages = $('chat-stream');
   const events = $('event-stream');
+  const conversationSearch = $('conversation-search');
+  const conversationResults = $('conversation-results');
   input.removeAttribute('maxlength'); // The API limits Unicode code points, not UTF-16 units.
   input.placeholder = '输入单轮问题…';
   messages.setAttribute('aria-label', '当前页面的聊天记录');
   events.setAttribute('aria-label', '本轮事件摘要');
-  const emptyChat = el('p', { class: 'empty' }, '还没有发送问题。');
-  messages.append(emptyChat);
+  const renderHistory = () => {
+    const query = conversationSearch?.value.trim().toLocaleLowerCase() ?? '';
+    const turns = session.turns.filter((turn) => !query || `${turn.prompt} ${turn.response}`.toLocaleLowerCase().includes(query));
+    if (conversationResults) {
+      if (query) renderSearch(conversationResults, searchRows(query, 'session'));
+      else conversationResults.replaceChildren();
+    }
+    messages.replaceChildren(...(turns.length ? turns.flatMap((turn) => [
+      el('article', { class: 'message', id: `turn-${session.id}-${turn.id}`, 'data-turn-id': turn.id }, el('strong', {}, '你'), el('p', { class: 'message-text' }, turn.prompt)),
+      turn.response ? el('article', { class: 'message update', 'data-turn-id': turn.id }, el('strong', {}, 'Harness'), el('p', { class: 'message-text' }, turn.response)) : null,
+    ].filter(Boolean)) : [el('p', { class: 'empty' }, query ? '没有匹配轮次。' : '还没有发送问题。')]));
+  };
+  conversationSearch?.addEventListener('input', renderHistory);
+  renderHistory();
+  const messageQuery = new URLSearchParams(location.search).get('message');
+  if (messageQuery) queueMicrotask(() => document.getElementById(messageQuery)?.scrollIntoView({ block: 'center' }));
   const eventNote = (text) => events.replaceChildren(el('p', { class: 'empty' }, text));
   eventNote('暂无本轮事件。');
 
@@ -117,16 +239,19 @@ function initChat() {
     send.textContent = '等待结果…';
     announced('正在运行本轮。');
     eventNote('正在运行；事件将在本轮结束后显示。');
-    emptyChat.remove();
-    addMessage('你', prompt);
+    const ownerId = currentSessionId;
+    const turn = { id: stableTurnId(), prompt, response: '', events: [], created_at: Date.now() };
+    session.turns.push(turn); session.updated_at = Date.now(); saveSessionHistory(sessions); renderHistory();
     input.value = '';
     try {
       const { result, events: rows, error } = await service.run(prompt, requestTools());
-      if (result.success) addMessage('Harness', result.response || '（本轮无文本答复）');
+      if (result.success) turn.response = result.response || '（本轮无文本答复）';
       else {
-        addMessage('未完成', error);
+        turn.response = error;
         report(error);
       }
+      turn.events = rows; session.updated_at = Date.now(); saveSessionHistory(sessions);
+      if (ownerId === currentSessionId) renderHistory();
       events.replaceChildren(el('p', { class: 'meta' }, `运行 ID：${result.run_id}`),
         ...(rows.length ? rows.map(({ seq, kind, name, status, approved, success }) =>
           el('article', { class: 'event', 'data-event': kind }, el('h3', {}, `#${seq} ${kind}`),
@@ -136,8 +261,11 @@ function initChat() {
       events.scrollTop = 0;
       announced(result.success ? '已收到本轮答复和事件。' : '本轮失败，已显示服务端返回的事件。');
     } catch (cause) {
+      turn.response = cause.message;
+      turn.events = [];
+      saveSessionHistory(sessions);
+      if (ownerId === currentSessionId) renderHistory();
       report(cause.message);
-      addMessage('未收到结果', cause.message);
       eventNote('未收到本轮事件。');
       announced('未收到本轮结果。');
     } finally {
@@ -198,17 +326,29 @@ async function start() {
   $('loading').hidden = false;
   page.setAttribute('aria-busy', 'true');
   try {
+    sessions = loadSessionHistory();
+    currentSessionId = currentSession().id;
+    if (route === 'context' || route === 'checkpoints') {
+      const target = new URL('sessions.html', location.href);
+      target.searchParams.set('mode', 'web');
+      target.searchParams.set('session', currentSessionId);
+      target.hash = route === 'context' ? 'context' : 'checkpoint-rollback';
+      location.replace(target.href);
+      return;
+    }
     if (!sidebar) {
       sidebar = await mountSidebar($('sidebar-slot'));
       initSidebar(sidebar);
     }
-    if (Object.hasOwn(descriptions, route)) {
+    renderNavigation();
+    if (Object.hasOwn(descriptions, route) && !['sessions', 'context', 'checkpoints'].includes(route)) {
       page.replaceChildren(el('section', { class: 'card panel stack' }, el('h2', {}, 'Web 尚未接入'),
         el('p', { class: 'empty' }, descriptions[route])));
     } else {
       const provider = await service.getRuntime();
       mode.textContent = provider === 'offline' ? 'Web 模式 · 离线' : 'Web 模式 · 已配置 Provider';
       if (route === 'chat') initChat();
+      else if (route === 'sessions') initSessionPage();
       else if (route === 'tools') initTools(await service.listTools());
       else if (route === 'settings') initSettings(provider);
     }
