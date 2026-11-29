@@ -1,11 +1,19 @@
 export function bindChatInput(input, form) {
+  if (!input || !form || typeof input.addEventListener !== 'function') throw new TypeError('bindChatInput requires an input and form');
   let composing = false;
-  input.addEventListener('compositionstart', () => { composing = true; });
-  input.addEventListener('compositionend', () => { composing = false; });
-  input.addEventListener('keydown', (event) => {
-    if (event.key !== 'Enter' || event.shiftKey || event.isComposing || composing) return;
+  const onCompositionStart = () => { composing = true; };
+  const onCompositionEnd = () => { composing = false; };
+  const onKeyDown = (event) => {
+    if (event.key !== 'Enter' || event.shiftKey || composing || event.isComposing || event.keyCode === 229) return;
     event.preventDefault();
-    if (!input.readOnly && !form.querySelector('[type="submit"]')?.disabled) form.requestSubmit();
-  });
-  return { isComposing: () => composing };
+    if (typeof form.requestSubmit === 'function') form.requestSubmit();
+  };
+  input.addEventListener('compositionstart', onCompositionStart);
+  input.addEventListener('compositionend', onCompositionEnd);
+  input.addEventListener('keydown', onKeyDown);
+  return () => {
+    input.removeEventListener('compositionstart', onCompositionStart);
+    input.removeEventListener('compositionend', onCompositionEnd);
+    input.removeEventListener('keydown', onKeyDown);
+  };
 }

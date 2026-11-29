@@ -223,6 +223,23 @@ def test_default_offline_provider_is_fresh_for_each_run(tmp_path, monkeypatch):
                    for e in run.json()["events"]) for run in runs)
 
 
+@pytest.mark.parametrize("selected", [[], ["read_file"]])
+def test_selected_tools_limit_schema_and_dispatch(tmp_path, selected):
+    provider = FakeProvider([ModelResponse(content="No tool call")])
+    with client_for(tmp_path, lambda: provider) as client:
+        response = client.post("/api/runs", json={"prompt": "inspect", "tools": selected})
+    assert response.status_code == 200
+    assert provider.requests[0].get("tools", []) == ([create_builtin_registry(tmp_path).schemas[0]] if selected else [])
+    assert not any(event.get("kind") == "tool_start" for event in response.json()["events"])
+
+
+def test_default_offline_provider_skips_disabled_tool(tmp_path):
+    with client_for(tmp_path) as client:
+        response = client.post("/api/runs", json={"prompt": "inspect", "tools": ["read_file"]})
+    assert response.status_code == 200
+    assert not any(event.get("name") == "list_files" for event in response.json()["events"])
+
+
 @pytest.mark.parametrize(("name", "arguments"), [
     ("write_file", {"file_path": "untouched.txt", "content": "new"}),
     ("run_python", {"file_path": "marker.py"}),

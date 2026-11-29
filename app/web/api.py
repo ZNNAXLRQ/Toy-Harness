@@ -3,12 +3,11 @@ from pathlib import Path
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse, RedirectResponse, StreamingResponse
+from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 
-from app.web.runtime import ProviderUnavailable, Runtime, ToolSelectionError
-from app.web.run_stream import stream_runtime
+from app.web.runtime import ProviderUnavailable, Runtime
 
 STATIC = Path(__file__).resolve().parents[2] / "static"
 LOCAL_HOST = re.compile(r"(?:localhost|127\.0\.0\.1|\[::1\])(?::[0-9]{1,5})?", re.IGNORECASE)
@@ -107,10 +106,10 @@ def create_app(workspace, *, offline=False, fake_provider_factory=None):
         try:
             status, result = runtime.run(body.prompt, body.tools)
             return JSONResponse(result, status_code=status)
-        except ToolSelectionError:
-            return reject(422, "invalid_request")
         except ProviderUnavailable:
             return reject(503, "provider_unavailable")
+        except ToolSelectionError:
+            return reject(422, "invalid_request")
         except Exception:
             return reject(500, "internal_error")
 

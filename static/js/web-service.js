@@ -11,10 +11,10 @@ const object = (value) => value !== null && typeof value === 'object' && !Array.
 const invalid = () => new Error('Web 服务返回了无效的数据。');
 
 export function createWebService(fetcher = globalThis.fetch.bind(globalThis)) {
-  async function request(path, { prompt } = {}) {
+  async function request(path, { prompt, tools } = {}) {
     const options = { mode: 'same-origin', redirect: 'error', cache: 'no-store' };
     if (prompt !== undefined) Object.assign(options, {
-      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ prompt }),
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ prompt, ...(tools === undefined ? {} : { tools }) }),
     });
     let response;
     try { response = await fetcher(path, options); }
@@ -60,8 +60,8 @@ export function createWebService(fetcher = globalThis.fetch.bind(globalThis)) {
       const { data } = await request(`/api/sessions/${encodeURIComponent(session_id)}`);
       return data;
     },
-    async run(prompt) {
-      const { data: { result, events }, error } = await request('/api/runs', { prompt });
+    async run(prompt, tools) {
+      const { data: { result, events }, error } = await request('/api/runs', { prompt, tools });
       if (typeof result?.run_id !== 'string' || typeof result.response !== 'string' || result.success !== !error ||
           !Array.isArray(events) || !events.every((event) => event?.run_id === result.run_id &&
             Number.isInteger(event.seq) && typeof event.kind === 'string')) throw invalid();

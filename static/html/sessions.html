@@ -43,10 +43,22 @@
           </table>
             <section class="inset session-detail" aria-labelledby="history-title">
               <h2 id="history-title">当前会话与历史</h2>
-              <div class="stack">
+              <div class="stack" id="session-detail-content">
                 <dl id="session-summary" class="kv"></dl>
-                <div class="actions"><a href="index.html" data-current-session>查看聊天历史</a><a href="context.html" data-current-session>查看上下文</a></div>
+                <div class="actions"><a href="index.html" data-current-session>查看聊天历史</a><a href="#context" data-current-session>上下文</a></div>
                 <div id="recovery-action"></div>
+                <section id="checkpoint-rollback" class="inset" aria-labelledby="checkpoint-title">
+                  <div class="section-head"><div><h3 id="checkpoint-title">检查点与回滚</h3><p class="meta">只补偿检查点之后可逆的模拟写入，不删除消息历史。</p></div><span id="checkpoint-count" class="badge"></span></div>
+                  <label class="field scope-field">会话范围<select id="checkpoint-scope"><option value="current">当前会话</option><option value="all">全部会话</option></select></label>
+                  <p class="meta">创建于当前会话：<span id="checkpoint-session"></span></p>
+                  <form id="checkpoint-form" class="filters"><label class="field grow" for="checkpoint-description">检查点说明<input id="checkpoint-description" maxlength="100" placeholder="例如：变更前（可选）"></label><button type="submit" class="primary">创建检查点</button></form>
+                  <div id="checkpoint-list" class="stack"></div>
+                  <div class="stack"><h3>恢复所选检查点</h3><label class="field" for="rollback-target">目标检查点<select id="rollback-target"></select></label><button type="button" class="primary" id="rollback-review">审阅并恢复检查点</button><p id="rollback-blocked" class="notice" hidden>目标会话的轮次未结束，暂不能回滚。</p><div id="rollback-result"></div></div>
+                  <h3>当前会话的模拟便笺与调用</h3><pre id="note"></pre><div id="tool-call-list" class="stack"></div>
+                </section>
+                <section id="context" class="inset" aria-labelledby="context-title">
+                  <h3 id="context-title">上下文与恢复</h3><p class="meta">检查会话级稳定前缀、消息尾部和未完成轮次。</p><strong id="context-session" class="metric"></strong><dl id="turn-summary" class="kv"></dl><div id="context-recovery-action"></div><p class="metric"><strong id="context-tokens"></strong> <span class="meta">估算 Tokens</span></p><dl id="context-summary" class="kv"></dl><details><summary>稳定前缀</summary><pre id="context-prefix"></pre></details><details><summary>消息尾部</summary><pre id="context-messages"></pre></details><div class="inset"><h3>项目说明</h3><dl id="agents-summary" class="kv"></dl><details><summary>查看文档内容</summary><pre id="agents-content"></pre></details></div>
+                </section>
               </div>
             </section>
         </section>

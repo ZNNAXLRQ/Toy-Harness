@@ -69,6 +69,28 @@ function renderNavigation(rows) {
     }
   }
 }
+
+function initGlobalSearch() {
+  const input = document.querySelector('#global-search');
+  const target = document.querySelector('#global-search-results');
+  if (!input || !target) return;
+  let request = 0;
+  input.oninput = async () => {
+    const term = input.value.trim();
+    if (!term) { target.replaceChildren(); return; }
+    const current = ++request;
+    const results = await service.searchSessions({ query: term, scope: 'workspace', session_id: sessionId });
+    if (current !== request) return;
+    target.replaceChildren(...(results.length ? results.slice(0, 8).map((result) => {
+      const url = new URL('index.html', location.href);
+      url.searchParams.set('session', result.session_id);
+      if (result.type === 'message' && result.anchor) url.searchParams.set('message', result.id);
+      return el('a', { class: 'search-result', href: `${url.pathname}${url.search}`, 'data-session-id': result.session_id,
+        'data-result-type': result.type }, el('strong', {}, result.label || result.type),
+        el('span', { class: 'meta' }, `${result.type} · ${result.session_id}`));
+    }) : [el('p', { class: 'empty' }, '没有匹配结果。')]));
+  };
+}
 function switchSession(id, historyMethod) {
   if (historyMethod) history[historyMethod](null, '', sessionLink(location.href, id));
   if (id === sessionId) return;
@@ -291,6 +313,8 @@ async function start() {
   $('retry').hidden = true;
   try {
     sidebar ??= await mountSidebar($('sidebar-slot'));
+    initGlobalSearch();
+    initGlobalSearch();
     const [workspace] = await service.listWorkspaces();
     sessionRows = workspace.sessions;
     const requested = urlSession();

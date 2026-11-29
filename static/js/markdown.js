@@ -1,58 +1,101 @@
-const safeUrl = (value) => {
+const SAFE_PROTOCOLS = new Set(['http:', 'https:', 'mailto:']);
+
+function safeHref(value) {
+  const trimmed = value.trim();
+  if (!trimmed) return null;
   try {
-    const url = new URL(value, location.href);
-    return ['http:', 'https:', 'mailto:'].includes(url.protocol) ? url.href : null;
-  } catch { return null; }
-};
+    const protocol = new URL(trimmed, 'https://example.invalid/').protocol;
+    return SAFE_PROTOCOLS.has(protocol) ? trimmed : null;
+  } catch {
+    return null;
+  }
+}
 
-const inline = (text) => {
+function inline(document, value) {
   const fragment = document.createDocumentFragment();
-  const pattern = /(`[^`\n]+`|\*\*[^*\n]+\*\*|(?<![\p{L}\p{N}_])__[^_\n]+__(?![\p{L}\p{N}_])|\*[^*\n]+\*|(?<![\p{L}\p{N}_])_[^_\n]+_(?![\p{L}\p{N}_])|\[([^\]\n]+)\]\(([^)\n]+)\))/gu;
-  let cursor = 0;
-  for (const match of text.matchAll(pattern)) {
-    fragment.append(text.slice(cursor, match.index));
-    const token = match[0];
-    if (token.startsWith('`')) fragment.append(el('code', {}, token.slice(1, -1)));
-    else if (token.startsWith('**') || token.startsWith('__')) fragment.append(el('strong', {}, token.slice(2, -2)));
-    else if (token.startsWith('*') || token.startsWith('_')) fragment.append(el('em', {}, token.slice(1, -1)));
-    else {
-      const href = safeUrl(match[3]);
-      fragment.append(href ? el('a', { href, target: '_blank', rel: 'noreferrer noopener' }, match[2]) : match[2]);
+  const pattern = /!\[([^\]]*)\]\(([^)\s]+)(?:\s+["']([^"']*)["'])?\)|\[([^\]]+)\]\(([^)\s]+)\)|(`[^`\n]+`)|\*\*([^*\n]+)\*\*|__([^_\n]+)__|\*([^*\n]+)\*|_([^_\n]+)_/g;
+  let position = 0;
+  for (const match of value.matchAll(pattern)) {
+    const text = match[0];
+    const index = match.index;
+    if (index > position) fragment.append(document.createTextNode(value.slice(position, index)));
+    if (match[1] !== undefined) {
+      // Do not create image elements: rendering assistant content must not
+      // trigger implicit requests to attacker-controlled or tracking URLs.
+      fragment.append(document.createTextNode(text));
+    } else if (match[4] !== undefined) {
+      const href = safeHref(match[5]);
+      if (href) {
+        const link = document.createElement('a');
+        link.setAttribute('href', href);
+        link.append(inline(document, match[4]));
+        fragment.append(link);
+      } else fragment.append(document.createTextNode(text));
+    } else if (match[6] !== undefined) {
+      const code = document.createElement('code');
+      code.textContent = match[6].slice(1, -1);
+      fragment.append(code);
+    } else {
+      const tag = match[7] !== undefined || match[8] !== undefined ? 'strong' : 'em';
+      const content = match[7] ?? match[8] ?? match[9] ?? match[10];
+      const element = document.createElement(tag);
+      element.append(inline(document, content));
+      fragment.append(element);
     }
-    cursor = match.index + token.length;
+    position = index + text.length;
   }
-  fragment.append(text.slice(cursor));
+  if (position < value.length) fragment.append(document.createTextNode(value.slice(position)));
   return fragment;
-};
+}
 
-const el = (tag, attrs = {}, ...children) => {
-  const node = document.createElement(tag);
-  for (const [key, value] of Object.entries(attrs)) node.setAttribute(key, value);
-  node.append(...children.flat());
-  return node;
-};
-
-export function renderMarkdown(value) {
-  const root = el('div', { class: 'markdown' });
-  const lines = String(value ?? '').replace(/\r\n?/g, '\n').split('\n');
-  let paragraph = [], list = null, fence = null;
-  const flushParagraph = () => { if (paragraph.length) { root.append(el('p', {}, inline(paragraph.join(' ')))); paragraph = []; } };
-  const flushList = () => { if (list) { root.append(list); list = null; } };
-  for (const line of lines) {
-    if (line.startsWith('```')) {
-      if (fence) { root.append(el('pre', {}, el('code', {}, fence.join('\n')))); fence = null; }
-      else { flushParagraph(); flushList(); fence = []; }
-    } else if (fence) fence.push(line);
-    else if (/^\s*$/.test(line)) { flushParagraph(); flushList(); }
-    else {
-      const heading = line.match(/^(#{1,3})\s+(.+)$/);
-      const item = line.match(/^\s*[-*+]\s+(.+)$/);
-      if (heading) { flushParagraph(); flushList(); root.append(el(`h${heading[1].length}`, {}, inline(heading[2]))); }
-      else if (item) { flushParagraph(); list ??= el('ul', {}); list.append(el('li', {}, inline(item[1]))); }
-      else { flushList(); paragraph.push(line.trim()); }
-    }
+export function renderMarkdown(text, document) {
+  if (!document || typeof document.createDocumentFragment !== 'function') {
+    throw new TypeError('renderMarkdown requires a Document');
   }
-  if (fence) root.append(el('pre', {}, el('code', {}, fence.join('\n'))));
-  flushParagraph(); flushList();
-  return root;
+  const source = String(text ?? '').replace(/\r\n?/g, '\n');
+  const fragment = document.createDocumentFragment();
+  const lines = source.split('\n');
+  let index = 0;
+  while (index < lines.length) {
+    const line = lines[index];
+    if (/^\s*$/.test(line)) { index += 1; continue; }
+    const fence = line.match(/^\s*```(?:\s*[^`]*)?\s*$/);
+    if (fence) {
+      const codeLines = [];
+      index += 1;
+      while (index < lines.length && !/^\s*```\s*$/.test(lines[index])) codeLines.push(lines[index++]);
+      if (index < lines.length) index += 1;
+      const pre = document.createElement('pre');
+      const code = document.createElement('code');
+      code.textContent = codeLines.join('\n');
+      pre.append(code); fragment.append(pre); continue;
+    }
+    const heading = line.match(/^\s*(#{1,6})\s+(.+?)\s*#*\s*$/);
+    if (heading) {
+      const element = document.createElement(`h${heading[1].length}`);
+      element.append(inline(document, heading[2])); fragment.append(element); index += 1; continue;
+    }
+    const list = line.match(/^\s*([-*+] |\d+[.] )(.+)$/);
+    if (list) {
+      const ordered = /^\d/.test(list[1]);
+      const element = document.createElement(ordered ? 'ol' : 'ul');
+      while (index < lines.length) {
+        const item = lines[index].match(/^\s*([-*+] |\d+[.] )(.+)$/);
+        if (!item || /^\d/.test(item[1]) !== ordered) break;
+        const li = document.createElement('li'); li.append(inline(document, item[2])); element.append(li); index += 1;
+      }
+      fragment.append(element); continue;
+    }
+    if (/^\s*> ?/.test(line)) {
+      const quote = document.createElement('blockquote');
+      while (index < lines.length && /^\s*> ?/.test(lines[index])) {
+        const paragraph = document.createElement('p'); paragraph.append(inline(document, lines[index].replace(/^\s*> ?/, ''))); quote.append(paragraph); index += 1;
+      }
+      fragment.append(quote); continue;
+    }
+    const paragraphLines = [line]; index += 1;
+    while (index < lines.length && !/^\s*$/.test(lines[index]) && !/^(\s*#{1,6}\s|\s*```|\s*[-*+] |\s*\d+[.] |\s*> ?)/.test(lines[index])) paragraphLines.push(lines[index++]);
+    const paragraph = document.createElement('p'); paragraph.append(inline(document, paragraphLines.join('\n'))); fragment.append(paragraph);
+  }
+  return fragment;
 }

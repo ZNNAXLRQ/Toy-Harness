@@ -1,8 +1,6 @@
 import os
-import re
 from collections.abc import Callable
 from contextlib import contextmanager
-from uuid import uuid4
 
 from app.common.api.runtime import LLMProvider
 from app.common.event.runtime import MemoryEventSink
@@ -28,29 +26,18 @@ def public_text(text):
     return redact(text).encode("utf-8", errors="replace").decode("utf-8")
 
 
-class ToolSelectionError(ValueError):
-    pass
-
-
 class ReadOnlyTools:
-    def __init__(self, workspace, enabled=None):
+    def __init__(self, workspace, selected=None):
         self.registry = create_builtin_registry(workspace, approval=DenyApproval())
-        available = set(READ_TOOLS)
-        if enabled is None:
-            self.enabled = available
-        else:
-            selected = set(enabled)
-            if len(selected) != len(enabled) or not selected <= available:
-                raise ToolSelectionError("Invalid Web tool selection")
-            self.enabled = selected
+        self.selected = READ_TOOLS if selected is None else frozenset(selected) & READ_TOOLS
 
     @property
     def schemas(self):
-        return [schema for schema in self.registry.schemas if schema["function"]["name"] in self.enabled]
+        return [schema for schema in self.registry.schemas if schema["function"]["name"] in self.selected]
 
     def execute(self, call_id, name, arguments):
         # Do not dispatch any non-read operation, even if the registry gains new tools.
-        if name not in self.enabled:
+        if name not in self.selected:
             return ToolResult("denied", "Tool is not available in read-only Web mode.", False)
         try:
             result = self.registry.execute(call_id, name, arguments)
@@ -117,95 +104,26 @@ class Runtime:
     def __init__(self, workspace, offline=False, fake_provider_factory: Callable[[], LLMProvider] | None = None):
         if fake_provider_factory is not None and not offline:
             raise ValueError("A fake provider factory requires offline mode")
-        self.workspace = workspace
         self.tools = ReadOnlyTools(workspace)
         self.offline = offline
         self.fake_provider_factory = fake_provider_factory or offline_provider
         self._uses_default_offline_provider = fake_provider_factory is None
-        self.WEB_PROMPT = WEB_PROMPT
-
-    def configured_provider_context(self, tools=None):
-        if self.offline:
-            factory = self.fake_provider_factory
-            class Offline:
-                def __enter__(_self):
-                    if self_outer._uses_default_offline_provider:
-                        return factory(None if tools is None else tools.enabled)
-                    return factory
-                def __exit__(_self, *_args): return False
-            self_outer = self
-            return Offline()
-        return configured_provider()
 
     def directory(self):
-        return self.directory_for(self.tools)
-
-    @staticmethod
-    def directory_for(tools):
-        return [{"schema": schema, "enabled": schema["function"]["name"] in tools.enabled}
-                for schema in tools.registry.schemas]
-
-    def tools_for(self, selected):
-        return ReadOnlyTools(self.workspace, selected)
-
-    @staticmethod
-    def public_text(text):
-        return public_text(text)
-
-    @staticmethod
-    def public_events(events, registered_names):
-        return public_events(events, registered_names)
-
-    def directory_query(self, tools):
-        """Answer a directory question without giving the model a workspace enumeration tool."""
-        run_id = uuid4().hex
-        entries = [item["schema"]["function"] for item in self.directory_for(tools)
-                   if item["schema"]["function"]["name"] in tools.enabled]
-        names = [item["name"] for item in entries]
-        response = "本轮可用工具：" + ("、".join(names) if names else "无")
-        events = [
-            {"seq": 1, "run_id": run_id, "kind": "directory_query_start", "success": True},
-            {"seq": 2, "run_id": run_id, "kind": "directory_query_end", "success": True},
-        ]
-        return {"run_id": run_id, "success": True, "response": response, "tokens": 0,
-                "tool_calls": 0, "iterations": 0, "error": None}, events
-
-    @staticmethod
-    def is_directory_query(prompt):
-        normalized = re.sub(r"\s+", " ", prompt.strip().lower())
-        normalized = re.sub(r"[？?!！。；;，,、]+$", "", normalized).strip()
-        normalized = re.sub(r"^(?:请问|请|麻烦|能否|可以|could you|can you|please)\s*", "", normalized)
-        chinese = re.fullmatch(
-            r"(?:列出|显示|查看|告诉我)?(?:(?:本轮|当前|已启用)?可用工具|"
-            r"(?:本轮|当前|已启用)工具)(?:列表|目录)?(?:有哪些|是什么)?",
-            normalized,
-        )
-        chinese = chinese or re.fullmatch(
-            r"(?:你现在有什么|你有哪些)(?:本轮|当前|已启用)?可用工具",
-            normalized,
-        )
-        english = re.fullmatch(
-            r"(?:what\s+tools\s+are\s+available|which\s+tools\s+are\s+available|"
-            r"(?:list|show|display)\s+(?:the\s+)?(?:available\s+)?tools|"
-            r"available\s+tools|tool\s+directory)",
-            normalized,
-            re.IGNORECASE,
-        )
-        return bool(chinese or english)
+        return [{"schema": schema, "enabled": schema["function"]["name"] in READ_TOOLS,
+                 "selectable": schema["function"]["name"] in READ_TOOLS}
+                for schema in self.tools.registry.schemas]
 
     @staticmethod
     def unavailable(capability):
         """Return the stable response for read models not wired to Web yet."""
         return 501, {"error": NOT_CONNECTED, "capability": capability}
 
-    def run(self, prompt, selected_tools=None):
-        tools = self.tools_for(selected_tools)
-        if self.is_directory_query(prompt):
-            result, events = self.directory_query(tools)
-            return 200, {"result": result, "events": events}
+    def run(self, prompt, selected=None):
+        tools = ReadOnlyTools(self.tools.registry.workspace, selected)
         sink = MemoryEventSink()
         if self.offline:
-            provider = (self.fake_provider_factory(tools.enabled)
+            provider = (self.fake_provider_factory(tools.selected)
                         if self._uses_default_offline_provider else self.fake_provider_factory())
             result = Agent(provider, tools, WEB_PROMPT, sink).run_agent(prompt)
         else:
