@@ -76,12 +76,16 @@ def configured_provider():
         yield OpenAIProvider(client)
 
 
-def offline_provider():
-    return FakeProvider([
-        ModelResponse(tool_calls=[ToolCall("offline-list", "list_files", '{"directory":"."}')],
-                      finish_reason="tool_calls"),
-        ModelResponse(content="Offline demonstration finished. This is a scripted response."),
-    ])
+def offline_provider(selected=None):
+    """Build the scripted provider using only the tools visible in this turn."""
+    responses = []
+    if selected is None or "list_files" in selected:
+        responses.append(ModelResponse(
+            tool_calls=[ToolCall("offline-list", "list_files", '{"directory":"."}')],
+            finish_reason="tool_calls",
+        ))
+    responses.append(ModelResponse(content="Offline demonstration finished. This is a scripted response."))
+    return FakeProvider(responses)
 
 
 def public_events(events, registered_names):
@@ -103,6 +107,7 @@ class Runtime:
         self.tools = ReadOnlyTools(workspace)
         self.offline = offline
         self.fake_provider_factory = fake_provider_factory or offline_provider
+        self._uses_default_offline_provider = fake_provider_factory is None
 
     def directory(self):
         return [{"schema": schema, "enabled": schema["function"]["name"] in READ_TOOLS,
@@ -118,7 +123,9 @@ class Runtime:
         tools = ReadOnlyTools(self.tools.registry.workspace, selected)
         sink = MemoryEventSink()
         if self.offline:
-            result = Agent(self.fake_provider_factory(), tools, WEB_PROMPT, sink).run_agent(prompt)
+            provider = (self.fake_provider_factory(tools.selected)
+                        if self._uses_default_offline_provider else self.fake_provider_factory())
+            result = Agent(provider, tools, WEB_PROMPT, sink).run_agent(prompt)
         else:
             with configured_provider() as provider:
                 result = Agent(provider, tools, WEB_PROMPT, sink).run_agent(prompt)
