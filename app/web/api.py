@@ -3,11 +3,12 @@ from pathlib import Path
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse, RedirectResponse
+from fastapi.responses import JSONResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 
-from app.web.runtime import ProviderUnavailable, Runtime
+from app.web.run_stream import stream_runtime
+from app.web.runtime import ProviderUnavailable, Runtime, ToolSelectionError
 
 STATIC = Path(__file__).resolve().parents[2] / "static"
 LOCAL_HOST = re.compile(r"(?:localhost|127\.0\.0\.1|\[::1\])(?::[0-9]{1,5})?", re.IGNORECASE)
