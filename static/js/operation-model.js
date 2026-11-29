@@ -49,7 +49,7 @@ export function projectOperations(snapshot = {}, { descending = true } = {}) {
   const messages = Array.isArray(snapshot.messages) ? snapshot.messages : [];
   const hasDemoTurns = messages.some((message) => message?.role === 'user');
   const publicEvents = sourceEvents.some((event) => event?.kind != null || event?.timestamp != null);
-  const eventRows = []; let current = null;
+  const eventRows = []; let current = null; let activeTurn = null;
   const resolve = (value) => { const key = asString(value); return key == null ? null : aliases.get(key) ?? key; };
   const ensure = (source, kind, status, label, createdAt, operationId = keyOf(source)) => {
     const raw = asString(operationId) ?? `${kind}:${timeOf(createdAt)}:${rows.size}`;
@@ -68,10 +68,12 @@ export function projectOperations(snapshot = {}, { descending = true } = {}) {
   const attach = (row, collection, value, alias) => {
     row[collection].push(value); if (alias != null) aliases.set(asString(alias), row.id);
     const timestamp = value?.timestamp ?? value?.created_at;
-    if (row.created_at === 0 && timestamp != null) row.created_at = timeOf(timestamp);
+    if (timestamp != null) row.created_at = row.created_at === 0
+      ? timeOf(timestamp) : Math.min(row.created_at, timeOf(timestamp));
   };
   const startTurn = (event, index, id, label) => {
     current = ensure(event, 'turn', 'running', label, eventTime(event), id);
+    activeTurn = current;
     eventRows.push({ event, row: current, index }); return current;
   };
   for (let index = 0; index < sourceEvents.length; index++) {
@@ -83,6 +85,12 @@ export function projectOperations(snapshot = {}, { descending = true } = {}) {
       current = parent && rows.get(parent)
         ? rows.get(parent)
         : ensure(event, 'checkpoint', 'created', payload.description ?? checkpointId, eventTime(event), checkpointId);
+      eventRows.push({ event, row: current, index });
+      if (!parent) activeTurn = null;
+    } else if (hasDemoTurns && (kind === 'subagent_started' || kind === 'subagent_finished')) {
+      const run = asString(payload.run_id) ?? `run:${index}`;
+      current = activeTurn ?? ensure(event, 'subagent', payload.status ?? (kind === 'subagent_started' ? 'running' : 'success'),
+        payload.prompt ?? run, eventTime(event), run);
       eventRows.push({ event, row: current, index });
     } else if (publicEvents) {
       const run = asString(event.run_id ?? payload.run_id) ?? `event:${asString(event.seq ?? index)}`;
@@ -104,8 +112,8 @@ export function projectOperations(snapshot = {}, { descending = true } = {}) {
         current.execution_status = event.success == null ? (payload.success == null ? null : (payload.success ? 'success' : 'failed')) : (event.success ? 'success' : 'failed');
         current.status = current.execution_status ?? current.status;
       }
-      if (kind === 'turn_completed') current.status = 'completed';
-      if (kind === 'turn_failed') current.status = 'failed';
+      if (kind === 'turn_completed') { current.status = 'completed'; if (current === activeTurn) activeTurn = null; }
+      if (kind === 'turn_failed') { current.status = 'failed'; if (current === activeTurn) activeTurn = null; }
       if (kind === 'approval_required') current.approval_status = 'pending';
       if (kind === 'approval_decided') current.approval_status = payload.decision ?? payload.status;
       if (kind === 'subagent_started' || kind === 'subagent_finished') current.subagent_summary = {
@@ -120,8 +128,7 @@ export function projectOperations(snapshot = {}, { descending = true } = {}) {
       const run = keyOf(source);
       return run == null ? null : rows.get(resolve(run));
     }
-    const created = timeOf(source?.created_at ?? source?.timestamp);
-    return [...rows.values()].filter((row) => row.kind === 'turn' && row.created_at <= created).at(-1) ?? current;
+    return activeTurn;
   };
   for (const call of snapshot.tool_calls ?? []) {
     const row = turnFor(call) ?? ensure(call, 'tool', executionStatus(call), call.tool_name ?? call.name, call.created_at);
@@ -132,7 +139,10 @@ export function projectOperations(snapshot = {}, { descending = true } = {}) {
     const linked = resolve(approval.call_id);
     const row = (linked && rows.get(linked)) ?? turnFor(approval) ?? ensure(approval, 'approval', status, approval.tool_name, approval.created_at);
     const value = { ...approval, status }; attach(row, 'approvals', value, approval.id);
-    row.approval_status = status; row.approval = value; row.status = status === 'pending' ? 'pending_approval' : status;
+    row.approval_status = status; row.approval = value;
+    if (status === 'pending' && !row.execution_status && !row.events.some((event) => terminalKinds.has(eventKind(event)))) {
+      row.status = 'pending_approval';
+    }
   }
   for (const checkpoint of snapshot.checkpoints ?? []) {
     const checkpointId = asString(checkpoint.id ?? checkpoint.checkpoint_id);
@@ -151,12 +161,29 @@ export function projectOperations(snapshot = {}, { descending = true } = {}) {
   for (const run of snapshot.subagents ?? []) {
     const task = run.task ?? run; const result = run.result ?? run; const runId = task.id ?? result.run_id ?? run.id;
     const parent = resolve(task.parent_call_id ?? task.parent_operation_id);
-    const row = (parent && rows.get(parent)) ?? turnFor(run) ?? ensure(task, 'subagent', result.status ?? 'running', task.prompt, run.created_at, parent ?? runId);
+    const row = rows.get(resolve(runId)) ?? (parent && rows.get(parent)) ?? turnFor(run)
+      ?? ensure(task, 'subagent', result.status ?? 'running', task.prompt, run.created_at, runId);
     attach(row, 'subagents', run, runId); row.subagent = run;
     row.subagent_summary = { run_id: runId, status: result.status ?? 'running', summary: result.summary ?? result.content ?? null, tokens: result.tokens ?? 0, steps: result.steps ?? 0 };
-    row.status = result.status ?? row.status;
+    if (!row.events.some((event) => terminalKinds.has(eventKind(event)))) row.status = result.status ?? row.status;
   }
-  return [...rows.values()].map((row) => { row.approval_status ??= row.approvals.at(-1)?.status ?? null; row.execution_status ??= row.tool_calls.at(-1)?.status ?? null; return row; })
+  return [...rows.values()].map((row) => {
+    row.events.sort((a, b) => (timeOf(a.seq ?? payloadOf(a).seq) - timeOf(b.seq ?? payloadOf(b).seq))
+      || (eventTime(a) - eventTime(b)));
+    const terminal = [...row.events].reverse().find((event) => terminalKinds.has(eventKind(event)));
+    if (terminal) {
+      const kind = eventKind(terminal); const payload = eventPayload(terminal);
+      row.execution_status = kind === 'turn_failed' ? 'failed'
+        : kind === 'agent_end' ? ((terminal.success === false || payload.success === false) ? 'failed' : 'success')
+          : 'completed';
+      row.status = row.execution_status;
+    } else {
+      row.execution_status ??= row.tool_calls.at(-1)?.status ?? null;
+    }
+    row.approval_status ??= row.approvals.at(-1)?.status ?? null;
+    if (row.approval_status === 'pending' && !terminal) row.status = 'pending_approval';
+    return row;
+  })
     .sort((a, b) => (descending ? b.created_at - a.created_at : a.created_at - b.created_at) || String(a.id).localeCompare(String(b.id)));
 }
 

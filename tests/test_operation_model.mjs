@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { operationLink, projectOperations, resolveOperationTarget } from '../static/js/operation-model.js';
+import { createDemoService } from '../static/js/demo-service.js';
 
 test('folds calls, approvals, events and child-agent summaries by stable operation key', () => {
   const snapshot = { session: { id: 's-1' }, tool_calls: [{ id: 'call-1', tool_name: 'write', status: 'dispatched', created_at: 10 }],
@@ -69,4 +70,41 @@ test('accepts malformed or empty snapshots without mutating them', () => {
   assert.deepEqual(projectOperations(snapshot).length, 1);
   assert.deepEqual(snapshot, before);
   assert.deepEqual(projectOperations(null), []);
+});
+
+test('keeps completed demo turns, independent checkpoints, and orphan subagents separate', async () => {
+  const service = createDemoService();
+  const snapshot = await service.getSession('session-001');
+  const rows = projectOperations(snapshot, { descending: false });
+  const turn = rows.find((row) => row.id === 'turn:1');
+  const checkpoint = rows.find((row) => row.id === 'cp-005');
+  const subagent = rows.find((row) => row.id === 'run-006');
+  assert.equal(turn.status, 'completed');
+  assert.equal(turn.checkpoints.length, 0);
+  assert.equal(turn.subagents.length, 0);
+  assert.equal(checkpoint.status, 'created');
+  assert.deepEqual(checkpoint.events.map(({ type }) => type), ['checkpoint_created']);
+  assert.equal(subagent.subagents.length, 1);
+  assert.equal(subagent.subagent_summary.status, 'success');
+});
+
+test('keeps approval metadata separate from completed execution and honors terminal event order', async () => {
+  const service = createDemoService();
+  const initial = await service.getSession('session-010');
+  const approval = initial.approvals.find(({ decision }) => decision == null);
+  await service.decide('session-010', approval.id, 'approved');
+  await service.resume('session-010', approval.id);
+  const resumed = projectOperations(await service.getSession('session-010'))[0];
+  assert.equal(resumed.approval_status, 'approved');
+  assert.equal(resumed.execution_status, 'completed');
+  assert.equal(resumed.status, 'completed');
+
+  const row = projectOperations({ session: 's', events: [
+    { run_id: 'r', kind: 'agent_end', success: false, seq: 3, timestamp: 3 },
+    { run_id: 'r', kind: 'tool_end', payload: { status: 'success' }, seq: 2, timestamp: 2 },
+  ] })[0];
+  assert.equal(row.status, 'failed');
+  assert.equal(row.execution_status, 'failed');
+  assert.equal(row.created_at, 2);
+  assert.deepEqual(row.events.map(({ seq }) => seq), [2, 3]);
 });
