@@ -335,7 +335,7 @@ function tasks(s, ui) {
         el('span', {}, `子代理：${operation.subagent?.result?.status ?? operation.subagent?.status ?? '无'}`),
         el('time', { datetime: new Date(operation.created_at * 1000).toISOString() }, time(operation.created_at))),
       actions(el('a', { href: operationLink(operation), class: 'button' }, '打开操作'))),
-      '没有符合筛选条件的操作。'));
+      '没有符合筛选条件的操作。');
   };
   input.value = ui.filters.operationSearch;
   input.oninput = () => { ui.filters.operationSearch = input.value; render(); };

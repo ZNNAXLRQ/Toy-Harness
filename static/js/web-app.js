@@ -98,7 +98,8 @@ function initChat() {
         return el('div', { class: 'event', 'data-event': event.kind ?? event.type },
           el('strong', {}, event.kind ?? event.type),
           el('span', { class: 'meta' }, ` · ${event.timestamp ?? event.created_at ?? ''}`),
-          typeof success === 'boolean' && el('span', { class: 'meta' }, ` · 成功：${success ? '是' : '否'}`));
+          typeof success === 'boolean' && el('span', { class: 'meta' }, ` · 成功：${success ? '是' : '否'}`),
+          code(event.payload ?? event));
       });
       return el('article', { class: 'operation-item', 'data-operation-id': row.id },
         el('div', { class: 'row-head' }, el('strong', {}, row.label), el('span', { class: `badge ${row.status}` }, row.status)),
@@ -147,7 +148,7 @@ function initChat() {
     } catch (cause) {
       report(cause.message);
       addMessage('未收到结果', cause.message);
-      eventNote('未收到本轮操作。');
+      eventNote('未收到本轮事件；未收到本轮操作。');
       announced('未收到本轮结果。');
     } finally {
       busy = send.disabled = input.readOnly = false;
