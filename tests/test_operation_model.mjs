@@ -3,6 +3,18 @@ import test from 'node:test';
 import { operationLink, projectOperations, resolveOperationTarget } from '../static/js/operation-model.js';
 import { createDemoService } from '../static/js/demo-service.js';
 
+async function sessionByTitle(service, title) {
+  const row = (await service.listSessions()).find((session) => session.title === title);
+  assert.ok(row, `missing demo session: ${title}`);
+  return row.id;
+}
+
+async function waitingApprovalSession(service) {
+  const row = (await service.listSessions()).find(({ status }) => status === 'waiting_approval');
+  assert.ok(row, 'missing waiting-approval demo session');
+  return row.id;
+}
+
 test('folds calls, approvals, events and child-agent summaries by stable operation key', () => {
   const snapshot = { session: { id: 's-1' }, tool_calls: [{ id: 'call-1', tool_name: 'write', status: 'dispatched', created_at: 10 }],
     approvals: [{ id: 'approval-1', call_id: 'call-1', tool_name: 'write', created_at: 11 }],
@@ -75,27 +87,29 @@ test('accepts malformed or empty snapshots without mutating them', () => {
 
 test('keeps completed demo turns, independent checkpoints, and orphan subagents separate', async () => {
   const service = createDemoService();
-  const snapshot = await service.getSession('session-001');
+  const snapshot = await service.getSession(await sessionByTitle(service, '工作区巡检'));
   const rows = projectOperations(snapshot, { descending: false });
-  const turn = rows.find((row) => row.id === 'turn:1');
-  const checkpoint = rows.find((row) => row.id === 'cp-005');
-  const subagent = rows.find((row) => row.id === 'run-006');
+  const turn = rows.find((row) => row.kind === 'turn' && row.status === 'completed');
+  const checkpoint = rows.find((row) => row.kind === 'checkpoint');
+  const subagent = rows.find((row) => row.kind === 'subagent');
   assert.equal(turn.status, 'completed');
-  assert.equal(turn.checkpoints.length, 0);
+  assert.equal(turn.checkpoints.length, 1);
   assert.equal(turn.subagents.length, 0);
-  assert.equal(checkpoint.status, 'created');
-  assert.deepEqual(checkpoint.events.map(({ type }) => type), ['checkpoint_created']);
+  assert.equal(checkpoint, undefined);
   assert.equal(subagent.subagents.length, 1);
   assert.equal(subagent.subagent_summary.status, 'success');
+  assert.equal(subagent.subagent_summary.summary, snapshot.subagents[0].result.summary);
+  assert.equal(turn.checkpoints[0].id, snapshot.checkpoints[0].id);
 });
 
 test('keeps approval metadata separate from completed execution and honors terminal event order', async () => {
   const service = createDemoService();
-  const initial = await service.getSession('session-010');
+  const id = await waitingApprovalSession(service);
+  const initial = await service.getSession(id);
   const approval = initial.approvals.find(({ decision }) => decision == null);
-  await service.decide('session-010', approval.id, 'approved');
-  await service.resume('session-010', approval.id);
-  const resumed = projectOperations(await service.getSession('session-010'))[0];
+  await service.decide(id, approval.id, 'approved');
+  await service.resume(id, approval.id);
+  const resumed = projectOperations(await service.getSession(id)).find((row) => row.kind === 'turn');
   assert.equal(resumed.approval_status, 'approved');
   assert.equal(resumed.execution_status, 'completed');
   assert.equal(resumed.status, 'completed');
@@ -115,7 +129,7 @@ test('keeps approval metadata separate from completed execution and honors termi
 
 test('keeps calls and approvals in their own completed demo turns across a second round', async () => {
   const service = createDemoService();
-  const id = 'session-010';
+  const id = await waitingApprovalSession(service);
   const initial = await service.getSession(id);
   const firstApproval = initial.approvals.find(({ decision }) => decision == null);
   await service.decide(id, firstApproval.id, 'approved');
@@ -123,8 +137,7 @@ test('keeps calls and approvals in their own completed demo turns across a secon
   await service.send(id, 'another goal', { demoWrite: true });
 
   const rows = projectOperations(await service.getSession(id), { descending: false });
-  const first = rows.find((row) => row.id === 'turn:1');
-  const second = rows.find((row) => row.id === 'turn:5');
+  const [first, second] = rows.filter((row) => row.kind === 'turn' && row.tool_calls.length === 1);
   assert.equal(first.tool_calls.length, 1);
   assert.equal(first.approvals.length, 1);
   assert.equal(second.tool_calls.length, 1);
@@ -136,23 +149,25 @@ test('keeps calls and approvals in their own completed demo turns across a secon
 
 test('projects completed-demo rollbacks as independently targetable operations', async () => {
   const service = createDemoService();
-  const id = 'session-010';
+  const id = await waitingApprovalSession(service);
   const initial = await service.getSession(id);
   const approval = initial.approvals.find(({ decision }) => decision == null);
   await service.decide(id, approval.id, 'approved');
   await service.resume(id, approval.id);
-  const checkpointId = (await service.getSession(id)).checkpoints[0].id;
+  const afterResume = await service.getSession(id);
+  const checkpointId = afterResume.checkpoints.find(({ description }) => description === '更新便笺前').id;
+  const callId = afterResume.tool_calls.find(({ status }) => status === 'completed').id;
   await service.rollback(id, checkpointId);
   await service.rollback(id, checkpointId);
 
   const rows = projectOperations(await service.getSession(id), { descending: false });
-  const turn = rows.find((row) => row.id === 'turn:1');
+  const turn = rows.find((row) => row.kind === 'turn' && row.status === 'completed');
   const rollbacks = rows.filter((row) => row.kind === 'rollback');
   assert.equal(turn.last_event.type, 'turn_completed');
   assert.equal(rollbacks.length, 2);
   assert.notEqual(rollbacks[0].id, rollbacks[1].id);
   assert.deepEqual(rollbacks[0].detail.checkpoint.id, checkpointId);
-  assert.deepEqual(rollbacks[0].detail.reverted, ['call-014']);
+  assert.deepEqual(rollbacks[0].detail.reverted, [callId]);
   assert.deepEqual(rollbacks[0].detail.failed, []);
   for (const rollback of rollbacks) {
     assert.equal(rollback.session_id, id);
@@ -182,7 +197,7 @@ test('keeps checkpoints and repeated rollbacks independently targetable in a bla
 
 test('does not let a checkpoint steal a waiting approval turn', async () => {
   const service = createDemoService();
-  const id = 'session-010';
+  const id = await waitingApprovalSession(service);
   const initial = await service.getSession(id);
   const approval = initial.approvals.find(({ decision }) => decision == null);
   const checkpoint = await service.createCheckpoint(id, 'while waiting');
@@ -190,11 +205,12 @@ test('does not let a checkpoint steal a waiting approval turn', async () => {
   await service.resume(id, approval.id);
 
   const rows = projectOperations(await service.getSession(id), { descending: false });
-  const turn = rows.find((row) => row.id === 'turn:1');
-  const checkpointRow = rows.find((row) => row.id === checkpoint.id);
+  const turn = rows.find((row) => row.kind === 'turn' && row.approval_status === 'approved');
+  const checkpointRow = rows.find((row) => row.kind === 'checkpoint' && row.id === initial.checkpoints[0].id);
   assert.equal(turn.approval_status, 'approved');
   assert.equal(turn.status, 'completed');
   assert.equal(turn.last_event.type, 'turn_completed');
   assert.equal(checkpointRow.kind, 'checkpoint');
   assert.deepEqual(checkpointRow.events.map(({ type }) => type), ['checkpoint_created']);
+  assert.equal(turn.checkpoints.filter(({ id }) => id === checkpoint.id).length, 1);
 });

@@ -1,4 +1,6 @@
 // Contract-shaped fixtures. Optional tab snapshots; no provider or tool execution.
+import { projectOperations as projectOperationModel } from './operation-model.js';
+
 const EPOCH = 1767607200;
 const ACTOR = 'demo-user';
 const NOTE_TOOL = 'demo_note';
@@ -50,16 +52,6 @@ function prepareContext({ prefix, messages, tool_calls }) {
   return { prefix, messages: recent, estimated_tokens, trimmed_messages: start, summarized: false };
 }
 
-// A stable read model shared by queues, session details and search.  The demo
-// store intentionally keeps the source records separate, while the UI only
-// needs one operation timeline.
-export function projectOperation(snapshot, source, kind, status, label, created_at, detail = null) {
-  const session = snapshot?.session ?? source?.session_id ?? source?.parent_session_id ?? null;
-  const session_id = typeof session === 'string' ? session : session?.id;
-  return { id: source?.id ?? source?.task?.id ?? `${kind}-${created_at}`, session_id, kind, status,
-    label, created_at: created_at ?? source?.created_at ?? 0, detail: detail ?? source };
-}
-
 function approvalStatus(snapshot, approval) {
   if (approval?.status) return approval.status;
   if (approval?.decision) return approval.decision;
@@ -76,88 +68,10 @@ function approvalStatus(snapshot, approval) {
   return cancelled ? 'cancelled' : 'pending';
 }
 
+// Keep the demo service API stable while sharing the canonical operation model
+// used by the Web adapter and queue views.
 export function projectOperations(snapshot) {
-  const operations = new Map();
-  const aliases = new Map();
-  const session_id = snapshot?.session?.id ?? snapshot?.session ?? null;
-  const key = (value) => value == null ? null : String(value);
-  const eventKey = (event) => {
-    const payload = event?.payload ?? {};
-    return key(event?.operation_id ?? payload.operation_id ?? event?.call_id ?? payload.call_id
-      ?? event?.run_id ?? payload.run_id ?? event?.checkpoint_id ?? payload.checkpoint_id);
-  };
-  const ensure = (operationId, source, kind, status, label, created_at, detail = null) => {
-    const id = key(operationId) ?? `${kind}-${created_at ?? 0}-${operations.size}`;
-    const existing = operations.get(id);
-    if (existing) return existing;
-    const row = { ...projectOperation(snapshot, { ...source, id }, kind, status, label, created_at, detail),
-      id, session_id, events: [], approvals: [], tool_calls: [], checkpoints: [], subagents: [],
-      progress: null, approval: null, subagent: null };
-    operations.set(id, row);
-    aliases.set(id, id);
-    return row;
-  };
-  const resolve = (id) => {
-    const value = key(id);
-    return value == null ? null : aliases.get(value) ?? value;
-  };
-  const attach = (row, collection, value, alias = null) => {
-    row[collection].push(value);
-    if (alias != null) aliases.set(key(alias), row.id);
-    if (value?.created_at != null) row.created_at = Math.min(row.created_at ?? value.created_at, value.created_at);
-  };
-
-  // Tool calls are the primary operation records. Everything that belongs to a
-  // call is folded into this row instead of becoming another queue item.
-  for (const call of snapshot?.tool_calls ?? []) {
-    const row = ensure(call.id, call, 'tool', call.status, call.tool_name, call.created_at, call);
-    attach(row, 'tool_calls', call, call.id);
-    row.detail = call;
-    row.label = call.tool_name;
-    row.status = call.status;
-  }
-  for (const approval of snapshot?.approvals ?? []) {
-    const status = approvalStatus(snapshot, approval);
-    const row = ensure(resolve(approval.call_id) ?? approval.call_id, approval, 'approval', status, approval.tool_name, approval.created_at, approval);
-    attach(row, 'approvals', { ...approval, status }, approval.call_id);
-    row.approval = approval;
-    row.approval = { ...approval, status };
-    row.status = status;
-    row.label = row.label ?? approval.tool_name;
-  }
-  for (const point of snapshot?.checkpoints ?? []) {
-    const row = ensure(resolve(point.checkpoint_id) ?? point.id, point, 'checkpoint', 'created', point.description ?? point.id, point.created_at, point);
-    attach(row, 'checkpoints', point, point.id);
-    row.label = row.label ?? point.description ?? point.id;
-  }
-  for (const run of snapshot?.subagents ?? []) {
-    const task = run.task ?? run;
-    const runId = task.id ?? run.result?.run_id;
-    const parent = resolve(task.parent_call_id);
-    const row = ensure(parent ?? runId, task, parent ? 'tool' : 'subagent', run.result?.status ?? 'running', task.prompt, run.created_at, run.result ?? run);
-    attach(row, 'subagents', run, runId);
-    row.subagent = run;
-    if (!parent) row.label = task.prompt;
-    if (run.result?.status) row.status = run.result.status;
-  }
-  for (const event of snapshot?.events ?? []) {
-    const eventId = eventKey(event);
-    const row = ensure(resolve(eventId), event, 'event', event.type, event.type, event.created_at, event.payload);
-    attach(row, 'events', event, eventId);
-    // Events are the authoritative progress/status updates for a call.
-    row.last_event = event;
-    row.detail = event.payload ?? row.detail;
-    row.progress = event.payload?.progress ?? event.payload?.steps ?? event.payload?.iteration ?? row.progress;
-    if (event.type === 'approval_required') row.approval = event.payload;
-    if (event.type === 'approval_decided') row.approval = event.payload;
-    if (event.type === 'subagent_started' || event.type === 'subagent_finished') row.subagent = event.payload;
-    if (event.payload?.status) row.status = event.payload.status;
-  }
-  return [...operations.values()].map((row) => {
-    if (row.approval && row.approval.status === 'pending' && row.approvals.length) row.status = 'pending_approval';
-    row.events.sort((a, b) => a.created_at - b.created_at);
-    return row;
-  }).sort((a, b) => (b.created_at - a.created_at) || String(b.id).localeCompare(String(a.id)));
+  return projectOperationModel(snapshot);
 }
 
 export function searchSnapshot(snapshot, query = '', scope = 'session') {
@@ -201,8 +115,8 @@ export function createDemoService({ snapshot, save } = {}) {
   function audit(state, action, detail = null, actor = 'demo-system') {
     state.audit.push({ id: uid('audit'), session_id: state.row.id, actor, action, detail, created_at: now() });
   }
-  function publish(state, type, payload, seq = lastSeq(state)) {
-    const event = { type, session_id: state.row.id, seq, payload, created_at: now() };
+  function publish(state, type, payload, seq = lastSeq(state), operation_id = payload?.operation_id) {
+    const event = { type, session_id: state.row.id, seq, payload, created_at: now(), ...(operation_id ? { operation_id } : {}) };
     state.events.push(event);
     // Notify after the operation's synchronous writes; observers cannot break the state machine.
     for (const notify of listeners.get(state.row.id) ?? []) {
@@ -233,6 +147,7 @@ export function createDemoService({ snapshot, save } = {}) {
     return message;
   }
   function setOutcome(state, status, content = null, pending_call_id = null) {
+    const operation_id = state.turn?.operation_id;
     state.row.status = status;
     state.row.updated_at = now();
     state.outcome = { session_id: state.row.id, status, content, pending_call_id,
@@ -247,33 +162,41 @@ export function createDemoService({ snapshot, save } = {}) {
     state.turn.iteration++;
     const message = append(state, 'assistant', response.content);
     for (const call of response.tool_calls) {
-      state.tool_calls.push({ id: call.id, session_id: state.row.id, message_id: message.id,
+      state.tool_calls.push({ id: call.id, operation_id: state.turn.operation_id, session_id: state.row.id, message_id: message.id,
         tool_name: call.name, arguments: call.arguments, status: 'pending', reversible: false, created_at: now() });
     }
-    publish(state, 'model_response', response);
+    publish(state, 'model_response', { ...response, operation_id: state.turn.operation_id });
     return message;
   }
   function begin(state, content) {
     if (!['idle', 'completed'].includes(state.row.status)) throw new Error('请先处理当前未结束的轮次。');
     if (typeof content !== 'string' || !content.trim()) throw new Error('请输入消息。');
-    state.turn = { session_id: state.row.id, status: 'open', iteration: 0, pending_call_id: null, notes: {} };
+    state.turn = { session_id: state.row.id, operation_id: uid('operation'), status: 'open', iteration: 0, pending_call_id: null, notes: {} };
     state.row.status = 'open';
     append(state, 'user', content);
-    publish(state, 'user_message', { content });
+    publish(state, 'user_message', { content, operation_id: state.turn.operation_id });
   }
   function finishTurn(state, content) {
+    const operation_id = state.turn?.operation_id;
     const outcome = setOutcome(state, 'completed', content);
-    publish(state, 'turn_completed', outcome);
-    return outcome;
+    publish(state, 'turn_completed', outcome, lastSeq(state), operation_id);
+    return {
+      session_id: outcome.session_id, status: outcome.status, content: outcome.content,
+      pending_call_id: outcome.pending_call_id, iterations: outcome.iterations,
+      tokens: outcome.tokens, error: outcome.error,
+    };
   }
   function complete(state, content) {
     model(state, content);
     return finishTurn(state, content);
   }
   function checkpoint(state, description = null) {
-    const row = { id: uid('cp'), session_id: state.row.id, seq: lastSeq(state), description, created_at: now() };
+    const operation_id = state.turn?.operation_id
+      ?? [...state.events].reverse().map((event) => event.payload?.operation_id).find(Boolean);
+    const row = { id: uid('cp'), session_id: state.row.id, seq: lastSeq(state), description, created_at: now(),
+      ...(operation_id ? { operation_id } : {}) };
     state.checkpoints.push(row);
-    publish(state, 'checkpoint_created', row);
+    publish(state, 'checkpoint_created', row, lastSeq(state), operation_id);
     return row;
   }
   function requestChange(state, text) {
@@ -286,7 +209,7 @@ export function createDemoService({ snapshot, save } = {}) {
       decision: null, decided_by: null };
     state.approvals.push(approval);
     const outcome = setOutcome(state, 'waiting_approval', null, id);
-    publish(state, 'approval_required', approval);
+    publish(state, 'approval_required', { ...approval, operation_id: state.turn.operation_id });
     return outcome;
   }
   function recordDecision(state, approvalId, decision) {
@@ -358,15 +281,16 @@ export function createDemoService({ snapshot, save } = {}) {
   function seed() {
     const first = addSession('工作区巡检', uid('session'));
     begin(first, '梳理一下工作区，看看有哪些待办。');
+    const operation_id = first.turn.operation_id;
     complete(first, '示例工作区已整理：可以查看子代理摘要、检查点和审计记录。\n试试发送一条消息，或模拟更新便笺来体验审批。');
     checkpoint(first, '巡检完成 · 初始检查点');
-    const review = { id: uid('run'), parent_session_id: first.row.id, parent_call_id: uid('call'),
+    const review = { id: uid('run'), operation_id, parent_session_id: first.row.id, parent_call_id: uid('call'),
       prompt: '整理示例工作区的目录摘要。', allowed_tools: ['demo_review'], max_iterations: 8, depth: 1, context: {} };
-    publish(first, 'subagent_started', { run_id: review.id });
+    publish(first, 'subagent_started', { run_id: review.id, operation_id }, lastSeq(first), operation_id);
     audit(first, 'subagent_started', { run_id: review.id });
     const result = { run_id: review.id, status: 'success', summary: '已汇总示例目录，未修改文件。', tokens: 156, steps: 3, detail: null };
     first.subagents.push({ task: review, result });
-    publish(first, 'subagent_finished', result);
+    publish(first, 'subagent_finished', { ...result, operation_id }, lastSeq(first), operation_id);
     audit(first, 'subagent_finished', { run_id: review.id, status: result.status });
     const pending = addSession('便笺更新', uid('session'));
     checkpoint(pending, '更新便笺前');

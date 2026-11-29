@@ -110,7 +110,10 @@ export function projectOperations(snapshot = {}, { descending = true } = {}) {
         payload.prompt ?? run, eventTime(event), run);
       eventRows.push({ event, row: current, index });
     } else if (publicEvents) {
-      const run = asString(event.run_id ?? payload.run_id) ?? `event:${asString(event.seq ?? index)}`;
+      // Public Web events may omit a shared run id but still carry the
+      // operation id.  Prefer that id so tool events and the terminal
+      // agent_end event become one projected operation.
+      const run = keyOf(event) ?? asString(event.run_id ?? payload.run_id) ?? `event:${asString(event.seq ?? index)}`;
       current = ensure(event, 'turn', 'running', event.name ?? kind, eventTime(event), run);
       eventRows.push({ event, row: current, index });
     } else if (!current && (hasDemoTurns || publicEvents)) startTurn(event, index, `turn:${index}`, event.name ?? kind);
