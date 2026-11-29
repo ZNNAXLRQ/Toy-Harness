@@ -138,3 +138,5 @@ dialog[data-variant="approval"] .dialog-actions { margin-top: 36px; }
   .record-table td[data-label]::before { content: attr(data-label); display: block; color: var(--muted); font-size: 11px; }
 }
 .tools-table thead th:nth-child(2) { width: 34%; } .tools-table thead th:last-child { width: 22%; }
+.tool-toggle { display: inline-flex; align-items: center; gap: 6px; }
+.tool-toggle input { width: 18px; height: 18px; accent-color: var(--primary); }

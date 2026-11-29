@@ -122,7 +122,9 @@ test('browser: offline Web runs, current-turn events, live directory and isolate
   const directory = await evaluate(`[...document.querySelectorAll('#tool-list tr')].map(row => [
     row.cells[0].textContent, row.cells[2].textContent
   ])`);
-  assert.deepEqual(directory, expected.map(({ schema, enabled }) => [schema.function.name, enabled ? '已启用 · 只读' : '未启用']));
+  assert.deepEqual(directory, [...expected].sort((a, b) => a.schema.function.name.localeCompare(b.schema.function.name))
+    .map(({ schema, enabled, selectable }) => [schema.function.name,
+      selectable ? (enabled ? '已启用 · 只读' : '未启用') : '受限 · 不可用']));
   assert.ok(requests.some(({ url }) => url === `${origin}/api/tools`));
   for (const page of ['approvals', 'sessions', 'checkpoints', 'subagents', 'audit', 'context']) {
     await navigate(`/html/${page}.html?mode=web`);
