@@ -277,8 +277,23 @@ function initChat() {
     const turn = { id: stableTurnId(), prompt, response: '', events: [], created_at: Date.now() };
     session.turns.push(turn); session.updated_at = Date.now(); saveSessionHistory(sessions); renderHistory();
     input.value = '';
+    const streamEvents = [];
+    let streamResult;
     try {
-      const { result, events: rows, error } = await service.run(prompt, requestTools());
+      await service.runStream(prompt, {
+        onEvent: (event) => {
+          streamEvents.push(event);
+          currentOperations = projectOperations({ session: { id: event.run_id }, events: streamEvents });
+          renderOperations(currentOperations);
+        },
+        onResult: (result, rows) => {
+          streamResult = result;
+          if (Array.isArray(rows) && rows.length) streamEvents.splice(0, streamEvents.length, ...rows);
+        },
+      }, requestTools());
+      const result = streamResult;
+      const rows = streamEvents;
+      const error = result.error ? (result.error === 'tool_denied' ? '工具被服务端拒绝，本轮已结束。' : 'Agent 未能完成本轮。') : null;
       currentOperations = projectOperations({ session: { id: result.run_id }, events: rows });
       renderOperations(currentOperations);
       eventNote('本轮事件已归入对应操作。');
@@ -291,13 +306,20 @@ function initChat() {
       if (ownerId === currentSessionId) renderHistory();
       announced(result.success ? '已收到本轮答复和事件。' : '本轮失败，已显示服务端返回的事件。');
     } catch (cause) {
-      currentOperations = [];
-      renderOperations(currentOperations);
+      turn.events = streamEvents;
+      if (streamEvents.length) {
+        currentOperations = projectOperations({ session: { id: streamEvents[0].run_id }, events: streamEvents });
+        renderOperations(currentOperations);
+        eventNote('本轮连接中断；已保留收到的事件。');
+      } else {
+        currentOperations = [];
+        renderOperations(currentOperations);
+        eventNote('未收到本轮事件；未收到本轮操作。');
+      }
       turn.response = cause.message;
       saveSessionHistory(sessions);
       if (ownerId === currentSessionId) renderHistory();
       report(cause.message);
-      eventNote('未收到本轮事件；未收到本轮操作。');
       announced('未收到本轮结果。');
     } finally {
       busy = send.disabled = input.readOnly = false;
