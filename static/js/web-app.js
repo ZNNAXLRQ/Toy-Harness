@@ -97,14 +97,22 @@ function initChat() {
   const send = $('send');
   const messages = $('chat-stream');
   const events = $('event-stream');
+  const conversationSearch = $('conversation-search');
+  const conversationResults = $('conversation-results');
   input.removeAttribute('maxlength'); // The API limits Unicode code points, not UTF-16 units.
   input.placeholder = '输入单轮问题…';
   messages.setAttribute('aria-label', '当前页面的聊天记录');
   events.setAttribute('aria-label', '本轮事件摘要');
-  const renderHistory = () => messages.replaceChildren(...(session.turns.length ? session.turns.flatMap((turn) => [
-    el('article', { class: 'message', id: `turn-${session.id}-${turn.id}` }, el('strong', {}, '你'), el('p', { class: 'message-text' }, turn.prompt)),
-    turn.response ? el('article', { class: 'message update' }, el('strong', {}, 'Harness'), el('p', { class: 'message-text' }, turn.response)) : null,
-  ].filter(Boolean)) : [el('p', { class: 'empty' }, '还没有发送问题。')]));
+  const renderHistory = () => {
+    const query = conversationSearch?.value.trim().toLocaleLowerCase() ?? '';
+    const turns = session.turns.filter((turn) => !query || `${turn.prompt} ${turn.response}`.toLocaleLowerCase().includes(query));
+    if (conversationResults) conversationResults.textContent = query ? `${turns.length} 个匹配轮次` : '';
+    messages.replaceChildren(...(turns.length ? turns.flatMap((turn) => [
+      el('article', { class: 'message', id: `turn-${session.id}-${turn.id}` }, el('strong', {}, '你'), el('p', { class: 'message-text' }, turn.prompt)),
+      turn.response ? el('article', { class: 'message update' }, el('strong', {}, 'Harness'), el('p', { class: 'message-text' }, turn.response)) : null,
+    ].filter(Boolean)) : [el('p', { class: 'empty' }, query ? '没有匹配轮次。' : '还没有发送问题。')]));
+  };
+  conversationSearch?.addEventListener('input', renderHistory);
   renderHistory();
   const messageQuery = new URLSearchParams(location.search).get('message');
   if (messageQuery) queueMicrotask(() => document.getElementById(messageQuery)?.scrollIntoView({ block: 'center' }));
