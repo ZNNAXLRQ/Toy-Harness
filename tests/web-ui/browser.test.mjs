@@ -438,7 +438,11 @@ test('browser: workspace history, task ownership, settings keyboard, responsive 
   await key('End', 'End', 35);
   await key('Tab', 'Tab', 9);
   assert.equal(await main.evaluate('document.activeElement.id'), 'runtime-panel');
+  await main.go('index');
+  await main.chat(selected);
   await main.go('sessions');
+  assert.equal(await main.evaluate('new URLSearchParams(location.search).get("session")'), selected);
+  assert.equal(await main.evaluate(`document.querySelector('#session-summary').textContent.includes(${JSON.stringify(selected)})`), true);
   assert.equal(await main.evaluate('document.querySelectorAll("#session-detail-content .detail-card").length'), 3);
   assert.match(await main.text('#session-detail-content'), /便笺更新/);
   assert.doesNotMatch(await main.text('#session-detail-content'), /中断恢复示例/);
@@ -550,7 +554,8 @@ test('browser: workspace history, task ownership, settings keyboard, responsive 
     await main.evaluate(`document.querySelector('#message').value = '裁剪测试 ${i}'; document.querySelector('#send').click()`);
     await main.waitText('#chat-stream', `收到这条演示消息：\n裁剪测试 ${i}`);
   }
-  await main.open('sessions');
+  await main.go('sessions');
+  assert.equal(await main.evaluate('new URLSearchParams(location.search).get("session")'), selected);
   await main.evaluate('document.querySelector("#context").scrollIntoView()');
   const summary = await main.evaluate(`Object.fromEntries([...document.querySelectorAll('#context-summary dt')]
     .map(dt => [dt.textContent, dt.nextElementSibling.textContent]))`);
@@ -558,7 +563,8 @@ test('browser: workspace history, task ownership, settings keyboard, responsive 
   const tail = JSON.parse(await main.text('#context-messages'));
   assert.equal(tail.length, 7);
   assert.ok(!tail.some((message) => message.role === 'tool' || message.tool_calls));
-  await main.open('sessions');
+  await main.go('sessions');
+  assert.equal(await main.evaluate('new URLSearchParams(location.search).get("session")'), selected);
   await main.evaluate('document.querySelector("#checkpoint-rollback").scrollIntoView()');
   await main.evaluate('window.beforeReload = true');
   await main.run('Page.reload');
@@ -566,9 +572,10 @@ test('browser: workspace history, task ownership, settings keyboard, responsive 
   await main.waitText('#rollback-result', '最近一次回滚');
   assert.match(await main.text('#note'), /初始版本/);
 
-  await main.evaluate(`document.querySelector('#session-select').selectedIndex = 0;
-    document.querySelector('#session-select').dispatchEvent(new Event('change'));`);
-  await until(async () => await main.selected() === first && await main.evaluate('document.querySelector("#page").getAttribute("aria-busy") === "false"'), 'first checkpoint session');
+  await main.go('index');
+  await main.chat(first);
+  await main.go('sessions');
+  assert.equal(await main.evaluate('new URLSearchParams(location.search).get("session")'), first);
   await filter('#checkpoint-scope', 'current', 'change');
   await main.waitText('#checkpoint-list', '巡检完成 · 初始检查点');
   assert.doesNotMatch(await main.text('#checkpoint-list'), /更新便笺前/);
