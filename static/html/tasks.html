@@ -15,13 +15,13 @@
   <main id="main" tabindex="-1">
     <header class="masthead">
       <div><h1 id="page-title" tabindex="-1">操作队列</h1><p>统一查看事件、审批、进度和子代理状态。</p></div>
-      <div class="header-tools"><label class="workspace" for="session-select"><span class="sr-only">当前会话</span><select id="session-select" disabled><option>加载中…</option></select></label><span class="badge mode">示例模式</span><span class="avatar" aria-hidden="true">U</span></div>
+      <div class="header-tools"><label class="workspace" for="session-select"><span class="sr-only">当前会话</span><select id="session-select" disabled><option>加载中…</option></select></label><span class="badge mode">Web 模式</span><span class="avatar" aria-hidden="true">U</span></div>
     </header>
     <div class="content">
       <div id="error" class="notice error" role="alert" hidden></div>
-      <p id="storage-warning" class="notice error" role="alert" hidden>无法读取或保存标签页状态；此时换页或刷新可能丢失演示进度。</p>
+      <p id="storage-warning" class="notice error" role="alert" hidden>无法读取或保存标签页状态；此时换页或刷新可能丢失当前页面进度。</p>
       <div id="status" class="sr-only" role="status"></div>
-      <p id="loading" class="empty">正在加载本地演示…</p>
+      <p id="loading" class="empty">正在加载 Web 页面…</p>
       <button type="button" id="retry" hidden>重试</button>
       <div id="page" data-page="tasks" aria-busy="true" hidden>
         <section class="card panel" aria-labelledby="queue-title">
@@ -35,9 +35,9 @@
           <div id="operation-list" class="stack" aria-live="polite"></div>
         </section>
       </div>
-      <noscript><p class="notice error">此演示需要启用 JavaScript。</p></noscript>
+      <noscript><p class="notice error">此 Web 页面需要启用 JavaScript。</p></noscript>
     </div>
-    <footer>本地演示 · 不连接后端</footer>
+    <footer>本机 Web · 通过同源服务运行</footer>
   </main>
 </body>
 </html>

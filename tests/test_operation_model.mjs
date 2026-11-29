@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { operationLink, projectOperations, resolveOperationTarget } from '../static/js/operation-model.js';
-import { createDemoService } from '../static/js/demo-service.js';
+import { createWebFixtureService } from '../static/js/web-fixtures.js';
 
 async function sessionByTitle(service, title) {
   const row = (await service.listSessions()).find((session) => session.title === title);
@@ -86,7 +86,7 @@ test('accepts malformed or empty snapshots without mutating them', () => {
 });
 
 test('keeps completed demo turns, independent checkpoints, and orphan subagents separate', async () => {
-  const service = createDemoService();
+  const service = createWebFixtureService();
   const snapshot = await service.getSession(await sessionByTitle(service, '工作区巡检'));
   const rows = projectOperations(snapshot, { descending: false });
   const turn = rows.find((row) => row.kind === 'turn' && row.status === 'completed');
@@ -103,7 +103,7 @@ test('keeps completed demo turns, independent checkpoints, and orphan subagents 
 });
 
 test('keeps approval metadata separate from completed execution and honors terminal event order', async () => {
-  const service = createDemoService();
+  const service = createWebFixtureService();
   const id = await waitingApprovalSession(service);
   const initial = await service.getSession(id);
   const approval = initial.approvals.find(({ decision }) => decision == null);
@@ -128,7 +128,7 @@ test('keeps approval metadata separate from completed execution and honors termi
 });
 
 test('keeps calls and approvals in their own completed demo turns across a second round', async () => {
-  const service = createDemoService();
+  const service = createWebFixtureService();
   const id = await waitingApprovalSession(service);
   const initial = await service.getSession(id);
   const firstApproval = initial.approvals.find(({ decision }) => decision == null);
@@ -148,7 +148,7 @@ test('keeps calls and approvals in their own completed demo turns across a secon
 });
 
 test('projects completed-demo rollbacks as independently targetable operations', async () => {
-  const service = createDemoService();
+  const service = createWebFixtureService();
   const id = await waitingApprovalSession(service);
   const initial = await service.getSession(id);
   const approval = initial.approvals.find(({ decision }) => decision == null);
@@ -176,7 +176,7 @@ test('projects completed-demo rollbacks as independently targetable operations',
 });
 
 test('keeps checkpoints and repeated rollbacks independently targetable in a blank session', async () => {
-  const service = createDemoService();
+  const service = createWebFixtureService();
   const session = await service.createSession('blank');
   const checkpoint = await service.createCheckpoint(session.id, 'blank checkpoint');
   await service.rollback(session.id, checkpoint.id);
@@ -196,7 +196,7 @@ test('keeps checkpoints and repeated rollbacks independently targetable in a bla
 });
 
 test('does not let a checkpoint steal a waiting approval turn', async () => {
-  const service = createDemoService();
+  const service = createWebFixtureService();
   const id = await waitingApprovalSession(service);
   const initial = await service.getSession(id);
   const approval = initial.approvals.find(({ decision }) => decision == null);
