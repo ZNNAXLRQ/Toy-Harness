@@ -194,9 +194,12 @@ export function createDemoService({ snapshot, save } = {}) {
     return finishTurn(state, content);
   }
   function checkpoint(state, description = null) {
-    const row = { id: uid('cp'), session_id: state.row.id, seq: lastSeq(state), description, created_at: now() };
+    const operation_id = state.turn?.operation_id
+      ?? [...state.events].reverse().map((event) => event.payload?.operation_id).find(Boolean);
+    const row = { id: uid('cp'), session_id: state.row.id, seq: lastSeq(state), description, created_at: now(),
+      ...(operation_id ? { operation_id } : {}) };
     state.checkpoints.push(row);
-    publish(state, 'checkpoint_created', row);
+    publish(state, 'checkpoint_created', row, lastSeq(state), operation_id);
     return row;
   }
   function requestChange(state, text) {

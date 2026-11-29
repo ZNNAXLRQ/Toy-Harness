@@ -72,8 +72,9 @@ function initChat() {
   $('chat-session').textContent = '单轮请求 · 仅发送当前问题';
   $('operations-title').textContent = '本轮操作';
   document.querySelector('.event-panel > hr')?.setAttribute('hidden', '');
-  $('events-title')?.closest('.section-head')?.setAttribute('hidden', '');
-  $('event-stream')?.setAttribute('hidden', '');
+  $('events-title')?.closest('.section-head')?.remove();
+  $('event-stream')?.remove();
+  document.querySelector('.event-panel > hr')?.remove();
   $('write').remove();
   const input = $('message');
   const send = $('send');

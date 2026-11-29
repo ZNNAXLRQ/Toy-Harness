@@ -134,7 +134,7 @@ function chat(s, ui) {
   const renderOperations = () => {
     const term = operationInput?.value.trim().toLowerCase() ?? '';
     const rows = (s.operations ?? []).filter((operation) =>
-      `${operation.label ?? ''} ${operation.kind ?? ''} ${operation.status ?? ''} ${operation.approval?.decision ?? 'pending'} ${operation.progress ?? ''} ${operation.subagent?.result?.status ?? operation.subagent?.status ?? ''}`.toLowerCase().includes(term));
+        `${operation.label ?? ''} ${operation.kind ?? ''} ${operation.status ?? ''} ${operation.approval_status ?? 'none'} ${operation.progress ?? ''} ${operation.subagent_summary?.status ?? ''} ${operation.subagent_summary?.summary ?? ''}`.toLowerCase().includes(term));
     if (operationResults) operationResults.textContent = term ? `${rows.length} 个匹配操作` : `${rows.length} 个操作`;
     const operationRows = rows.map((operation) => el('article', {
       class: 'operation-item stack', 'data-operation-id': operation.id,
@@ -144,9 +144,9 @@ function chat(s, ui) {
         el('span', {}, `事件：${operation.events?.length ?? 0}`),
         el('span', {}, `审批：${operation.approval_status ?? '无'}`),
         el('span', {}, `进度：${operation.progress ?? '—'}`),
-        el('span', {}, `子代理：${operation.subagent?.result?.status ?? operation.subagent?.status ?? '无'}`)),
+        el('span', {}, `子代理：${operation.subagent_summary?.status ?? '无'}`)),
       operation.events?.length && disclose('实际事件', operation.events.map(({ type, created_at, payload }) => ({ type, created_at, payload }))),
-      operation.subagent && disclose('子代理摘要', operation.subagent.result ?? operation.subagent),
+      operation.subagent_summary && disclose('子代理摘要', operation.subagent_summary),
       el('p', { class: 'meta' }, '取消：服务未提供 · 自动回滚：服务未提供')));
     list('operation-stream', operationRows, '当前会话没有操作记录。');
   };
