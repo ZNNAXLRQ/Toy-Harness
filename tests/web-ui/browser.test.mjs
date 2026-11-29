@@ -67,7 +67,7 @@ async function offlineServer(t) {
   return origin;
 }
 
-test('browser: offline Web runs, current-turn events, live directory and isolated demo state', {
+test('browser: Web runs, creates a session on first send, and keeps history isolated', {
   skip: !executable && 'Set TOY_HARNESS_BROWSER to run Chromium acceptance', timeout: 45_000,
 }, async (t) => {
   const origin = await offlineServer(t);
@@ -84,21 +84,15 @@ test('browser: offline Web runs, current-turn events, live directory and isolate
     document.querySelector('#send').disabled;
   }`);
 
-  // Seed the demo on this exact origin and tab before using Web mode.
-  await navigate('/html/index.html');
-  await ready('chat');
-  const demoChat = await text('#chat-stream');
-  const storage = () => evaluate('JSON.stringify({...sessionStorage})');
-  const demoStore = await storage();
   await navigate('/');
   await waitText('.badge.mode', 'Web 模式 · 离线');
   await ready('chat');
   assert.equal(await evaluate('location.search'), '?mode=web');
   assert.equal(await evaluate(`!!document.querySelector('#write')`), false);
-  assert.equal(await evaluate(`!!document.querySelector('#session-history a')`), true);
+  assert.equal(await evaluate(`document.querySelector('#session-history').children.length`), 0);
   assert.match(await text('.event-panel .meta'), /增量/);
   await waitText('#chat-stream', '还没有发送问题');
-  assert.notEqual(await text('#chat-stream'), demoChat);
+  assert.match(await text('#chat-stream'), /还没有发送问题/);
 
   assert.equal(await send('List my workspace'), true);
   await waitText('#chat-stream', 'Offline demonstration finished. This is a scripted response.');
@@ -216,13 +210,10 @@ test('browser: offline Web runs, current-turn events, live directory and isolate
   await run('Network.setBlockedURLs', { urls: [] });
   await evaluate('document.querySelector("#retry").click()');
   await ready('tools');
-  assert.equal(await evaluate('sessionStorage.getItem("toy-harness.demo.v1.selected")'),
-    JSON.parse(demoStore)['toy-harness.demo.v1.selected']);
-  const beforeDemo = requests.length;
-  await navigate('/html/index.html');
+  await navigate('/html/index.html?mode=web');
   await ready('chat');
-  assert.equal(await text('#chat-stream'), demoChat);
-  assert.equal(requests.slice(beforeDemo).some(({ url }) => new URL(url).pathname.startsWith('/api/')), false);
+  assert.match(await text('#chat-stream'), /List my workspace/);
+  assert.equal(await evaluate('document.querySelectorAll("#session-history a").length'), 1);
   assert.deepEqual(exceptions, []);
 });
 

@@ -193,7 +193,6 @@ function initChat() {
   $('chat-session').textContent = session ? `会话 · ${session.title}` : '尚未创建会话';
   $('operations-title').textContent = '本轮操作';
   document.querySelector('.event-panel .meta').textContent = '运行中增量显示事件，按操作归并';
-  $('write').remove();
   const input = $('message');
   const send = $('send');
   const messages = $('chat-stream');
