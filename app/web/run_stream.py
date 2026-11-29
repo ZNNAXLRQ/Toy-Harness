@@ -4,10 +4,12 @@ from threading import Thread
 
 from app.common.event.runtime import MemoryEventSink
 from app.core.agent import Agent
+from app.web.runtime import ProviderUnavailable
 
 
-def stream_runtime(runtime, prompt):
+def stream_runtime(runtime, prompt, tools=None):
     """Yield redacted SSE frames while preserving the normal run JSON result contract."""
+    tools = runtime.tools if tools is None else tools
     queue = Queue()
     sink = MemoryEventSink()
 
@@ -15,7 +17,7 @@ def stream_runtime(runtime, prompt):
 
     def publish(event):
         original_publish(event)
-        queue.put({"type": "event", "event": runtime.public_events([event], runtime.tools.registry.definitions)[0]})
+        queue.put({"type": "event", "event": runtime.public_events([event], tools.enabled)[0]})
 
     sink.publish = publish
     result_box = {}
@@ -25,7 +27,7 @@ def stream_runtime(runtime, prompt):
             with runtime.configured_provider_context() as provider:
                 if callable(provider):
                     provider = provider()
-                result_box["result"] = Agent(provider, runtime.tools, runtime.WEB_PROMPT, sink).run_agent(prompt)
+                result_box["result"] = Agent(provider, tools, runtime.WEB_PROMPT, sink).run_agent(prompt)
         except Exception as error:
             result_box["error"] = error
         finally:
@@ -36,9 +38,12 @@ def stream_runtime(runtime, prompt):
         item = queue.get()
         if item is None:
             if "error" in result_box:
-                raise result_box["error"]
+                error = result_box["error"]
+                code = "provider_unavailable" if isinstance(error, ProviderUnavailable) else "internal_error"
+                yield "data: " + json.dumps({"type": "error", "error": code}, ensure_ascii=False) + "\n\n"
+                return
             result = result_box["result"]
-            events = runtime.public_events(sink.events, runtime.tools.registry.definitions)
+            events = runtime.public_events(sink.events, tools.enabled)
             public_result = {
                 "run_id": result["run_id"], "success": result["success"],
                 "response": runtime.public_text(result["response"]) if result["success"] else "",

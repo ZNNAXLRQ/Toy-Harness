@@ -109,8 +109,8 @@ test('browser: offline Web runs, current-turn events, live directory and isolate
     (await text('#event-stream')).includes('agent_end'), 'new run events');
   const posts = requests.filter(({ method }) => method === 'POST');
   assert.deepEqual(posts.map(({ url, postData }) => [url, JSON.parse(postData)]), [
-    [`${origin}/api/runs`, { prompt: 'List my workspace' }],
-    [`${origin}/api/runs`, { prompt: 'Second independent question' }],
+    [`${origin}/api/runs/stream`, { prompt: 'List my workspace' }],
+    [`${origin}/api/runs/stream`, { prompt: 'Second independent question' }],
   ]);
   assert.match(await text('#chat-stream'), /List my workspace/);
   await run('Page.reload');
@@ -122,7 +122,8 @@ test('browser: offline Web runs, current-turn events, live directory and isolate
   const directory = await evaluate(`[...document.querySelectorAll('#tool-list tr')].map(row => [
     row.cells[0].textContent, row.cells[2].textContent
   ])`);
-  assert.deepEqual(directory, expected.map(({ schema, enabled }) => [schema.function.name, enabled ? '已启用 · 只读' : '未启用']));
+  assert.deepEqual(directory, expected.map(({ schema, enabled }) => [schema.function.name, enabled ? '已启用 · 只读' : '未启用'])
+    .sort(([a], [b]) => a.localeCompare(b)));
   assert.ok(requests.some(({ url }) => url === `${origin}/api/tools`));
   for (const page of ['approvals', 'sessions', 'checkpoints', 'subagents', 'audit', 'context']) {
     await navigate(`/html/${page}.html?mode=web`);

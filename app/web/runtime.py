@@ -26,17 +26,29 @@ def public_text(text):
     return redact(text).encode("utf-8", errors="replace").decode("utf-8")
 
 
+class ToolSelectionError(ValueError):
+    pass
+
+
 class ReadOnlyTools:
-    def __init__(self, workspace):
+    def __init__(self, workspace, enabled=None):
         self.registry = create_builtin_registry(workspace, approval=DenyApproval())
+        available = set(READ_TOOLS)
+        if enabled is None:
+            self.enabled = available
+        else:
+            selected = set(enabled)
+            if len(selected) != len(enabled) or not selected <= available:
+                raise ToolSelectionError("Invalid Web tool selection")
+            self.enabled = selected
 
     @property
     def schemas(self):
-        return [schema for schema in self.registry.schemas if schema["function"]["name"] in READ_TOOLS]
+        return [schema for schema in self.registry.schemas if schema["function"]["name"] in self.enabled]
 
     def execute(self, call_id, name, arguments):
         # Do not dispatch any non-read operation, even if the registry gains new tools.
-        if name not in READ_TOOLS:
+        if name not in self.enabled:
             return ToolResult("denied", "Tool is not available in read-only Web mode.", False)
         try:
             result = self.registry.execute(call_id, name, arguments)
@@ -99,6 +111,7 @@ class Runtime:
     def __init__(self, workspace, offline=False, fake_provider_factory: Callable[[], LLMProvider] | None = None):
         if fake_provider_factory is not None and not offline:
             raise ValueError("A fake provider factory requires offline mode")
+        self.workspace = workspace
         self.tools = ReadOnlyTools(workspace)
         self.offline = offline
         self.fake_provider_factory = fake_provider_factory or offline_provider
@@ -117,6 +130,9 @@ class Runtime:
         return [{"schema": schema, "enabled": schema["function"]["name"] in READ_TOOLS}
                 for schema in self.tools.registry.schemas]
 
+    def tools_for(self, selected):
+        return ReadOnlyTools(self.workspace, selected)
+
     @staticmethod
     def public_text(text):
         return public_text(text)
@@ -130,14 +146,15 @@ class Runtime:
         """Return the stable response for read models not wired to Web yet."""
         return 501, {"error": NOT_CONNECTED, "capability": capability}
 
-    def run(self, prompt):
+    def run(self, prompt, selected_tools=None):
+        tools = self.tools_for(selected_tools)
         sink = MemoryEventSink()
         if self.offline:
-            result = Agent(self.fake_provider_factory(), self.tools, WEB_PROMPT, sink).run_agent(prompt)
+            result = Agent(self.fake_provider_factory(), tools, WEB_PROMPT, sink).run_agent(prompt)
         else:
             with configured_provider() as provider:
-                result = Agent(provider, self.tools, WEB_PROMPT, sink).run_agent(prompt)
-        events = public_events(sink.events, self.tools.registry.definitions)
+                result = Agent(provider, tools, WEB_PROMPT, sink).run_agent(prompt)
+        events = public_events(sink.events, tools.enabled)
         status, error = 200, None
         if not result["success"]:
             if any(event.get("approved") is False for event in events):

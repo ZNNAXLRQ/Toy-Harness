@@ -30,8 +30,9 @@ function report(message = '') {
 function announced(message) { $('status').textContent = message; }
 
 function sortToolsByName(tools) {
-  // The API directory order is authoritative; stable sort preserves registration order.
-  return tools.map((tool, index) => ({ tool, index })).sort((a, b) => a.index - b.index).map(({ tool }) => tool);
+  return tools.map((tool, index) => ({ tool, index }))
+    .sort((a, b) => a.tool.schema.function.name.localeCompare(b.tool.schema.function.name) || a.index - b.index)
+    .map(({ tool }) => tool);
 }
 
 function initChrome() {
@@ -69,7 +70,7 @@ function initChat() {
   intro.textContent = '每次请求独立，模型不会收到前几轮。聊天只保留在当前页面；刷新、离开页面或关闭标签页都不可恢复。';
   $('chat-session').textContent = '单轮请求 · 仅发送当前问题';
   $('events-title').textContent = '本轮事件';
-  document.querySelector('.event-panel .meta').textContent = '随结果返回 · 非实时推送';
+  document.querySelector('.event-panel .meta').textContent = '增量事件 · 终帧完成本轮';
   $('event-filter').closest('label').hidden = true;
   $('write').remove();
   const input = $('message');
@@ -90,6 +91,20 @@ function initChat() {
       renderMarkdown(text)));
     messages.scrollTop = messages.scrollHeight;
   };
+  const eventRows = new Map();
+  const renderEvents = (rows) => {
+    for (const row of rows) {
+      if (Number.isInteger(row?.seq)) eventRows.set(row.seq, row);
+    }
+    const finalRows = [...eventRows.values()].sort((a, b) => a.seq - b.seq);
+    events.replaceChildren(el('p', { class: 'meta' }, finalRows[0]?.run_id ? `运行 ID：${finalRows[0].run_id}` : '本轮事件'),
+      ...(finalRows.length ? finalRows.map(({ seq, kind, name, status, approved, success }) =>
+        el('article', { class: 'event', 'data-event': kind }, el('h3', {}, `#${seq} ${kind}`),
+          el('p', { class: 'meta' }, [name, status, typeof approved === 'boolean' && `策略允许：${approved ? '是' : '否'}`,
+            typeof success === 'boolean' && `成功：${success ? '是' : '否'}`].filter(Boolean).join(' · ')))) :
+        [el('p', { class: 'empty' }, '本轮没有返回事件。')]));
+    events.scrollTop = 0;
+  };
   let busy = false;
   bindChatInput(input, $('composer'));
   $('composer').onsubmit = async (event) => {
@@ -109,26 +124,34 @@ function initChat() {
     emptyChat.remove();
     addMessage('你', prompt);
     input.value = '';
+    eventRows.clear();
     try {
-      const { result, events: finalRows, error } = await service.run(prompt);
+      let terminal;
+      await service.runStream(prompt, {
+        onEvent: (eventRow) => {
+          renderEvents([eventRow]);
+          announced('正在接收本轮事件。');
+        },
+        onResult: (result, finalRows) => {
+          terminal = { result, finalRows };
+          renderEvents(finalRows);
+        },
+      });
+      if (!terminal) throw new Error('增量连接中断；未收到本轮终帧，本轮未自动重试。');
+      const { result, finalRows } = terminal;
       if (result.success) addMessage('Harness', result.response || '（本轮无文本答复）');
       else {
-        addMessage('未完成', error);
-        report(error);
+        const message = result.error || 'Agent 未能完成本轮。';
+        addMessage('未完成', message);
+        report(message);
       }
-      events.replaceChildren(el('p', { class: 'meta' }, `运行 ID：${result.run_id}`),
-        ...(finalRows.length ? finalRows.map(({ seq, kind, name, status, approved, success }) =>
-          el('article', { class: 'event', 'data-event': kind }, el('h3', {}, `#${seq} ${kind}`),
-            el('p', { class: 'meta' }, [name, status, typeof approved === 'boolean' && `策略允许：${approved ? '是' : '否'}`,
-              typeof success === 'boolean' && `成功：${success ? '是' : '否'}`].filter(Boolean).join(' · ')))) :
-          [el('p', { class: 'empty' }, '本轮没有返回事件。')]));
-      events.scrollTop = 0;
+      renderEvents(finalRows);
       announced(result.success ? '已收到本轮答复和事件。' : '本轮失败，已显示服务端返回的事件。');
     } catch (cause) {
       report(cause.message);
       addMessage('未收到结果', cause.message);
-      eventNote('未收到本轮事件。');
-      announced('未收到本轮结果。');
+      if (!eventRows.size) eventNote('未收到本轮事件。');
+      announced('本轮连接中断，未自动重试。');
     } finally {
       busy = send.disabled = input.readOnly = false;
       send.textContent = '发送消息';

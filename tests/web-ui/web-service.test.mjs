@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createWebService } from '../../static/js/web-service.js';
+import { consumeRunStream } from '../../static/js/run-stream.js';
 
 test('Web adapter submits only the current prompt and retains events on a failed run', async () => {
   const events = [{ seq: 1, run_id: 'run-1', kind: 'tool_end' }];
@@ -29,4 +30,19 @@ test('Web adapter rejects unavailable, unknown and invalid API responses without
   await assert.rejects(incompatible.getRuntime(), /不支持/);
   const invalid = createWebService(async () => new Response('<html>'));
   await assert.rejects(invalid.listTools(), /无效的数据/);
+});
+
+test('stream consumer requires a terminal frame and releases the reader', async () => {
+  const events = [];
+  await assert.rejects(
+    consumeRunStream(new Response('data: {"type":"event","event":{"kind":"tool_start"}}\n\n'), {
+      onEvent: (event) => events.push(event),
+    }), /增量连接中断；本轮未自动重试/);
+  assert.deepEqual(events, [{ kind: 'tool_start' }]);
+
+  let result;
+  await consumeRunStream(new Response('data: {"type":"event","event":{"kind":"tool_start"}}\n\ndata: {"type":"result","result":{"run_id":"run-1","success":true,"response":"done"},"events":[]}\n\n'), {
+    onResult: (value) => { result = value; },
+  });
+  assert.equal(result.response, 'done');
 });
