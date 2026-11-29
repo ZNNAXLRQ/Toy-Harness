@@ -737,7 +737,9 @@ test('browser: workspace history, task ownership, settings keyboard, responsive 
   }
   assert.ok(await layout.evaluate('document.querySelector(".sidebar").scrollTop > 0'));
   await layoutKey('Enter', 13);
-  await layout.open('sessions');
+  await layout.run('Page.navigate', { url: `${origin}/html/sessions.html?session=${encodeURIComponent(last)}` });
+  await layout.ready('sessions');
+  await until(() => layout.evaluate(`document.querySelector('#session-summary').textContent.includes(${JSON.stringify(last)})`), 'selected session detail');
   assert.equal(await layout.selected(), last);
 
   await layout.evaluate('document.querySelector(".task-nav a:last-child").focus()');
@@ -751,8 +753,11 @@ test('browser: workspace history, task ownership, settings keyboard, responsive 
   await layoutKey('Tab', 9);
   await assertFocusedAndReachable('.new-link');
   await layoutKey('Enter', 13);
-  await layout.ready('sessions');
-  assert.equal(await layout.selected(), last);
+  await layout.ready('index');
+  const newlyCreated = await layout.selected();
+  assert.ok(newlyCreated);
+  assert.notEqual(newlyCreated, last);
+  assert.equal(await layout.evaluate('new URLSearchParams(location.search).get("session")'), newlyCreated);
   await layout.run('Page.navigate', { url: `${origin}/html/sessions.html` });
   await layout.ready('sessions');
   await until(() => layout.evaluate('document.querySelector("#session-detail-content").hidden'), 'short viewport session empty state');
