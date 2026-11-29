@@ -67,5 +67,14 @@ export function createWebService(fetcher = globalThis.fetch.bind(globalThis)) {
             Number.isInteger(event.seq) && typeof event.kind === 'string')) throw invalid();
       return { result, events, error };
     },
+    async runStream(prompt, handlers = {}) {
+      let response;
+      try { response = await fetcher('/api/runs/stream', {
+        method: 'POST', mode: 'same-origin', redirect: 'error', cache: 'no-store',
+        headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ prompt }),
+      }); } catch { throw new Error('增量连接中断；本轮未自动重试。'); }
+      const { consumeRunStream } = await import('./run-stream.js');
+      await consumeRunStream(response, handlers);
+    },
   };
 }

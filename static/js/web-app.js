@@ -1,6 +1,8 @@
 import { mountSidebar } from './sidebar.js';
 import { code, el, kv, table } from './views.js';
 import { createWebService } from './web-service.js';
+import { renderMarkdown } from './markdown.js';
+import { bindChatInput } from './chat-input.js';
 
 const $ = (id) => document.getElementById(id);
 const page = $('page');
@@ -28,11 +30,8 @@ function report(message = '') {
 function announced(message) { $('status').textContent = message; }
 
 function sortToolsByName(tools) {
-  return tools.map((tool, index) => ({ tool, index })).sort((a, b) => {
-    const left = a.tool.schema.function.name;
-    const right = b.tool.schema.function.name;
-    return left < right ? -1 : left > right ? 1 : a.index - b.index;
-  }).map(({ tool }) => tool);
+  // The API directory order is authoritative; stable sort preserves registration order.
+  return tools.map((tool, index) => ({ tool, index })).sort((a, b) => a.index - b.index).map(({ tool }) => tool);
 }
 
 function initChrome() {
@@ -88,10 +87,11 @@ function initChat() {
 
   const addMessage = (role, text) => {
     messages.append(el('article', { class: 'message' }, el('strong', {}, role),
-      el('p', { class: 'message-text' }, text)));
+      renderMarkdown(text)));
     messages.scrollTop = messages.scrollHeight;
   };
   let busy = false;
+  bindChatInput(input, $('composer'));
   $('composer').onsubmit = async (event) => {
     event.preventDefault();
     if (busy) return;
@@ -105,19 +105,19 @@ function initChat() {
     busy = send.disabled = input.readOnly = true;
     send.textContent = '等待结果…';
     announced('正在运行本轮。');
-    eventNote('正在运行；事件将在本轮结束后显示。');
+    eventNote('正在运行；事件将逐步到达。');
     emptyChat.remove();
     addMessage('你', prompt);
     input.value = '';
     try {
-      const { result, events: rows, error } = await service.run(prompt);
+      const { result, events: finalRows, error } = await service.run(prompt);
       if (result.success) addMessage('Harness', result.response || '（本轮无文本答复）');
       else {
         addMessage('未完成', error);
         report(error);
       }
       events.replaceChildren(el('p', { class: 'meta' }, `运行 ID：${result.run_id}`),
-        ...(rows.length ? rows.map(({ seq, kind, name, status, approved, success }) =>
+        ...(finalRows.length ? finalRows.map(({ seq, kind, name, status, approved, success }) =>
           el('article', { class: 'event', 'data-event': kind }, el('h3', {}, `#${seq} ${kind}`),
             el('p', { class: 'meta' }, [name, status, typeof approved === 'boolean' && `策略允许：${approved ? '是' : '否'}`,
               typeof success === 'boolean' && `成功：${success ? '是' : '否'}`].filter(Boolean).join(' · ')))) :
@@ -157,11 +157,28 @@ function initTools(tools) {
 }
 
 function initSettings(provider) {
-  const section = el('section', { class: 'card panel stack' }, el('h2', {}, 'Web 运行能力'),
-    kv([['Provider 模式', provider === 'offline' ? '离线 FakeProvider（脚本化回复）' : '服务端配置的 Provider'],
-      ['聊天', '单轮'], ['工具策略', '只读'], ['事件返回', '随结果返回'], ['会话恢复', '不支持']]),
-    el('p', { class: 'meta' }, '此页面不读取或修改模型配置，也不显示或接收密钥。'));
-  page.replaceChildren(section);
+  const tabs = [...page.querySelectorAll('[role="tab"]')];
+  const panels = tabs.map((tab) => document.getElementById(tab.getAttribute('aria-controls')));
+  const activate = (index, focus = false) => tabs.forEach((tab, i) => {
+    tab.setAttribute('aria-selected', String(i === index));
+    tab.tabIndex = i === index ? 0 : -1;
+    panels[i].hidden = i !== index;
+    if (focus && i === index) tab.focus();
+  });
+  tabs.forEach((tab, index) => {
+    tab.onclick = () => activate(index);
+    tab.onkeydown = (event) => {
+      const next = { ArrowLeft: (index + tabs.length - 1) % tabs.length, ArrowRight: (index + 1) % tabs.length,
+        Home: 0, End: tabs.length - 1 }[event.key];
+      if (next === undefined) return;
+      event.preventDefault();
+      activate(next, true);
+    };
+  });
+  const fill = (id, rows) => document.getElementById(id).replaceChildren(...kv(rows).childNodes);
+  fill('llm-config', [['Provider 模式', provider === 'offline' ? '离线 FakeProvider（脚本化回复）' : '服务端配置的 Provider'],
+    ['配置', '由服务端读取；Web 不显示密钥'], ['模型', '服务端默认模型']]);
+  fill('runtime-config', [['聊天', '单轮请求'], ['工具策略', '只读'], ['事件返回', '增量事件 + 最终 JSON'], ['会话恢复', '不支持']]);
 }
 
 let sidebar;

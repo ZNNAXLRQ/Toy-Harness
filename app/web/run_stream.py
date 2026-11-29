@@ -1,0 +1,51 @@
+import json
+from queue import Queue
+from threading import Thread
+
+from app.common.event.runtime import MemoryEventSink
+from app.core.agent import Agent
+
+
+def stream_runtime(runtime, prompt):
+    """Yield redacted SSE frames while preserving the normal run JSON result contract."""
+    queue = Queue()
+    sink = MemoryEventSink()
+
+    original_publish = sink.publish
+
+    def publish(event):
+        original_publish(event)
+        queue.put({"type": "event", "event": runtime.public_events([event], runtime.tools.registry.definitions)[0]})
+
+    sink.publish = publish
+    result_box = {}
+
+    def work():
+        try:
+            with runtime.configured_provider_context() as provider:
+                if callable(provider):
+                    provider = provider()
+                result_box["result"] = Agent(provider, runtime.tools, runtime.WEB_PROMPT, sink).run_agent(prompt)
+        except Exception as error:
+            result_box["error"] = error
+        finally:
+            queue.put(None)
+
+    Thread(target=work, daemon=True).start()
+    while True:
+        item = queue.get()
+        if item is None:
+            if "error" in result_box:
+                raise result_box["error"]
+            result = result_box["result"]
+            events = runtime.public_events(sink.events, runtime.tools.registry.definitions)
+            public_result = {
+                "run_id": result["run_id"], "success": result["success"],
+                "response": runtime.public_text(result["response"]) if result["success"] else "",
+                "tokens": result["tokens"], "tool_calls": result["tool_calls"],
+                "iterations": result["iterations"],
+                "error": None if result["success"] else ("tool_denied" if any(e.get("approved") is False for e in events) else "run_failed"),
+            }
+            yield "data: " + json.dumps({"type": "result", "result": public_result, "events": events}, ensure_ascii=False) + "\n\n"
+            return
+        yield "data: " + json.dumps(item, ensure_ascii=False) + "\n\n"

@@ -102,10 +102,28 @@ class Runtime:
         self.tools = ReadOnlyTools(workspace)
         self.offline = offline
         self.fake_provider_factory = fake_provider_factory or offline_provider
+        self.WEB_PROMPT = WEB_PROMPT
+
+    def configured_provider_context(self):
+        if self.offline:
+            factory = self.fake_provider_factory
+            class Offline:
+                def __enter__(_self): return factory
+                def __exit__(_self, *_args): return False
+            return Offline()
+        return configured_provider()
 
     def directory(self):
         return [{"schema": schema, "enabled": schema["function"]["name"] in READ_TOOLS}
                 for schema in self.tools.registry.schemas]
+
+    @staticmethod
+    def public_text(text):
+        return public_text(text)
+
+    @staticmethod
+    def public_events(events, registered_names):
+        return public_events(events, registered_names)
 
     @staticmethod
     def unavailable(capability):

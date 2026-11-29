@@ -3,11 +3,12 @@ from pathlib import Path
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse, RedirectResponse
+from fastapi.responses import JSONResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.web.runtime import ProviderUnavailable, Runtime
+from app.web.run_stream import stream_runtime
 
 STATIC = Path(__file__).resolve().parents[2] / "static"
 LOCAL_HOST = re.compile(r"(?:localhost|127\.0\.0\.1|\[::1\])(?::[0-9]{1,5})?", re.IGNORECASE)
@@ -41,7 +42,7 @@ def create_app(workspace, *, offline=False, fake_provider_factory=None):
             if ((origins and origins != [expected_origin])
                     or (fetch_sites and fetch_sites not in (["same-origin"], ["none"]))):
                 return reject(403, "cross_origin")
-            if request.method == "POST" and request.url.path == "/api/runs":
+            if request.method == "POST" and request.url.path in {"/api/runs", "/api/runs/stream"}:
                 if request.url.query:
                     return reject(422, "invalid_request")
                 types = request.headers.getlist("content-type")
@@ -105,6 +106,16 @@ def create_app(workspace, *, offline=False, fake_provider_factory=None):
         try:
             status, result = runtime.run(body.prompt)
             return JSONResponse(result, status_code=status)
+        except ProviderUnavailable:
+            return reject(503, "provider_unavailable")
+        except Exception:
+            return reject(500, "internal_error")
+
+    @app.post("/api/runs/stream")
+    def run_stream(body: RunRequest):
+        try:
+            return StreamingResponse(stream_runtime(runtime, body.prompt), media_type="text/event-stream",
+                                     headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
         except ProviderUnavailable:
             return reject(503, "provider_unavailable")
         except Exception:
