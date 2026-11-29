@@ -1,0 +1,200 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { operationLink, projectOperations, resolveOperationTarget } from '../static/js/operation-model.js';
+import { createDemoService } from '../static/js/demo-service.js';
+
+test('folds calls, approvals, events and child-agent summaries by stable operation key', () => {
+  const snapshot = { session: { id: 's-1' }, tool_calls: [{ id: 'call-1', tool_name: 'write', status: 'dispatched', created_at: 10 }],
+    approvals: [{ id: 'approval-1', call_id: 'call-1', tool_name: 'write', created_at: 11 }],
+    events: [{ type: 'tool_progress', operation_id: 'call-1', payload: { progress: 2 }, created_at: 12 }],
+    subagents: [{ task: { id: 'run-1', parent_call_id: 'call-1', prompt: 'inspect' }, result: { run_id: 'run-1', status: 'success', summary: 'done', steps: 3 }, created_at: 13 }] };
+  const [row] = projectOperations(snapshot);
+  assert.equal(row.id, 'call-1');
+  assert.equal(row.approval_status, 'pending');
+  assert.equal(row.execution_status, 'dispatched');
+  assert.equal(row.progress, 2);
+  assert.equal(row.subagent_summary.summary, 'done');
+  assert.equal(row.events.length, 1);
+});
+
+
+test('preserves expired/cancelled approval states and sorts newest first', () => {
+  const snapshot = { session: 's', audit: [{ action: 'approval_expired', detail: { approval_id: 'a' } }],
+    events: [{ type: 'approval_cancelled', payload: { approval_id: 'b' }, created_at: 4 }],
+    approvals: [{ id: 'a', call_id: 'ca', created_at: 1 }, { id: 'b', call_id: 'cb', created_at: 3 }] };
+  const rows = projectOperations(snapshot);
+  assert.deepEqual(rows.map((r) => r.approval_status), ['cancelled', 'expired']);
+  assert.deepEqual(rows.map((r) => r.created_at), [3, 1]);
+});
+
+test('link target requires exact id and generated link carries session and operation', () => {
+  const operations = projectOperations({ session: { id: 's' }, events: [{ type: 'x', operation_id: 'op-1', created_at: 2 }] });
+  assert.equal(resolveOperationTarget(operations, 'op'), null);
+  const target = resolveOperationTarget(operations, 'op-1');
+  assert.equal(target.id, 'op-1');
+  assert.equal(operationLink(target), '/html/tasks.html?session=s&operation=op-1#operation');
+  assert.equal(operationLink({ ...target, approval_status: 'pending' }), '/html/approvals.html?session=s&operation=op-1#review');
+  assert.equal(operationLink({ ...target, approval_status: 'expired' }), '/html/tasks.html?session=s&operation=op-1#operation');
+});
+
+test('groups public events by run_id in order, including interleaved and later-only runs', () => {
+  const snapshot = { session: 's', events: [
+    { run_id: 'A', kind: 'user_query', seq: 1, timestamp: 1 },
+    { run_id: 'B', kind: 'user_query', seq: 2, timestamp: 2 },
+    { run_id: 'B', kind: 'agent_end', seq: 3, timestamp: 3, success: true },
+    { run_id: 'A', kind: 'agent_end', seq: 4, timestamp: 4, success: false },
+  ] };
+  const rows = projectOperations(snapshot, { descending: false });
+  assert.deepEqual(rows.map(({ id }) => id), ['A', 'B']);
+  assert.deepEqual(rows.map((row) => row.events.map(({ run_id }) => run_id)), [['A', 'A'], ['B', 'B']]);
+  assert.equal(rows[0].execution_status, 'failed');
+  assert.equal(rows[1].execution_status, 'success');
+  const onlyB = projectOperations({ session: 's', events: [{ run_id: 'B', kind: 'agent_end', seq: 9, timestamp: 9, success: true }] });
+  assert.equal(onlyB[0].id, 'B');
+});
+
+test('keeps a post-completion manual checkpoint independent from demo turns', () => {
+  const snapshot = { session: 's', messages: [{ role: 'user', seq: 1, created_at: 1 }, { role: 'assistant', seq: 2, created_at: 2 }],
+    events: [
+      { type: 'user_message', seq: 1, created_at: 1, payload: { content: 'one' } },
+      { type: 'turn_completed', seq: 2, created_at: 2 },
+      { type: 'checkpoint_created', seq: 3, created_at: 3, payload: { checkpoint_id: 'cp-1' } },
+    ], checkpoints: [{ id: 'cp-1', description: 'independent', seq: 2, created_at: 3 }] };
+  const rows = projectOperations(snapshot, { descending: false });
+  assert.equal(rows.length, 2);
+  assert.equal(rows.find((row) => row.id === 'cp-1').checkpoints.length, 1);
+});
+
+test('accepts malformed or empty snapshots without mutating them', () => {
+  const snapshot = { session: { id: 's' }, events: [{ type: 'x', payload: null }] };
+  const before = structuredClone(snapshot);
+  assert.deepEqual(projectOperations(snapshot).length, 1);
+  assert.deepEqual(snapshot, before);
+  assert.deepEqual(projectOperations(null), []);
+});
+
+test('keeps completed demo turns, independent checkpoints, and orphan subagents separate', async () => {
+  const service = createDemoService();
+  const snapshot = await service.getSession('session-001');
+  const rows = projectOperations(snapshot, { descending: false });
+  const turn = rows.find((row) => row.id === 'turn:1');
+  const checkpoint = rows.find((row) => row.id === 'cp-005');
+  const subagent = rows.find((row) => row.id === 'run-006');
+  assert.equal(turn.status, 'completed');
+  assert.equal(turn.checkpoints.length, 0);
+  assert.equal(turn.subagents.length, 0);
+  assert.equal(checkpoint.status, 'created');
+  assert.deepEqual(checkpoint.events.map(({ type }) => type), ['checkpoint_created']);
+  assert.equal(subagent.subagents.length, 1);
+  assert.equal(subagent.subagent_summary.status, 'success');
+});
+
+test('keeps approval metadata separate from completed execution and honors terminal event order', async () => {
+  const service = createDemoService();
+  const initial = await service.getSession('session-010');
+  const approval = initial.approvals.find(({ decision }) => decision == null);
+  await service.decide('session-010', approval.id, 'approved');
+  await service.resume('session-010', approval.id);
+  const resumed = projectOperations(await service.getSession('session-010'))[0];
+  assert.equal(resumed.approval_status, 'approved');
+  assert.equal(resumed.execution_status, 'completed');
+  assert.equal(resumed.status, 'completed');
+
+  const row = projectOperations({ session: 's', events: [
+    { run_id: 'r', kind: 'agent_end', success: false, payload: { progress: 5 }, seq: 3, timestamp: 3 },
+    { run_id: 'r', kind: 'tool_end', payload: { status: 'success', progress: 2 }, seq: 2, timestamp: 2 },
+  ] })[0];
+  assert.equal(row.status, 'failed');
+  assert.equal(row.execution_status, 'failed');
+  assert.equal(row.created_at, 2);
+  assert.deepEqual(row.events.map(({ seq }) => seq), [2, 3]);
+  assert.equal(row.last_event.kind, 'agent_end');
+  assert.equal(row.detail.kind, 'agent_end');
+  assert.equal(row.progress, 5);
+});
+
+test('keeps calls and approvals in their own completed demo turns across a second round', async () => {
+  const service = createDemoService();
+  const id = 'session-010';
+  const initial = await service.getSession(id);
+  const firstApproval = initial.approvals.find(({ decision }) => decision == null);
+  await service.decide(id, firstApproval.id, 'approved');
+  await service.resume(id, firstApproval.id);
+  await service.send(id, 'another goal', { demoWrite: true });
+
+  const rows = projectOperations(await service.getSession(id), { descending: false });
+  const first = rows.find((row) => row.id === 'turn:1');
+  const second = rows.find((row) => row.id === 'turn:5');
+  assert.equal(first.tool_calls.length, 1);
+  assert.equal(first.approvals.length, 1);
+  assert.equal(second.tool_calls.length, 1);
+  assert.equal(second.approvals.length, 1);
+  assert.notEqual(first.tool_calls[0].id, second.tool_calls[0].id);
+  assert.equal(first.approval_status, 'approved');
+  assert.equal(second.approval_status, 'pending');
+});
+
+test('projects completed-demo rollbacks as independently targetable operations', async () => {
+  const service = createDemoService();
+  const id = 'session-010';
+  const initial = await service.getSession(id);
+  const approval = initial.approvals.find(({ decision }) => decision == null);
+  await service.decide(id, approval.id, 'approved');
+  await service.resume(id, approval.id);
+  const checkpointId = (await service.getSession(id)).checkpoints[0].id;
+  await service.rollback(id, checkpointId);
+  await service.rollback(id, checkpointId);
+
+  const rows = projectOperations(await service.getSession(id), { descending: false });
+  const turn = rows.find((row) => row.id === 'turn:1');
+  const rollbacks = rows.filter((row) => row.kind === 'rollback');
+  assert.equal(turn.last_event.type, 'turn_completed');
+  assert.equal(rollbacks.length, 2);
+  assert.notEqual(rollbacks[0].id, rollbacks[1].id);
+  assert.deepEqual(rollbacks[0].detail.checkpoint.id, checkpointId);
+  assert.deepEqual(rollbacks[0].detail.reverted, ['call-014']);
+  assert.deepEqual(rollbacks[0].detail.failed, []);
+  for (const rollback of rollbacks) {
+    assert.equal(rollback.session_id, id);
+    assert.equal(resolveOperationTarget(rows, { session_id: id, operation_id: rollback.id }), rollback);
+  }
+});
+
+test('keeps checkpoints and repeated rollbacks independently targetable in a blank session', async () => {
+  const service = createDemoService();
+  const session = await service.createSession('blank');
+  const checkpoint = await service.createCheckpoint(session.id, 'blank checkpoint');
+  await service.rollback(session.id, checkpoint.id);
+  await service.rollback(session.id, checkpoint.id);
+
+  const rows = projectOperations(await service.getSession(session.id), { descending: false });
+  const checkpointRow = rows.find((row) => row.kind === 'checkpoint');
+  const rollbacks = rows.filter((row) => row.kind === 'rollback');
+  assert.ok(checkpointRow);
+  assert.equal(checkpointRow.last_event.type, 'checkpoint_created');
+  assert.equal(rollbacks.length, 2);
+  assert.notEqual(rollbacks[0].id, rollbacks[1].id);
+  assert.ok(rollbacks.every((row) => row.session_id === session.id));
+  assert.ok(rollbacks.every((row) => resolveOperationTarget(rows, {
+    session_id: session.id, operation_id: row.id,
+  }) === row));
+});
+
+test('does not let a checkpoint steal a waiting approval turn', async () => {
+  const service = createDemoService();
+  const id = 'session-010';
+  const initial = await service.getSession(id);
+  const approval = initial.approvals.find(({ decision }) => decision == null);
+  const checkpoint = await service.createCheckpoint(id, 'while waiting');
+  await service.decide(id, approval.id, 'approved');
+  await service.resume(id, approval.id);
+
+  const rows = projectOperations(await service.getSession(id), { descending: false });
+  const turn = rows.find((row) => row.id === 'turn:1');
+  const checkpointRow = rows.find((row) => row.id === checkpoint.id);
+  assert.equal(turn.approval_status, 'approved');
+  assert.equal(turn.status, 'completed');
+  assert.equal(turn.last_event.type, 'turn_completed');
+  assert.equal(checkpointRow.kind, 'checkpoint');
+  assert.deepEqual(checkpointRow.events.map(({ type }) => type), ['checkpoint_created']);
+});
