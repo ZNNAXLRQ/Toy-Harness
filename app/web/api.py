@@ -24,7 +24,7 @@ def reject(status, code):
 
 
 def create_app(workspace, *, offline=False, fake_provider_factory=None, provider_env_file=None):
-    runtime = Runtime(workspace, offline, fake_provider_factory)
+    runtime = Runtime(workspace, offline, fake_provider_factory, provider_env_file)
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False)
 
     @app.middleware("http")

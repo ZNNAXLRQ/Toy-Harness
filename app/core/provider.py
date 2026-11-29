@@ -21,20 +21,20 @@ def normalize_base_url(value, *, append_default=True):
     return value if parts.path or not append_default else value + "/v1"
 
 
-def create_client(env_file=None):
-    from dotenv import dotenv_values
+def create_client(env_file=None, *, append_default=True):
     from openai import OpenAI
+    from app.web.provider_settings import effective_config
 
     # Read the file on every call: explicit process variables win, but an edited
     # .env is visible to the next runtime turn instead of being import-cached.
-    file_values = dotenv_values(env_file or Path(__file__).resolve().parents[2] / ".env")
-    api_key = os.getenv("OPENAI_API_KEY") or file_values.get("OPENAI_API_KEY")
-    base_url = os.getenv("BASE_URL") or file_values.get("BASE_URL")
-    model = os.getenv("MODEL") or file_values.get("MODEL") or DEFAULT_MODEL
+    config = effective_config(env_file or Path(__file__).resolve().parents[2] / ".env")
+    api_key, base_url, model = config["api_key"], config["base_url"], config["model"]
     if not api_key or api_key == "replace-with-your-own-key" or not base_url:
         raise ValueError("Configure OPENAI_API_KEY and BASE_URL in the process environment or Project/.env")
-    client = OpenAI(api_key=api_key, base_url=normalize_base_url(base_url, append_default=False), timeout=60.0, max_retries=0)
+    client = OpenAI(api_key=api_key, base_url=normalize_base_url(base_url, append_default=append_default), timeout=60.0, max_retries=0)
     client._harness_model = model
+    client._harness_api_key = api_key
+    client._harness_base_url = base_url
     return client
 
 

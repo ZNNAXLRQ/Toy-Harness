@@ -5,9 +5,12 @@ from __future__ import annotations
 import os
 import re
 import threading
+from io import StringIO
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from urllib.parse import urlsplit
+
+from dotenv import dotenv_values
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 ENV_FILE = PROJECT_ROOT / ".env"
@@ -27,6 +30,10 @@ def _validate_url(value: str) -> str:
     parts = urlsplit(value)
     if parts.scheme not in {"http", "https"} or not parts.hostname:
         raise ProviderSettingsError("invalid_base_url")
+    try:
+        parts.port
+    except ValueError as exc:
+        raise ProviderSettingsError("invalid_base_url") from exc
     if parts.username or parts.password or parts.query or parts.fragment:
         raise ProviderSettingsError("invalid_base_url")
     return value.rstrip("/")
@@ -45,24 +52,35 @@ def _value(name: str, value: object, *, required: bool = False) -> str:
 
 def _parse(path: Path) -> tuple[list[str], dict[str, str]]:
     try:
-        lines = path.read_text(encoding="utf-8").splitlines(keepends=True) if path.is_file() else []
+        text = path.read_text(encoding="utf-8") if path.is_file() else ""
     except OSError as exc:
         raise ProviderSettingsError("env_unreadable") from exc
-    values: dict[str, str] = {}
-    for line in lines:
-        match = re.match(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*(?:\r?\n)?$", line)
-        if match and match.group(1) in MANAGED_KEYS:
-            raw = match.group(2)
-            if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in "'\"":
-                raw = raw[1:-1]
-            values[match.group(1)] = raw
-    return lines, values
+    # Use the same dotenv decoder as the runtime.  The raw lines are retained
+    # separately so comments and keys outside the Web-managed set survive.
+    parsed = dotenv_values(stream=StringIO(text), interpolate=False)
+    values = {key: value for key, value in parsed.items()
+              if key in MANAGED_KEYS and value is not None}
+    return text.splitlines(keepends=True), values
 
 
 def _env_value(key: str, file_values: dict[str, str]) -> tuple[str | None, bool]:
     if key in os.environ:
         return os.environ[key], True
     return file_values.get(key), False
+
+
+def effective_config(path: Path = ENV_FILE) -> dict:
+    _, file_values = _parse(path)
+    base_url, base_overridden = _env_value("BASE_URL", file_values)
+    key, key_overridden = _env_value("OPENAI_API_KEY", file_values)
+    if base_overridden != key_overridden:
+        raise ProviderSettingsError("provider_env_override_conflict")
+    model, _ = _env_value("MODEL", file_values)
+    provider, _ = _env_value("PROVIDER", file_values)
+    if not base_url or not key or key == "replace-with-your-own-key":
+        raise ProviderSettingsError("provider_not_configured")
+    return {"base_url": _validate_url(base_url), "api_key": key,
+            "model": model or DEFAULT_MODEL, "provider": provider or DEFAULT_PROVIDER}
 
 
 def read_settings(path: Path = ENV_FILE) -> dict:
@@ -82,6 +100,7 @@ def read_settings(path: Path = ENV_FILE) -> dict:
         "available_providers": [{"id": "openai-compatible", "label": "OpenAI-compatible"},
                                 {"id": "custom-gateway", "label": "自定义兼容网关"}],
         "available_models": [DEFAULT_MODEL],
+        "override_conflict": base_overridden != key_overridden,
     }
 
 
@@ -89,6 +108,17 @@ def _serialize(key: str, value: str) -> str:
     # JSON-style double quotes make whitespace and # round-trip without env syntax.
     escaped = value.replace("\\", "\\\\").replace('"', '\\"')
     return f'{key}="{escaped}"\n'
+
+
+def _inline_comment(line: str) -> str:
+    """Keep a trailing dotenv comment when replacing a managed assignment."""
+    match = re.match(
+        r"^\s*(?:export\s+)?[A-Za-z_][A-Za-z0-9_]*\s*=\s*"
+        r"(?:\"(?:\\.|[^\"])*\"|'[^']*'|[^#\r\n]*?)"
+        r"(\s+#.*?)(?:\r?\n)?$",
+        line,
+    )
+    return match.group(1) if match else ""
 
 
 def write_settings(payload: dict, path: Path = ENV_FILE) -> dict:
@@ -122,10 +152,13 @@ def write_settings(payload: dict, path: Path = ENV_FILE) -> dict:
             if match and match.group(2) in updates:
                 name = match.group(2)
                 if name not in seen:
-                    output.append(_serialize(name, updates[name]))
+                    output.append(_serialize(name, updates[name]).rstrip("\n")
+                                  + _inline_comment(line) + "\n")
                     seen.add(name)
                 continue
             output.append(line)
+        if output and not output[-1].endswith(("\n", "\r")):
+            output.append("\n")
         output.extend(_serialize(name, value) for name, value in updates.items() if name not in seen)
         path.parent.mkdir(parents=True, exist_ok=True)
         with NamedTemporaryFile("w", encoding="utf-8", newline="", dir=path.parent, delete=False) as temp:
