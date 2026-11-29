@@ -38,6 +38,11 @@ def create_client(env_file=None, *, append_default=True):
     return client
 
 
+def create_web_client(env_file=None):
+    """Build a Web client using the configured gateway path verbatim."""
+    return create_client(env_file, append_default=False)
+
+
 class OpenAIProvider:
     def __init__(self, client, model=DEFAULT_MODEL):
         self.client, self.model = client, model

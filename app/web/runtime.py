@@ -19,6 +19,11 @@ WEB_PROMPT = (
 )
 
 
+def create_web_client(env_file=None):
+    """Keep the Web seam injectable while selecting strict gateway URLs."""
+    return create_client(env_file, append_default=False)
+
+
 def public_text(text, private_values=()):
     """Return text safe for the Web boundary, including file-only secrets."""
     for private in (WEB_PROMPT, os.getenv("BASE_URL"), *private_values):
@@ -71,7 +76,7 @@ NOT_CONNECTED = "not_connected"
 def configured_provider(env_file=None):
     try:
         try:
-            client = create_client(append_default=False) if env_file is None else create_client(env_file, append_default=False)
+            client = create_web_client(env_file)
         except TypeError as error:
             # Preserve the injectable test/client seam used by existing callers.
             if "append_default" not in str(error):

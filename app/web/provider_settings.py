@@ -27,6 +27,8 @@ def _validate_url(value: str) -> str:
     value = value.strip()
     if len(value) > MAX_VALUE:
         raise ProviderSettingsError("base_url_too_long")
+    if any(ord(char) < 0x20 or char.isspace() for char in value):
+        raise ProviderSettingsError("invalid_base_url")
     parts = urlsplit(value)
     if parts.scheme not in {"http", "https"} or not parts.hostname:
         raise ProviderSettingsError("invalid_base_url")
@@ -34,6 +36,11 @@ def _validate_url(value: str) -> str:
         parts.port
     except ValueError as exc:
         raise ProviderSettingsError("invalid_base_url") from exc
+    hostname = parts.hostname
+    if any(ord(char) < 0x21 or char.isspace() for char in hostname):
+        raise ProviderSettingsError("invalid_base_url")
+    if any(char not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-:" for char in hostname):
+        raise ProviderSettingsError("invalid_base_url")
     if parts.username or parts.password or parts.query or parts.fragment:
         raise ProviderSettingsError("invalid_base_url")
     return value.rstrip("/")
@@ -57,6 +64,25 @@ def _parse(path: Path) -> tuple[list[str], dict[str, str]]:
         raise ProviderSettingsError("env_unreadable") from exc
     # Use the same dotenv decoder as the runtime.  The raw lines are retained
     # separately so comments and keys outside the Web-managed set survive.
+    for match in re.finditer(r"(?m)^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*\"", text):
+        key = match.group(1)
+        if key not in MANAGED_KEYS:
+            continue
+        cursor, escaped, closed = match.end(), False, False
+        while cursor < len(text):
+            char = text[cursor]
+            if char == "\n" and not escaped:
+                break
+            if char == '"' and not escaped:
+                closed = True
+                break
+            if char == "\\" and not escaped:
+                escaped = True
+            else:
+                escaped = False
+            cursor += 1
+        if not closed:
+            raise ProviderSettingsError("unsupported_multiline_env")
     parsed = dotenv_values(stream=StringIO(text), interpolate=False)
     values = {key: value for key, value in parsed.items()
               if key in MANAGED_KEYS and value is not None}
