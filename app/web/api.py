@@ -3,11 +3,12 @@ from pathlib import Path
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse, RedirectResponse
+from fastapi.responses import JSONResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 
-from app.web.runtime import ProviderUnavailable, Runtime
+from app.web.runtime import ProviderUnavailable, Runtime, ToolSelectionError
+from app.web.run_stream import stream_runtime
 
 STATIC = Path(__file__).resolve().parents[2] / "static"
 LOCAL_HOST = re.compile(r"(?:localhost|127\.0\.0\.1|\[::1\])(?::[0-9]{1,5})?", re.IGNORECASE)
@@ -16,6 +17,7 @@ LOCAL_HOST = re.compile(r"(?:localhost|127\.0\.0\.1|\[::1\])(?::[0-9]{1,5})?", r
 class RunRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, str_strip_whitespace=True)
     prompt: str = Field(min_length=1, max_length=8192)
+    tools: list[str] | None = Field(default=None, max_length=32)
 
 
 def reject(status, code):
@@ -41,7 +43,7 @@ def create_app(workspace, *, offline=False, fake_provider_factory=None):
             if ((origins and origins != [expected_origin])
                     or (fetch_sites and fetch_sites not in (["same-origin"], ["none"]))):
                 return reject(403, "cross_origin")
-            if request.method == "POST" and request.url.path == "/api/runs":
+            if request.method == "POST" and request.url.path in {"/api/runs", "/api/runs/stream"}:
                 if request.url.query:
                     return reject(422, "invalid_request")
                 types = request.headers.getlist("content-type")
@@ -103,8 +105,23 @@ def create_app(workspace, *, offline=False, fake_provider_factory=None):
     def run(body: RunRequest):
         # A synchronous route runs the blocking Provider and Agent in a worker thread.
         try:
-            status, result = runtime.run(body.prompt)
+            status, result = runtime.run(body.prompt, body.tools)
             return JSONResponse(result, status_code=status)
+        except ToolSelectionError:
+            return reject(422, "invalid_request")
+        except ProviderUnavailable:
+            return reject(503, "provider_unavailable")
+        except Exception:
+            return reject(500, "internal_error")
+
+    @app.post("/api/runs/stream")
+    def run_stream(body: RunRequest):
+        try:
+            tools = runtime.tools_for(body.tools)
+            return StreamingResponse(stream_runtime(runtime, body.prompt, tools), media_type="text/event-stream",
+                                     headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
+        except ToolSelectionError:
+            return reject(422, "invalid_request")
         except ProviderUnavailable:
             return reject(503, "provider_unavailable")
         except Exception:

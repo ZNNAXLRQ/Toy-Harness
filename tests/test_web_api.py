@@ -96,6 +96,123 @@ def test_read_tool_through_actual_agent_and_safe_event_projection(tmp_path, monk
         assert private not in response.text
 
 
+def test_run_tool_selection_is_request_scoped_for_json_and_stream(tmp_path):
+    json_provider = FakeProvider([ModelResponse(content="json done")])
+    with client_for(tmp_path, lambda: json_provider) as client:
+        response = client.post("/api/runs", json={"prompt": "hello", "tools": []})
+    assert response.status_code == 200
+    assert json_provider.requests[0]["tools"] == []
+
+    stream_provider = FakeProvider([ModelResponse(content="stream done")])
+    with client_for(tmp_path, lambda: stream_provider) as client:
+        response = client.post("/api/runs/stream", json={"prompt": "hello", "tools": ["read_file"]})
+    assert response.status_code == 200
+    frames = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")]
+    assert frames[-1]["type"] == "result"
+    assert {spec["function"]["name"] for spec in stream_provider.requests[0]["tools"]} == {"read_file"}
+
+
+def test_stream_empty_tool_selection_denies_dispatch_and_preserves_registered_name(tmp_path):
+    provider = FakeProvider([ModelResponse(tool_calls=[tool_call("read_file", {"file_path": "secret.txt"})])])
+    with client_for(tmp_path, lambda: provider) as client:
+        response = client.post("/api/runs/stream", json={"prompt": "read", "tools": []})
+    assert response.status_code == 200
+    frames = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")]
+    result = frames[-1]["result"]
+    assert result["error"] == "tool_denied"
+    assert provider.requests[0]["tools"] == []
+    assert any(event.get("name") == "read_file" for event in frames[-1]["events"])
+
+
+@pytest.mark.parametrize("selected, expected", [
+    (None, {"read_file", "list_files"}),
+    (["read_file"], {"read_file"}),
+    ([], set()),
+])
+def test_directory_query_uses_request_scoped_read_only_tools(tmp_path, selected, expected):
+    provider = FakeProvider([ModelResponse(content="must not be called")])
+    payload = {"prompt": "请列出本轮可用工具"}
+    if selected is not None:
+        payload["tools"] = selected
+    with client_for(tmp_path, lambda: provider) as client:
+        response = client.post("/api/runs/stream", json=payload)
+    assert response.status_code == 200
+    frames = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")]
+    assert [frame["type"] for frame in frames] == ["event", "event", "result"]
+    result = frames[-1]["result"]
+    assert set(result["response"].split("：", 1)[1].split("、")) == expected if expected else result["response"].endswith("无")
+    assert [event["kind"] for event in frames[-1]["events"]] == ["directory_query_start", "directory_query_end"]
+    assert provider.requests == []
+
+
+@pytest.mark.parametrize("prompt", [
+    "请问本轮可用工具有哪些？",
+    "你现在有什么可用工具？",
+    "你有哪些可用工具",
+])
+@pytest.mark.parametrize("path", ["/api/runs", "/api/runs/stream"])
+def test_natural_directory_questions_use_request_scoped_tools(tmp_path, prompt, path):
+    provider = FakeProvider([ModelResponse(content="must not be called")])
+    with client_for(tmp_path, lambda: provider) as client:
+        response = client.post(path, json={"prompt": prompt, "tools": ["read_file"]})
+    assert response.status_code == 200
+    if path.endswith("/stream"):
+        frames = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")]
+        result = frames[-1]["result"]
+        events = frames[-1]["events"]
+    else:
+        body = response.json()
+        result, events = body["result"], body["events"]
+    assert result["response"] == "本轮可用工具：read_file"
+    assert [event["kind"] for event in events] == ["directory_query_start", "directory_query_end"]
+    assert provider.requests == []
+
+
+@pytest.mark.parametrize("selected", [["read_file"], []])
+@pytest.mark.parametrize("path", ["/api/runs", "/api/runs/stream"])
+def test_default_offline_provider_skips_disabled_scripted_tools(tmp_path, selected, path):
+    with client_for(tmp_path) as client:
+        response = client.post(path, json={"prompt": "Hello", "tools": selected})
+    assert response.status_code == 200
+    if path.endswith("/stream"):
+        frames = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")]
+        result = frames[-1]["result"]
+        events = frames[-1]["events"]
+    else:
+        body = response.json()
+        result, events = body["result"], body["events"]
+    assert result["success"] is True
+    assert result["response"] == "Offline demonstration finished. This is a scripted response."
+    assert all(event.get("name") != "list_files" for event in events)
+
+
+@pytest.mark.parametrize("prompt", [
+    "把 available tools 翻译成中文",
+    "用可用工具检查 README.md",
+    "请解释 tool directory 这个短语",
+])
+def test_directory_phrases_in_regular_prompts_reach_provider(tmp_path, prompt):
+    provider = FakeProvider([ModelResponse(content="provider answer"), ModelResponse(content="provider answer")])
+    with client_for(tmp_path, lambda: provider) as client:
+        json_response = client.post("/api/runs", json={"prompt": prompt})
+        stream_response = client.post("/api/runs/stream", json={"prompt": prompt})
+
+    assert json_response.status_code == 200
+    assert json_response.json()["result"]["response"] == "provider answer"
+    frames = [json.loads(line[6:]) for line in stream_response.text.splitlines()
+              if line.startswith("data: ")]
+    assert frames[-1]["type"] == "result"
+    assert frames[-1]["result"]["response"] == "provider answer"
+    assert len(provider.requests) == 2
+
+
+@pytest.mark.parametrize("selected", [["write_file"], ["read_file", "read_file"], ["unknown"]])
+def test_stream_rejects_tools_outside_read_only_selection(tmp_path, selected):
+    with client_for(tmp_path, lambda: pytest.fail("Invalid tool selection reached Provider")) as client:
+        response = client.post("/api/runs/stream", json={"prompt": "hello", "tools": selected})
+    assert response.status_code == 422 and response.json() == {"error": "invalid_request"}
+
+
 def test_default_offline_provider_is_fresh_for_each_run(tmp_path, monkeypatch):
     monkeypatch.setattr(runtime, "create_client", lambda: pytest.fail("Offline mode must not create a live client"))
     with client_for(tmp_path) as client:
@@ -173,6 +290,20 @@ def test_provider_and_assembly_exceptions_are_not_disclosed(tmp_path, monkeypatc
         assert client.get("/api/runtime").json()["provider_mode"] == "configured"
         failure = client.post("/api/runs", json={"prompt": "hello"})
         assert failure.status_code == 503 and failure.json() == {"error": "provider_unavailable"}
+
+
+def test_stream_provider_initialization_failure_has_stable_terminal_frame(tmp_path, monkeypatch):
+    def fail(*args):
+        raise RuntimeError("private error: credentials or endpoint")
+
+    monkeypatch.setattr(runtime, "create_client", fail)
+    with client_for(tmp_path, offline=False) as client:
+        response = client.post("/api/runs/stream", json={"prompt": "hello"})
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/event-stream")
+    frames = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")]
+    assert frames == [{"type": "error", "error": "provider_unavailable"}]
+    assert "private error" not in response.text
 
 
 def test_configured_mode_uses_existing_provider_over_mock_transport(tmp_path, monkeypatch):

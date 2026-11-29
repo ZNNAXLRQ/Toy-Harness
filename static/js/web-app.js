@@ -1,6 +1,8 @@
 import { mountSidebar } from './sidebar.js';
 import { code, el, kv, table } from './views.js';
 import { createWebService } from './web-service.js';
+import { renderMarkdown } from './markdown.js';
+import { bindChatInput } from './chat-input.js';
 
 const $ = (id) => document.getElementById(id);
 const page = $('page');
@@ -10,6 +12,23 @@ const service = createWebService();
 const mode = document.querySelector('.badge.mode');
 const intro = document.querySelector('.masthead p');
 const footer = document.querySelector('main > footer');
+const TOOL_PREFS = 'toy-harness.web.tools.v1';
+function readToolPrefs() {
+  try {
+    const value = JSON.parse(localStorage.getItem(TOOL_PREFS));
+    return Array.isArray(value) ? value : null;
+  } catch {
+    $('storage-warning').hidden = false;
+    return null;
+  }
+}
+function writeToolPrefs(value) {
+  try { localStorage.setItem(TOOL_PREFS, JSON.stringify(value)); }
+  catch { $('storage-warning').hidden = false; }
+}
+function selectedTools() { return readToolPrefs() ?? ['read_file', 'list_files']; }
+function requestTools() { return readToolPrefs() ?? undefined; }
+const READABLE = new Set(['read_file', 'list_files']);
 const descriptions = {
   approvals: 'Web 不提供审批队列或人工审批操作；不允许的工具由服务端直接拒绝。',
   tasks: 'Web 不提供操作队列或服务端会话状态；请在聊天页查看本轮事件。',
@@ -28,11 +47,9 @@ function report(message = '') {
 function announced(message) { $('status').textContent = message; }
 
 function sortToolsByName(tools) {
-  return tools.map((tool, index) => ({ tool, index })).sort((a, b) => {
-    const left = a.tool.schema.function.name;
-    const right = b.tool.schema.function.name;
-    return left < right ? -1 : left > right ? 1 : a.index - b.index;
-  }).map(({ tool }) => tool);
+  return tools.map((tool, index) => ({ tool, index }))
+    .sort((a, b) => a.tool.schema.function.name.localeCompare(b.tool.schema.function.name) || a.index - b.index)
+    .map(({ tool }) => tool);
 }
 
 function initChrome() {
@@ -70,7 +87,7 @@ function initChat() {
   intro.textContent = '每次请求独立，模型不会收到前几轮。聊天只保留在当前页面；刷新、离开页面或关闭标签页都不可恢复。';
   $('chat-session').textContent = '单轮请求 · 仅发送当前问题';
   $('events-title').textContent = '本轮事件';
-  document.querySelector('.event-panel .meta').textContent = '随结果返回 · 非实时推送';
+  document.querySelector('.event-panel .meta').textContent = '增量事件 · 终帧完成本轮';
   $('event-filter').closest('label').hidden = true;
   $('write').remove();
   const input = $('message');
@@ -88,10 +105,25 @@ function initChat() {
 
   const addMessage = (role, text) => {
     messages.append(el('article', { class: 'message' }, el('strong', {}, role),
-      el('p', { class: 'message-text' }, text)));
+      renderMarkdown(text)));
     messages.scrollTop = messages.scrollHeight;
   };
+  const eventRows = new Map();
+  const renderEvents = (rows) => {
+    for (const row of rows) {
+      if (Number.isInteger(row?.seq)) eventRows.set(row.seq, row);
+    }
+    const finalRows = [...eventRows.values()].sort((a, b) => a.seq - b.seq);
+    events.replaceChildren(el('p', { class: 'meta' }, finalRows[0]?.run_id ? `运行 ID：${finalRows[0].run_id}` : '本轮事件'),
+      ...(finalRows.length ? finalRows.map(({ seq, kind, name, status, approved, success }) =>
+        el('article', { class: 'event', 'data-event': kind }, el('h3', {}, `#${seq} ${kind}`),
+          el('p', { class: 'meta' }, [name, status, typeof approved === 'boolean' && `策略允许：${approved ? '是' : '否'}`,
+            typeof success === 'boolean' && `成功：${success ? '是' : '否'}`].filter(Boolean).join(' · ')))) :
+        [el('p', { class: 'empty' }, '本轮没有返回事件。')]));
+    events.scrollTop = 0;
+  };
   let busy = false;
+  bindChatInput(input, $('composer'));
   $('composer').onsubmit = async (event) => {
     event.preventDefault();
     if (busy) return;
@@ -105,30 +137,38 @@ function initChat() {
     busy = send.disabled = input.readOnly = true;
     send.textContent = '等待结果…';
     announced('正在运行本轮。');
-    eventNote('正在运行；事件将在本轮结束后显示。');
+    eventNote('正在运行；事件将逐步到达。');
     emptyChat.remove();
     addMessage('你', prompt);
     input.value = '';
+    eventRows.clear();
     try {
-      const { result, events: rows, error } = await service.run(prompt);
+      let terminal;
+      await service.runStream(prompt, {
+        onEvent: (eventRow) => {
+          renderEvents([eventRow]);
+          announced('正在接收本轮事件。');
+        },
+        onResult: (result, finalRows) => {
+          terminal = { result, finalRows };
+          renderEvents(finalRows);
+        },
+      }, requestTools());
+      if (!terminal) throw new Error('增量连接中断；未收到本轮终帧，本轮未自动重试。');
+      const { result, finalRows } = terminal;
       if (result.success) addMessage('Harness', result.response || '（本轮无文本答复）');
       else {
-        addMessage('未完成', error);
-        report(error);
+        const message = result.error || 'Agent 未能完成本轮。';
+        addMessage('未完成', message);
+        report(message);
       }
-      events.replaceChildren(el('p', { class: 'meta' }, `运行 ID：${result.run_id}`),
-        ...(rows.length ? rows.map(({ seq, kind, name, status, approved, success }) =>
-          el('article', { class: 'event', 'data-event': kind }, el('h3', {}, `#${seq} ${kind}`),
-            el('p', { class: 'meta' }, [name, status, typeof approved === 'boolean' && `策略允许：${approved ? '是' : '否'}`,
-              typeof success === 'boolean' && `成功：${success ? '是' : '否'}`].filter(Boolean).join(' · ')))) :
-          [el('p', { class: 'empty' }, '本轮没有返回事件。')]));
-      events.scrollTop = 0;
+      renderEvents(finalRows);
       announced(result.success ? '已收到本轮答复和事件。' : '本轮失败，已显示服务端返回的事件。');
     } catch (cause) {
       report(cause.message);
       addMessage('未收到结果', cause.message);
-      eventNote('未收到本轮事件。');
-      announced('未收到本轮结果。');
+      if (!eventRows.size) eventNote('未收到本轮事件。');
+      announced('本轮连接中断，未自动重试。');
     } finally {
       busy = send.disabled = input.readOnly = false;
       send.textContent = '发送消息';
@@ -139,29 +179,62 @@ function initChat() {
 function initTools(tools) {
   $('tools-title').textContent = '已注册的 Web 工具';
   page.querySelector('.meta').textContent = '来自实际工具注册表；只能通过聊天由 Agent 调用 Web 允许的工具。';
-  page.querySelector('.panel-foot').textContent = '当前限制：只读。标为「未启用」的工具不可调用；此页不提供执行入口。';
+  page.querySelector('.panel-foot').textContent = '当前限制：仅允许既有只读工具；选择会保存并随下一轮聊天请求发送。';
   const columns = page.querySelector('thead tr');
   columns.deleteCell(2);
   const input = $('tool-search');
   const sortedTools = sortToolsByName(tools);
   const render = () => {
     const term = input.value.trim().toLowerCase();
-    table('tool-list', sortedTools.filter(({ schema: { function: { name, description } } }) =>
+    const rows = sortedTools.filter(({ schema: { function: { name, description } } }) =>
       `${name} ${description ?? ''}`.toLowerCase().includes(term))
-      .map(({ schema: { function: { name, description, parameters } }, enabled }) => [name, description ?? '—',
-        el('span', { class: 'badge' }, enabled ? '已启用 · 只读' : '未启用'),
-        el('details', {}, el('summary', {}, '参数 Schema'), code(parameters))]), '没有匹配的工具。');
+         .map(({ schema: { function: { name, description, parameters } }, enabled, selectable = READABLE.has(name) }) => {
+        const checked = selectedTools().includes(name);
+        const toggle = el('label', { class: 'tool-toggle' },
+           el('input', { type: 'checkbox', checked, disabled: !selectable, 'aria-label': `${name} 工具开关` }));
+         const status = el('span', { class: 'badge' },
+           enabled && checked ? '已启用 · 只读' : '未启用');
+        toggle.querySelector('input').onchange = (event) => {
+          const current = new Set(selectedTools());
+          if (event.target.checked) current.add(name); else current.delete(name);
+           writeToolPrefs([...current].filter((item) => sortedTools.some(({ schema }) =>
+             schema.function.name === item && READABLE.has(item))));
+           status.textContent = event.target.checked ? '已启用 · 只读' : '未启用';
+           event.target.focus();
+        };
+        return [name, description ?? '—',
+           el('span', {}, toggle, status),
+          el('details', {}, el('summary', {}, '参数 Schema'), code(parameters))];
+      });
+    table('tool-list', rows, '没有匹配的工具。');
   };
   input.oninput = render;
   render();
 }
 
 function initSettings(provider) {
-  const section = el('section', { class: 'card panel stack' }, el('h2', {}, 'Web 运行能力'),
-    kv([['Provider 模式', provider === 'offline' ? '离线 FakeProvider（脚本化回复）' : '服务端配置的 Provider'],
-      ['聊天', '单轮'], ['工具策略', '只读'], ['事件返回', '随结果返回'], ['会话恢复', '不支持']]),
-    el('p', { class: 'meta' }, '此页面不读取或修改模型配置，也不显示或接收密钥。'));
-  page.replaceChildren(section);
+  const tabs = [...page.querySelectorAll('[role="tab"]')];
+  const panels = tabs.map((tab) => document.getElementById(tab.getAttribute('aria-controls')));
+  const activate = (index, focus = false) => tabs.forEach((tab, i) => {
+    tab.setAttribute('aria-selected', String(i === index));
+    tab.tabIndex = i === index ? 0 : -1;
+    panels[i].hidden = i !== index;
+    if (focus && i === index) tab.focus();
+  });
+  tabs.forEach((tab, index) => {
+    tab.onclick = () => activate(index);
+    tab.onkeydown = (event) => {
+      const next = { ArrowLeft: (index + tabs.length - 1) % tabs.length, ArrowRight: (index + 1) % tabs.length,
+        Home: 0, End: tabs.length - 1 }[event.key];
+      if (next === undefined) return;
+      event.preventDefault();
+      activate(next, true);
+    };
+  });
+  const fill = (id, rows) => document.getElementById(id).replaceChildren(...kv(rows).childNodes);
+  fill('llm-config', [['Provider 模式', provider === 'offline' ? '离线 FakeProvider（脚本化回复）' : '服务端配置的 Provider'],
+    ['配置', '由服务端读取；Web 不显示密钥'], ['模型', '服务端默认模型']]);
+  fill('runtime-config', [['聊天', '单轮请求'], ['工具策略', '只读'], ['事件返回', '增量事件 + 最终 JSON'], ['会话恢复', '不支持']]);
 }
 
 let sidebar;

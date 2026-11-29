@@ -23,6 +23,10 @@
 .message.update { background: var(--good); border-color: var(--good); }
 .message.update .avatar { background: #23785c; color: white; }
 .message-text { margin: 4px 0 0 38px; white-space: pre-wrap; }
+.markdown p, .markdown ul, .markdown pre { margin: 0 0 8px; }
+.markdown p:last-child, .markdown ul:last-child, .markdown pre:last-child { margin-bottom: 0; }
+.markdown ul { padding-left: 22px; }
+.markdown pre { white-space: pre-wrap; background: var(--surface); }
 body[data-mode="web"] .message-text { margin-inline-start: 0; }
 .message > .meta { margin-left: 38px; }
 .composer { margin-top: 10px; }

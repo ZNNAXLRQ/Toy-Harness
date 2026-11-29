@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createWebService } from '../../static/js/web-service.js';
+import { consumeRunStream } from '../../static/js/run-stream.js';
 
 test('Web adapter submits only the current prompt and retains events on a failed run', async () => {
   const events = [{ seq: 1, run_id: 'run-1', kind: 'tool_end' }];
@@ -20,6 +21,18 @@ test('Web adapter submits only the current prompt and retains events on a failed
   assert.match(run.error, /HTTP 403/);
 });
 
+test('Web adapter sends an explicit request-scoped tool selection for streams', async () => {
+  const service = createWebService(async (path, options) => {
+    assert.equal(path, '/api/runs/stream');
+    assert.deepEqual(JSON.parse(options.body), { prompt: 'tools', tools: [] });
+    return new Response([
+      'data: {"type":"event","event":{"run_id":"run-1","seq":1,"kind":"directory_query_start"}}\n\n',
+      'data: {"type":"result","result":{"run_id":"run-1","success":true,"response":"done"},"events":[]}\n\n',
+    ].join(''));
+  });
+  await service.runStream('tools', {}, []);
+});
+
 test('Web adapter rejects unavailable, unknown and invalid API responses without demo fallback', async () => {
   const disconnected = createWebService(async () => { throw new Error('private network details'); });
   await assert.rejects(disconnected.getRuntime(), /无法连接同源 Web 服务/);
@@ -29,4 +42,58 @@ test('Web adapter rejects unavailable, unknown and invalid API responses without
   await assert.rejects(incompatible.getRuntime(), /不支持/);
   const invalid = createWebService(async () => new Response('<html>'));
   await assert.rejects(invalid.listTools(), /无效的数据/);
+});
+
+test('stream consumer requires a terminal frame and releases the reader', async () => {
+  const events = [];
+  await assert.rejects(
+    consumeRunStream(new Response('data: {"type":"event","event":{"run_id":"run-1","seq":1,"kind":"tool_start"}}\n\n'), {
+      onEvent: (event) => events.push(event),
+    }), /增量连接中断；本轮未自动重试/);
+  assert.deepEqual(events, [{ run_id: 'run-1', seq: 1, kind: 'tool_start' }]);
+
+  let result;
+  await consumeRunStream(new Response('data: {"type":"event","event":{"run_id":"run-1","seq":1,"kind":"tool_start"}}\n\ndata: {"type":"result","result":{"run_id":"run-1","success":true,"response":"done"},"events":[]}\n\n'), {
+    onResult: (value) => { result = value; },
+  });
+  assert.equal(result.response, 'done');
+});
+
+test('stream consumer rejects invalid terminal frames after retaining valid events', async () => {
+  const events = [];
+  let result;
+  await assert.rejects(
+    consumeRunStream(new Response('data: {"type":"event","event":{"run_id":"run-1","seq":1,"kind":"tool_start"}}\n\ndata: {"type":"result","result":{"success":true,"response":"invalid"},"events":[]}\n\n'), {
+      onEvent: (event) => events.push(event),
+      onResult: (value) => { result = value; },
+    }), /增量连接中断；本轮未自动重试/);
+  assert.equal(result, undefined);
+  assert.equal(events.length, 1);
+
+  await assert.rejects(
+    consumeRunStream(new Response('data: {"type":"event","event":{"run_id":"run-1","seq":1,"kind":"tool_start"}}\n\ndata: {"type":"result","result":{"run_id":"run-2","success":true,"response":"mismatch"},"events":[]}\n\n'), {
+      onResult: () => { result = 'called'; },
+    }), /增量连接中断；本轮未自动重试/);
+  assert.notEqual(result, 'called');
+});
+
+test('stream consumer rejects frames after the first result without committing it', async () => {
+  let resultCalls = 0;
+  const stream = [
+    'data: {"type":"result","result":{"run_id":"first","success":true,"response":"first"},"events":[]}\n\n',
+    'data: {"type":"result","result":{"run_id":"second","success":true,"response":"second"},"events":[]}\n\n',
+  ].join('');
+  await assert.rejects(
+    consumeRunStream(new Response(stream), {
+      onResult: () => { resultCalls += 1; },
+    }), /增量连接中断；本轮未自动重试/);
+  assert.equal(resultCalls, 0);
+
+  let result;
+  await consumeRunStream(new Response(
+    'data: {"type":"result","result":{"run_id":"only","success":true,"response":"done"},"events":[]}\n\n',
+  ), {
+    onResult: (value) => { result = value; },
+  });
+  assert.equal(result.run_id, 'only');
 });
