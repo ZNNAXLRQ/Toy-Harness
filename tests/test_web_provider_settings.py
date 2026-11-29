@@ -1,0 +1,37 @@
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app.web.api import create_app
+from app.web.provider_settings import ProviderSettingsError, read_settings, write_settings
+
+
+def test_env_round_trip_preserves_comments_and_unknown_keys(tmp_path: Path):
+    env = tmp_path / ".env"
+    env.write_text("# keep me\nOTHER=value\nBASE_URL=https://old.invalid\nOPENAI_API_KEY=old-secret\n", encoding="utf-8")
+    result = write_settings({"provider": "custom-gateway", "model": "campus-model",
+                             "base_url": "https://campus.invalid/chat", "api_key": "new-secret"}, env)
+    text = env.read_text(encoding="utf-8")
+    assert "# keep me" in text and "OTHER=value" in text
+    assert "api_key_configured" in result and "api_key" not in result
+    assert result["model"] == "campus-model" and result["base_url"] == "https://campus.invalid/chat"
+    assert read_settings(env)["api_key_configured"]
+
+
+def test_blank_key_keeps_same_connection_but_not_new_gateway(tmp_path: Path):
+    env = tmp_path / ".env"
+    write_settings({"provider": "openai-compatible", "model": "m", "base_url": "https://one.invalid", "api_key": "secret"}, env)
+    write_settings({"provider": "openai-compatible", "model": "m2", "base_url": "https://one.invalid", "api_key": ""}, env)
+    with pytest.raises(ProviderSettingsError, match="new_connection"):
+        write_settings({"provider": "custom-gateway", "model": "m", "base_url": "https://two.invalid", "api_key": ""}, env)
+
+
+def test_api_requires_explicit_same_origin_for_writes(tmp_path: Path):
+    env = tmp_path / ".env"
+    with TestClient(create_app(tmp_path, offline=True, provider_env_file=env), base_url="http://127.0.0.1:8080") as client:
+        body = {"provider": "openai-compatible", "model": "m", "base_url": "https://one.invalid", "api_key": "fake"}
+        assert client.put("/api/provider-settings", json=body).status_code == 403
+        response = client.put("/api/provider-settings", json=body, headers={"Origin": "http://127.0.0.1:8080"})
+        assert response.status_code == 200
+        assert "api_key" not in response.json()

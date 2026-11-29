@@ -8,6 +8,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.web.runtime import ProviderUnavailable, Runtime
+from app.web.provider_settings import ProviderSettingsError, read_settings, write_settings
 
 STATIC = Path(__file__).resolve().parents[2] / "static"
 LOCAL_HOST = re.compile(r"(?:localhost|127\.0\.0\.1|\[::1\])(?::[0-9]{1,5})?", re.IGNORECASE)
@@ -22,7 +23,7 @@ def reject(status, code):
     return JSONResponse({"error": code}, status_code=status, headers={"Cache-Control": "no-store"})
 
 
-def create_app(workspace, *, offline=False, fake_provider_factory=None):
+def create_app(workspace, *, offline=False, fake_provider_factory=None, provider_env_file=None):
     runtime = Runtime(workspace, offline, fake_provider_factory)
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False)
 
@@ -44,6 +45,12 @@ def create_app(workspace, *, offline=False, fake_provider_factory=None):
             if request.method == "POST" and request.url.path == "/api/runs":
                 if request.url.query:
                     return reject(422, "invalid_request")
+                types = request.headers.getlist("content-type")
+                if len(types) != 1 or types[0].split(";", 1)[0].strip().lower() != "application/json":
+                    return reject(415, "json_required")
+            if request.method == "PUT" and request.url.path == "/api/provider-settings":
+                if origins != [expected_origin]:
+                    return reject(403, "origin_required")
                 types = request.headers.getlist("content-type")
                 if len(types) != 1 or types[0].split(";", 1)[0].strip().lower() != "application/json":
                     return reject(415, "json_required")
@@ -69,6 +76,18 @@ def create_app(workspace, *, offline=False, fake_provider_factory=None):
                 "event_delivery": "with_result", "session_resume": False,
             },
         }
+
+    @app.get("/api/provider-settings")
+    def provider_settings():
+        return read_settings(provider_env_file) if provider_env_file else read_settings()
+
+    @app.put("/api/provider-settings")
+    async def update_provider_settings(request: Request):
+        try:
+            payload = await request.json()
+            return write_settings(payload, provider_env_file) if provider_env_file else write_settings(payload)
+        except (ProviderSettingsError, ValueError, TypeError):
+            return reject(422, "invalid_provider_settings")
 
     @app.get("/api/tools")
     def tools():

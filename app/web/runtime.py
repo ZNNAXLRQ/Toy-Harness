@@ -72,7 +72,7 @@ def configured_provider():
     except Exception:
         raise ProviderUnavailable from None
     with client:
-        yield OpenAIProvider(client)
+        yield OpenAIProvider(client, getattr(client, "_harness_model", None) or "deepseek-flash")
 
 
 def offline_provider():

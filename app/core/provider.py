@@ -11,25 +11,31 @@ from app.common.model.runtime import ModelResponse, ToolCall
 DEFAULT_MODEL = "deepseek-flash"
 
 
-def normalize_base_url(value):
+def normalize_base_url(value, *, append_default=True):
     value = value.strip().rstrip("/")
     parts = urlsplit(value)
     if parts.scheme not in {"http", "https"} or not parts.hostname:
         raise ValueError("BASE_URL must be an absolute HTTP(S) URL")
     if parts.username or parts.password or parts.query or parts.fragment:
         raise ValueError("BASE_URL must not contain credentials, a query or a fragment")
-    return value if parts.path else value + "/v1"
+    return value if parts.path or not append_default else value + "/v1"
 
 
 def create_client(env_file=None):
-    from dotenv import load_dotenv
+    from dotenv import dotenv_values
     from openai import OpenAI
 
-    load_dotenv(env_file or Path(__file__).resolve().parents[2] / ".env")
-    api_key, base_url = os.getenv("OPENAI_API_KEY"), os.getenv("BASE_URL")
+    # Read the file on every call: explicit process variables win, but an edited
+    # .env is visible to the next runtime turn instead of being import-cached.
+    file_values = dotenv_values(env_file or Path(__file__).resolve().parents[2] / ".env")
+    api_key = os.getenv("OPENAI_API_KEY") or file_values.get("OPENAI_API_KEY")
+    base_url = os.getenv("BASE_URL") or file_values.get("BASE_URL")
+    model = os.getenv("MODEL") or file_values.get("MODEL") or DEFAULT_MODEL
     if not api_key or api_key == "replace-with-your-own-key" or not base_url:
         raise ValueError("Configure OPENAI_API_KEY and BASE_URL in the process environment or Project/.env")
-    return OpenAI(api_key=api_key, base_url=normalize_base_url(base_url), timeout=60.0, max_retries=0)
+    client = OpenAI(api_key=api_key, base_url=normalize_base_url(base_url, append_default=False), timeout=60.0, max_retries=0)
+    client._harness_model = model
+    return client
 
 
 class OpenAIProvider:

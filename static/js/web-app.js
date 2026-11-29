@@ -1,6 +1,7 @@
 import { mountSidebar } from './sidebar.js';
 import { code, el, kv, table } from './views.js';
 import { createWebService } from './web-service.js';
+import { mountProviderSettings } from './settings-provider.js';
 
 const $ = (id) => document.getElementById(id);
 const page = $('page');
@@ -154,14 +155,13 @@ function initTools(tools) {
   };
   input.oninput = render;
   render();
-}
-
-function initSettings(provider) {
   const section = el('section', { class: 'card panel stack' }, el('h2', {}, 'Web 运行能力'),
-    kv([['Provider 模式', provider === 'offline' ? '离线 FakeProvider（脚本化回复）' : '服务端配置的 Provider'],
-      ['聊天', '单轮'], ['工具策略', '只读'], ['事件返回', '随结果返回'], ['会话恢复', '不支持']]),
-    el('p', { class: 'meta' }, '此页面不读取或修改模型配置，也不显示或接收密钥。'));
-  page.replaceChildren(section);
+    kv([['Provider 模式', provider === 'offline' ? '离线 FakeProvider（脚本化回放）' : '服务端配置的 Provider'],
+      ['聊天', '单轮'], ['工具策略', '只读'], ['事件返回', '随结果返回'], ['会话恢复', '不支持']]));
+  $('runtime-panel').replaceChildren(section);
+  const editor = mountProviderSettings({ get: service.getProviderSettings, save: service.saveProviderSettings,
+    report });
+  void editor.load();
 }
 
 let sidebar;
