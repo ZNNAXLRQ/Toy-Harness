@@ -10,7 +10,7 @@ test('operation projection and two-level search preserve session boundaries and 
   const [first, second] = await service.listSessions();
   const firstSnapshot = await service.getSession(first.id);
   const operations = projectOperations(firstSnapshot);
-  assert.ok(operations.some((row) => row.kind === 'event'));
+  assert.ok(operations.some((row) => row.events.length));
   assert.ok(operations.every((row) => row.session_id === first.id));
   const workspace = await service.searchSessions({ query: '便笺', scope: 'workspace' });
   assert.ok(workspace.some((row) => row.session_id === second.id));
@@ -18,6 +18,19 @@ test('operation projection and two-level search preserve session boundaries and 
   const current = await service.searchSessions({ query: '工作区', scope: 'session', session_id: first.id });
   assert.ok(current.some((row) => row.type === 'message' && row.anchor.startsWith('message-')));
   assert.ok(current.every((row) => row.session_id === first.id));
+});
+
+test('checkpoint records and creation events share one operation row', async () => {
+  const service = createDemoService();
+  const [, session] = await service.listSessions();
+  const snapshot = await service.getSession(session.id);
+  const checkpoint = snapshot.checkpoints.at(-1);
+  const operations = projectOperations(snapshot);
+  const matches = operations.filter((operation) => operation.checkpoints.some(({ id }) => id === checkpoint.id));
+
+  assert.equal(matches.length, 1);
+  assert.ok(matches[0].events.some(({ type, payload }) => type === 'checkpoint_created' && payload.id === checkpoint.id));
+  assert.equal(operations.filter(({ id }) => id === checkpoint.id).length, 1);
 });
 
 test('approval projection preserves expired and cancelled terminal states', () => {

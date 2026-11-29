@@ -100,19 +100,31 @@ test('browser: offline Web runs, current-turn events, live directory and isolate
 
   assert.equal(await send('List my workspace'), true);
   await waitText('#chat-stream', 'Offline demonstration finished. This is a scripted response.');
-  assert.deepEqual(await evaluate('[...document.querySelectorAll("#event-stream [data-event]")].map(e => e.dataset.event)'),
-    ['user_query', 'model_response', 'tool_start', 'tool_end', 'model_response', 'agent_end']);
-  const firstEvents = await text('#event-stream');
-  assert.match(firstEvents, /list_files · success/);
+  assert.equal(await evaluate('document.querySelectorAll("#operation-stream > [data-operation-id]").length'), 1);
+  assert.match(await text('#operation-stream'), /list_files/);
+  assert.match(await text('#operation-stream'), /成功：是/);
+  await evaluate('document.querySelector("#operation-stream details").open = true');
+  assert.match(await text('#operation-stream'), /tool_end/);
+  const firstOperations = await text('#operation-stream');
   assert.equal(await send('Second independent question'), true);
-  await until(async () => (await text('#event-stream')) !== firstEvents &&
-    (await text('#event-stream')).includes('agent_end'), 'new run events');
+  await until(async () => (await text('#operation-stream')) !== firstOperations &&
+    (await evaluate('document.querySelectorAll("#operation-stream > [data-operation-id]").length')) === 1, 'new run operations');
   const posts = requests.filter(({ method }) => method === 'POST');
   assert.deepEqual(posts.map(({ url, postData }) => [url, JSON.parse(postData)]), [
     [`${origin}/api/runs`, { prompt: 'List my workspace' }],
     [`${origin}/api/runs`, { prompt: 'Second independent question' }],
   ]);
   assert.match(await text('#chat-stream'), /List my workspace/);
+
+  // A failed next run must not restore the completed run's operation cards.
+  await run('Network.setBlockedURLs', { urls: [`${origin}/api/runs`] });
+  assert.equal(await send('Disconnected next question'), true);
+  await until(() => evaluate('document.querySelectorAll("#operation-stream > [data-operation-id]").length === 0'), 'clear operations while disconnected');
+  await waitText('#error', '无法连接同源 Web 服务');
+  assert.equal(await evaluate('document.querySelectorAll("#operation-stream > [data-operation-id]").length'), 0);
+  assert.equal(await evaluate('!document.querySelector("#send").disabled && !document.querySelector("#message").readOnly'), true);
+  await run('Network.setBlockedURLs', { urls: [] });
+
   await run('Page.reload');
   await waitText('#chat-stream', '还没有发送问题');
 
@@ -122,7 +134,14 @@ test('browser: offline Web runs, current-turn events, live directory and isolate
   const directory = await evaluate(`[...document.querySelectorAll('#tool-list tr')].map(row => [
     row.cells[0].textContent, row.cells[2].textContent
   ])`);
-  assert.deepEqual(directory, expected.map(({ schema, enabled }) => [schema.function.name, enabled ? '已启用 · 只读' : '未启用']));
+  assert.deepEqual(directory, expected
+    .map(({ schema, enabled }, index) => ({
+      name: schema.function.name,
+      status: enabled ? '已启用 · 只读' : '未启用',
+      index,
+    }))
+    .sort((a, b) => a.name.localeCompare(b.name) || a.index - b.index)
+    .map(({ name, status }) => [name, status]));
   assert.ok(requests.some(({ url }) => url === `${origin}/api/tools`));
   for (const page of ['approvals', 'sessions', 'checkpoints', 'subagents', 'audit', 'context']) {
     await navigate(`/html/${page}.html?mode=web`);
@@ -302,6 +321,11 @@ test('browser: workspace history, task ownership, settings keyboard, responsive 
   await until(() => main.evaluate('document.querySelectorAll("#operation-list > article[data-operation-id]").length === 0'), 'operation queue filter');
 
   await main.open('index');
+  assert.equal(await main.evaluate('document.querySelector("#events-title") === null && document.querySelector("#event-filter") === null'), true);
+  assert.equal(await main.evaluate('document.querySelectorAll("#event-stream [data-event]").length'), 0);
+  assert.match(await main.text('#operation-stream'), /子代理：|已汇总/);
+  await main.evaluate('document.querySelector("#operation-stream details")?.setAttribute("open", "")');
+  assert.match(await main.text('#operation-stream'), /subagent_finished/);
   const operationLink = await main.evaluate('document.querySelector("#operation-stream [data-operation-id] a").href');
   assert.match(operationLink, /(?:tasks|approvals)\.html\?session=[^&]+&operation=[^#]+/);
   await main.evaluate('document.querySelector("#operation-stream [data-operation-id] a").click()');
@@ -309,6 +333,13 @@ test('browser: workspace history, task ownership, settings keyboard, responsive 
   await main.ready(new URL(await main.evaluate('location.href')).pathname.endsWith('/tasks.html') ? 'tasks' : 'approvals');
   assert.ok(await main.evaluate('new URLSearchParams(location.search).has("session")'));
   assert.ok(await main.evaluate('new URLSearchParams(location.search).has("operation")'));
+  assert.equal(await main.evaluate(`{
+    const params = new URLSearchParams(location.search);
+    const operation = params.get('operation');
+    const session = params.get('session');
+    [...document.querySelectorAll('[data-operation-id], [data-session-id]')]
+      .filter((row) => row.dataset.operationId === operation && row.dataset.sessionId === session).length;
+  }`), 1);
   await main.open('index');
 
   const [first, selected, interrupted] = await main.evaluate('[...document.querySelector("#session-select").options].map(o => o.value)');
