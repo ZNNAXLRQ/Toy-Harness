@@ -54,10 +54,13 @@ window.addEventListener('pagehide', (event) => {
 window.addEventListener('pageshow', (event) => { if (event.persisted) location.reload(); });
 
 function renderNavigation(rows) {
+  const detailRoute = route === 'sessions';
+  document.querySelector('.header-tools .workspace')?.toggleAttribute('hidden', detailRoute);
   const options = rows.map(({ id, title: name }) => el('option', { value: id }, name ?? id));
   selector.replaceChildren(...(options.length ? options : [el('option', {}, '暂无会话')]));
   selector.value = sessionId ?? '';
   selector.disabled = !options.length;
+  $('session-history').hidden = detailRoute;
   $('session-history').replaceChildren(...[...rows].sort((a, b) => b.created_at - a.created_at)
     .map(({ id, title: name }) => el('a', {
       href: chatLink(id), 'data-session-id': id,
@@ -204,11 +207,11 @@ async function refresh(options = {}) {
       throw new Error('暂无可查看的会话。');
     }
     const viewSnapshot = snapshot ?? {
-      session: snapshots[0]?.session ?? null,
+      session: route === 'sessions' && !id ? null : snapshots[0]?.session ?? null,
       operations: snapshots.flatMap((entry) => entry.operations ?? []),
       approvals: snapshots.flatMap((entry) => entry.approvals ?? []),
       events: [], messages: [],
-      checkpoints: snapshots.flatMap((entry) => entry.checkpoints ?? []),
+      checkpoints: route === 'sessions' && id ? (snapshot?.checkpoints ?? []) : snapshots.flatMap((entry) => entry.checkpoints ?? []),
       subagents: snapshots.flatMap((entry) => entry.subagents ?? []),
       demo: snapshots[0]?.demo ?? { note: null, rollback: null },
     };

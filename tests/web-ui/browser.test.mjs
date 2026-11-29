@@ -326,7 +326,7 @@ test('browser: workspace history, task ownership, settings keyboard, responsive 
     const evaluate = (expression) => evaluateIn(run, expression);
     const ready = (page) => until(() => evaluate(`location.pathname === '/html/${page}.html' &&
       document.querySelector('#page:not([hidden])[aria-busy="false"]') !== null`), `${page} renders`);
-    const open = async (page) => { await run('Page.navigate', { url: `${origin}/html/${page}.html?mode=web` }); await ready(page); };
+    const open = async (page) => { await run('Page.navigate', { url: `${origin}/html/${page}.html` }); await ready(page); };
     const go = async (page) => {
       await click(page === 'index' ? '#session-history a[aria-current]' : page === 'settings' ? '.sidebar-foot'
         : `.task-nav a[href*="/${page}.html?"]`);

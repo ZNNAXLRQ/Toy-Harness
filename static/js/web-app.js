@@ -79,6 +79,7 @@ function searchRows(query, scope = 'workspace') {
 function renderSearch(target, rows) { target.replaceChildren(...(rows.length ? rows.map((r) => el('a', { class: 'search-result', href: searchHref(r) }, el('strong', {}, r.label), el('span', { class: 'meta' }, `${r.type} · ${r.session_id}${r.anchor ? ` · ${r.anchor}` : ''}`))) : [el('p', { class: 'empty' }, '没有匹配结果。')])); }
 
 function renderNavigation() {
+  document.querySelector('.header-tools .workspace')?.toggleAttribute('hidden', route === 'sessions');
   const selector = $('session-select');
   if (selector) {
     selector.replaceChildren(...sessions.map((session) => el('option', { value: session.id }, session.title)));
@@ -415,8 +416,8 @@ async function start() {
       page.replaceChildren(el('section', { class: 'card panel stack' }, el('h2', {}, 'Web 尚未接入'),
         el('p', { class: 'empty' }, descriptions[route])));
     } else {
-      const provider = await service.getRuntime();
-      mode.textContent = provider === 'offline' ? 'Web 模式 · 离线' : 'Web 模式 · 已配置 Provider';
+      const provider = route === 'sessions' ? null : await service.getRuntime();
+      if (provider) mode.textContent = provider === 'offline' ? 'Web 模式 · 离线' : 'Web 模式 · 已配置 Provider';
       if (route === 'chat') initChat();
       else if (route === 'sessions') initSessionPage();
       else if (route === 'tools') initTools(await service.listTools());

@@ -212,14 +212,21 @@ function sessions(s, ui) {
     ['创建时间', time(s.session.created_at)], ['状态', badge(s.session.status)]]));
   fill($('context-recovery-action') ? 'context-recovery-action' : 'recovery-action', recovery(s, ui) ?? empty('当前没有待恢复的轮次。'));
   // Session details are the single home for recovery, rollback, and context.
-  checkpoints(s, ui);
+  checkpoints(s, ui, { sessionOnly: true });
   context(s, ui);
 }
 
-function checkpoints(s, ui) {
+function checkpoints(s, ui, { sessionOnly = false } = {}) {
   $('checkpoint-form').onsubmit = (e) => { e.preventDefault(); ui.checkpoint($('checkpoint-description').value); };
-  const points = scoped(ui, ui.snapshots.flatMap((snapshot) => snapshot.checkpoints), (c) => c.session_id);
-  scope('checkpoint-scope', ui, () => checkpoints(s, ui));
+  const points = sessionOnly
+    ? [...(s.checkpoints ?? [])].sort((a, b) => (b.created_at ?? -Infinity) - (a.created_at ?? -Infinity))
+    : scoped(ui, ui.snapshots.flatMap((snapshot) => snapshot.checkpoints), (c) => c.session_id);
+  const scopeControl = $('checkpoint-scope');
+  if (sessionOnly) {
+    scopeControl?.closest('.scope-field')?.setAttribute('hidden', '');
+  } else {
+    scope('checkpoint-scope', ui, () => checkpoints(s, ui));
+  }
   const target = $('rollback-target');
   const selected = target.value;
   $('checkpoint-count').textContent = `${points.length} 个检查点`;
