@@ -37,10 +37,6 @@ function error(message = '', target = errorBox) {
 }
 const focus = (node) => node?.focus({ preventScroll: true });
 const announce = (message) => { $('status').textContent = message; };
-let focusNewSession = route === 'sessions' && location.hash === '#new-session';
-window.addEventListener('hashchange', () => {
-  if (route === 'sessions' && location.hash === '#new-session') $('new-session').focus();
-});
 $('skip').addEventListener('click', (event) => { event.preventDefault(); $('main').focus(); });
 // Keep a cached document from briefly exposing stale actions before it reloads.
 window.addEventListener('pagehide', (event) => {
@@ -106,7 +102,6 @@ function switchSession(id, historyMethod) {
   error();
   page.hidden = true;
   $('loading').hidden = false;
-  $('new-session')?.form.reset();
   $('checkpoint-description')?.form.reset();
   try {
     unsubscribe = service.subscribe(id, () => {
@@ -225,10 +220,6 @@ async function refresh(options = {}) {
     page.hidden = false;
     $('loading').hidden = true;
     restorePage(before, options);
-    if (focusNewSession) {
-      focusNewSession = false;
-      $('new-session').focus();
-    }
   } catch (cause) {
     console.error('demo refresh failed', cause.stack || cause);
     if (version !== loadVersion) return;
@@ -330,7 +321,13 @@ async function start() {
   error();
   $('retry').hidden = true;
   try {
-    sidebar ??= await mountSidebar($('sidebar-slot'));
+    if (!sidebar) {
+      sidebar = await mountSidebar($('sidebar-slot'));
+      sidebar.querySelector('.new-link').addEventListener('click', (event) => {
+        event.preventDefault();
+        void perform(() => service.createSession(), { redirect: (row) => chatLink(row.id) });
+      });
+    }
     initGlobalSearch();
     initGlobalSearch();
     const [workspace] = await service.listWorkspaces();
