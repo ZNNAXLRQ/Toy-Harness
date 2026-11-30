@@ -83,6 +83,7 @@ test('browser: offline Web runs, current-turn events, live directory and isolate
     document.querySelector('#composer').requestSubmit();
     document.querySelector('#send').disabled;
   }`);
+  const settle = () => until(() => evaluate('!document.querySelector("#send").disabled'), 'run settled');
 
   // Seed the demo on this exact origin and tab before using Web mode.
   await navigate('/html/index.html');
@@ -129,6 +130,37 @@ test('browser: offline Web runs, current-turn events, live directory and isolate
 
   await run('Page.reload');
   await waitText('#chat-stream', 'List my workspace');
+
+  // Conversation search filters the existing turn anchors in place; it must
+  // never append a second list of navigation links above the messages.
+  await send('Searchable first turn');
+  await settle();
+  await send('Searchable second turn');
+  await settle();
+  await send('Unrelated final turn');
+  await settle();
+  const setConversationQuery = (value) => evaluate(`{
+    const field = document.querySelector('#conversation-search');
+    field.value = ${JSON.stringify(value)};
+    field.dispatchEvent(new Event('input'));
+  }`);
+  const visibleTurns = () => evaluate(`[...new Set([...document.querySelectorAll('#chat-stream [data-turn-id]')]
+    .map(node => node.dataset.turnId))].length`);
+  const allTurns = await visibleTurns();
+  assert.ok(allTurns >= 5);
+  await setConversationQuery('searchable');
+  assert.equal(await visibleTurns(), 2);
+  assert.match(await text('#chat-stream'), /Searchable first turn/);
+  assert.match(await text('#chat-stream'), /Searchable second turn/);
+  assert.doesNotMatch(await text('#chat-stream'), /Unrelated final turn/);
+  assert.equal(await evaluate(`document.querySelectorAll('#conversation-results a, #conversation-results .search-result').length`), 0);
+  assert.match(await text('#conversation-results'), /2 个匹配轮次/);
+  assert.equal(await evaluate(`document.querySelectorAll('#chat-stream article[id^="turn-"]').length`), 2);
+  await setConversationQuery('');
+  assert.equal(await visibleTurns(), allTurns);
+  assert.match(await text('#chat-stream'), /Unrelated final turn/);
+  assert.equal(await text('#conversation-results'), '');
+  assert.equal(await evaluate(`document.querySelectorAll('#conversation-results a, #conversation-results .search-result').length`), 0);
 
   // Web history is tab-local: create a second session, search both persisted
   // Q&A bodies, and verify the result keeps the stable turn anchor.
@@ -342,10 +374,23 @@ test('browser: workspace history, task ownership, settings keyboard, responsive 
     assert.deepEqual(await main.evaluate('[...document.styleSheets].map(s => new URL(s.href).pathname)'), [`/css/${page}.css`]);
     assert.equal(await main.evaluate('new URL(document.styleSheets[0].cssRules[0].styleSheet.href).pathname'), '/css/sidebar.css');
     assert.deepEqual(await main.evaluate(`[...document.querySelector('.sidebar').children].map(el => el.className)`),
-      ['brand', 'button primary new-link', 'nav-label', 'history-nav', 'sidebar-search', 'task-nav', 'sidebar-foot']);
+      ['brand', 'button primary new-link', 'nav-label', 'sidebar-search', 'history-nav', 'task-nav', 'sidebar-foot']);
     assert.equal(await main.evaluate('document.querySelector(".task-nav a:first-child").textContent.includes("操作队列")'), true);
     assert.equal(await main.evaluate('document.querySelector(".task-nav a:nth-child(2)").textContent.includes("审批队列")'), true);
     assert.equal(await main.text('.nav-label'), '工作区');
+    // The workspace search sits visually under the "工作区" title and before the
+    // scrolling history list, matching the markup and Tab order.
+    const boxes = await main.evaluate(`{
+      const box = (selector) => document.querySelector(selector).getBoundingClientRect();
+      const label = box('.nav-label');
+      const search = box('.sidebar-search');
+      const history = box('#session-history');
+      ({ labelBottom: label.bottom, labelLeft: label.left, searchTop: search.top,
+        searchLeft: search.left, historyTop: history.top });
+    }`);
+    assert.ok(boxes.searchTop >= boxes.labelBottom, `${page}: search below the workspace title`);
+    assert.ok(boxes.searchTop <= boxes.historyTop, `${page}: search above the history list`);
+    assert.ok(Math.abs(boxes.searchLeft - boxes.labelLeft) <= 8, `${page}: search aligned with the title`);
     assert.deepEqual(await main.evaluate(`[...document.querySelectorAll('.sidebar [aria-current="page"]')]
       .map(link => new URL(link.href).pathname)`), [`/html/${page}.html`]);
     assert.equal(await main.evaluate(`[...document.querySelectorAll('.sidebar a')].every(link => {
@@ -435,6 +480,25 @@ test('browser: workspace history, task ownership, settings keyboard, responsive 
   const createdUrl = await main.evaluate('document.querySelector("#session-history a[aria-current]").href');
   await main.evaluate(`document.querySelector('#message').value = '只在新会话'; document.querySelector('#send').click()`);
   await main.waitText('#chat-stream', '收到这条演示消息');
+  // In-session search filters the rendered turns only: the stream never grows
+  // a second list of duplicate jump links above the conversation.
+  const replyCount = () => main.evaluate('(document.querySelector("#chat-stream").textContent.match(/这是本地固定规则回复/g) ?? []).length');
+  const prompts = ['胶囊搜索 第一轮', '胶囊搜索 第二轮', '无关轮次'];
+  for (const [index, prompt] of prompts.entries()) {
+    await main.evaluate(`{ document.querySelector('#message').value = ${JSON.stringify(prompt)}; document.querySelector('#send').click(); }`);
+    await until(async () => (await replyCount()) === index + 2, `demo reply for ${prompt}`);
+  }
+  const messageCount = () => main.evaluate('document.querySelectorAll("#chat-stream > article").length');
+  assert.equal(await messageCount(), 8);
+  await filter('#conversation-search', '胶囊搜索');
+  await until(async () => (await messageCount()) === 4, 'conversation search filters rendered messages');
+  assert.doesNotMatch(await main.text('#chat-stream'), /只在新会话|无关轮次/);
+  assert.equal(await main.evaluate('document.querySelectorAll("#conversation-results a").length'), 0);
+  assert.equal(await main.evaluate(`document.querySelectorAll("#chat-stream article[id^='message-']").length`), 4);
+  assert.match(await main.text('#conversation-results'), /4 条匹配消息/);
+  await filter('#conversation-search', '');
+  await until(async () => (await messageCount()) === 8, 'clearing the conversation search restores every turn');
+  assert.equal(await main.text('#conversation-results'), '');
   await main.chat(first);
   assert.doesNotMatch(await main.text('#chat-stream'), /只在新会话/);
   await main.evaluate('history.back(); true');
@@ -648,9 +712,12 @@ test('browser: workspace history, task ownership, settings keyboard, responsive 
       const history = document.querySelector('#session-history');
       history.scrollTop = 0;
       const { left, top, width, height } = history.getBoundingClientRect();
-      ({ x: left + width / 2, y: top + height / 2 });
+      const x = left + width / 2;
+      const y = top + height / 2;
+      ({ x, y, hitsHistory: history.contains(document.elementFromPoint(x, y)) });
     }`);
-    await layout.run('Input.dispatchMouseEvent', { type: 'mouseWheel', ...point, deltaX: 0, deltaY: 120 });
+    assert.equal(point.hitsHistory, true, `wheel point hits the history list at ${viewport}`);
+    await layout.run('Input.dispatchMouseEvent', { type: 'mouseWheel', x: point.x, y: point.y, deltaX: 0, deltaY: 120 });
     await until(() => layout.evaluate('document.querySelector("#session-history").scrollTop > 0'), `history scrolls at ${viewport}`);
     assert.deepEqual(await layout.evaluate('[scrollY, document.querySelector(".sidebar").scrollTop]'), [0, 0], viewport);
   }
@@ -694,9 +761,14 @@ test('browser: workspace history, task ownership, settings keyboard, responsive 
   await assertFocusedAndReachable('#session-history a:last-child');
   await layoutKey('Enter', 13);
   await layout.opened(last);
-  await layout.evaluate('document.querySelector("#session-history a:last-child").focus()');
+  // Markup order is the Tab order: the workspace search field comes right after
+  // "工作区" and before the history links, then the task navigation.
+  await layout.evaluate('document.querySelector(".new-link").focus()');
   await layoutKey('Tab', 9);
   await assertFocusedAndReachable('#global-search');
+  await layoutKey('Tab', 9);
+  await assertFocusedAndReachable('#session-history a:first-child');
+  await layout.evaluate('document.querySelector("#session-history a:last-child").focus()');
   const taskCount = await layout.evaluate('document.querySelector(".task-nav").children.length');
   for (let i = 1; i <= taskCount; i++) {
     await layoutKey('Tab', 9);

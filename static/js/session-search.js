@@ -1,5 +1,15 @@
 import { turnAnchor } from './session-history.js';
 
+// One matching rule feeds both the workspace result list and the in-place
+// conversation filter, so a query can never list a hit that the chat stream
+// then hides.
+export function sessionTurnMatches(turn, query) {
+  const term = String(query || '').trim().toLocaleLowerCase();
+  if (!term) return true;
+  return `${turn.prompt || ''} ${turn.response || ''} ${(turn.events || []).map((event) => `${event.kind || ''} ${event.name || ''}`).join(' ')}`
+    .toLocaleLowerCase().includes(term);
+}
+
 export function searchBrowserSessions(sessions, query, { scope = 'workspace', sessionId = null } = {}) {
   const term = String(query || '').trim().toLocaleLowerCase();
   if (!term) return [];
@@ -11,8 +21,7 @@ export function searchBrowserSessions(sessions, query, { scope = 'workspace', se
     for (const turn of session.turns || []) {
       // Search the complete persisted Q&A body, but navigate to one stable
       // turn anchor rather than to an ephemeral message node.
-      const body = `${turn.prompt || ''} ${turn.response || ''} ${(turn.events || []).map((event) => `${event.kind || ''} ${event.name || ''}`).join(' ')}`.toLocaleLowerCase();
-      if (body.includes(term)) rows.push({ type: 'message', session_id: session.id,
+      if (sessionTurnMatches(turn, query)) rows.push({ type: 'message', session_id: session.id,
         session_title: session.title, status: '已记录', label: turn.prompt || turn.response, id: turn.id, anchor: turnAnchor(session.id, turn.id),
         created_at: turn.created_at || session.updated_at });
     }

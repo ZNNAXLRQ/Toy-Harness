@@ -4,7 +4,7 @@ import { createWebService } from './web-service.js';
 import { projectOperations } from './operation-model.js';
 import { mountProviderSettings } from './settings-provider.js';
 import { createBrowserSession, findBrowserSession, loadSessionHistory, saveSessionHistory, stableTurnId } from './session-history.js';
-import { searchBrowserSessions, searchHref } from './session-search.js';
+import { searchBrowserSessions, searchHref, sessionTurnMatches } from './session-search.js';
 import { renderMarkdown } from './markdown.js';
 import { bindChatInput } from './chat-input.js';
 
@@ -241,9 +241,12 @@ function initChat() {
   const conversationSearch = $('conversation-search');
   const conversationResults = $('conversation-results');
   const renderHistory = () => {
-    const query = conversationSearch?.value.trim().toLocaleLowerCase() ?? '';
-    const turns = session.turns.filter((turn) => !query || `${turn.prompt} ${turn.response}`.toLocaleLowerCase().includes(query));
-    if (conversationResults) query ? renderSearch(conversationResults, searchRows(query, 'session')) : conversationResults.replaceChildren();
+    const query = conversationSearch?.value.trim() ?? '';
+    const turns = session.turns.filter((turn) => sessionTurnMatches(turn, query));
+    if (conversationResults) {
+      conversationResults.replaceChildren();
+      if (query) conversationResults.textContent = turns.length ? `${turns.length} 个匹配轮次` : '没有匹配轮次。';
+    }
     messages.replaceChildren(...(turns.length ? turns.flatMap((turn) => [
       el('article', { class: 'message', id: `turn-${session.id}-${turn.id}`, 'data-turn-id': turn.id }, el('strong', {}, '你'), el('p', { class: 'message-text' }, turn.prompt)),
       turn.response ? (() => { const article = el('article', { class: 'message update', 'data-turn-id': turn.id }, el('strong', {}, 'Harness')); const body = el('div', { class: 'message-text' }); body.append(renderMarkdown(turn.response, document)); article.append(body); return article; })() : null,

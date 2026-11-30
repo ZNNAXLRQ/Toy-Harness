@@ -107,24 +107,31 @@ function chat(s, ui) {
   $('chat-session').textContent = `会话 · ${s.session.title ?? s.session.id}`;
   const roles = { user: '你', assistant: '助手', tool: '工具观察', summary: '摘要', system: '系统' };
   const messageQuery = new URLSearchParams(location.search).get('message');
-  list('chat-stream', s.messages.map((m, i) => el('article', {
+  const messageRow = (m) => el('article', {
     id: `message-${m.id}`,
-    class: `message ${Object.hasOwn(roles, m.role) ? m.role : ''}${i === s.messages.length - 1 && s.session.status === 'completed' ? ' update' : ''}`,
+    class: `message ${Object.hasOwn(roles, m.role) ? m.role : ''}${s.messages.at(-1) === m && s.session.status === 'completed' ? ' update' : ''}`,
   }, identity(m.role === 'user' ? 'U' : 'A', roles[m.role] ?? m.role,
     `#${m.seq} · ${time(m.created_at)}`), el('p', { class: 'message-text' }, m.content ?? '（无文本内容）'),
-  m.tool_call_id && meta(m.tool_call_id))), '这是一条空会话。发送消息开始体验。');
+  m.tool_call_id && meta(m.tool_call_id));
+  // Searching inside one conversation filters the rendered messages in place:
+  // the message anchors stay the only targets, so no duplicate link list is
+  // appended above the conversation.
+  const conversationSearch = $('conversation-search');
+  const conversationResults = $('conversation-results');
+  const renderConversation = () => {
+    const term = conversationSearch?.value.trim().toLocaleLowerCase() ?? '';
+    const visible = s.messages.filter((m) => !term || `${m.content ?? ''}`.toLocaleLowerCase().includes(term));
+    if (conversationResults) {
+      conversationResults.replaceChildren();
+      if (term) conversationResults.textContent = visible.length ? `${visible.length} 条匹配消息` : '没有匹配消息。';
+    }
+    list('chat-stream', visible.map(messageRow), term ? '没有匹配消息。' : '这是一条空会话。发送消息开始体验。');
+  };
+  if (conversationSearch) conversationSearch.oninput = renderConversation;
+  renderConversation();
   const next = recovery(s, ui);
   $('recovery').hidden = !next;
   fill('recovery-action', next);
-  const conversationSearch = $('conversation-search');
-  const conversationResults = $('conversation-results');
-  const renderConversationSearch = async () => {
-    const term = conversationSearch?.value.trim() ?? '';
-    if (!term) { conversationResults?.replaceChildren(); return; }
-    const results = await ui.search(term, 'session');
-    if (conversationResults) renderSearchResults(ui, conversationResults, results);
-  };
-  if (conversationSearch) conversationSearch.oninput = renderConversationSearch;
   if (messageQuery) queueMicrotask(() => document.getElementById(`message-${messageQuery}`)?.scrollIntoView({ block: 'center' }));
   const operationInput = $('operation-search');
   const operationResults = $('operation-results');

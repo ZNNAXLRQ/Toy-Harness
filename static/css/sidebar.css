@@ -15,16 +15,10 @@
   background: var(--surface);
 }
 .sidebar > :not(.history-nav) { flex: none; }
-/* The markup order is the Tab order (workspace history -> workspace search ->
-   task navigation). Flex order keeps the same search field directly under the
-   "工作区" label while the history list scrolls on its own. */
-.sidebar > .brand { order: 1; }
-.sidebar > .new-link { order: 2; }
-.sidebar > .nav-label { order: 3; }
-.sidebar > .sidebar-search { order: 4; }
-.sidebar > .history-nav { order: 5; }
-.sidebar > .task-nav { order: 6; }
-.sidebar > .sidebar-foot { order: 7; }
+/* Markup order is the only order: the workspace search field sits directly
+   under the "工作区" label, the history list follows it in the Tab sequence and
+   scrolls on its own, then the task navigation. Never re-order these with flex
+   `order`, so focus order and paint order cannot diverge. */
 .brand, .sidebar-foot { display: flex; align-items: center; gap: 10px; min-width: 0; }
 .brand { padding: 0 4px; font-size: 18px; white-space: nowrap; }
 .logo { display: inline-grid; flex: none; place-items: center; font-weight: 750; width: 36px; height: 36px; border-radius: 12px; background: var(--primary); color: #fff; font-size: 13px; }

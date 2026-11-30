@@ -33,10 +33,10 @@ test('one inert sidebar fragment owns the navigation markup and link targets', a
   const css = await readFile(new URL('css/sidebar.css', root), 'utf8');
   assert.match(html, /^<aside class="sidebar">[\s\S]*<\/aside>\s*$/);
   assert.doesNotMatch(html, /<!doctype\b|<(?:html|head|body|main|style|script|link)\b|\s(?:style|on[\w-]+|aria-current)\s*=|javascript\s*:/i);
-  assert.match(html, /class="brand"[^>]*>.*<\/div>\s*<a class="button primary new-link" href="sessions.html#new-session">.*<\/a>[\s\S]*<h2[^>]*>工作区<\/h2>\s*<nav\b[^>]*id="session-history"><\/nav>[\s\S]*<section class="sidebar-search"[\s\S]*<nav class="task-nav"/);
-  const visualOrder = (name) => Number(css.match(new RegExp(`\\.sidebar > \\.${name} \\{ order: (\\d+); \\}`))?.[1]);
-  assert.deepEqual(['brand', 'new-link', 'nav-label', 'sidebar-search', 'history-nav', 'task-nav', 'sidebar-foot']
-    .map(visualOrder), [1, 2, 3, 4, 5, 6, 7]);
+  assert.match(html, /class="brand"[^>]*>.*<\/div>\s*<a class="button primary new-link" href="sessions.html#new-session">.*<\/a>[\s\S]*<h2[^>]*>工作区<\/h2>\s*<section class="sidebar-search"[\s\S]*<nav\b[^>]*id="session-history"><\/nav>[\s\S]*<nav class="task-nav"/);
+  // The markup order is the paint and Tab order: never re-order sidebar blocks
+  // with flex `order`, so keyboard focus follows the visible search field.
+  assert.doesNotMatch(css, /\.sidebar > [^{]*\{[^}]*\border\s*:/);
   const nav = html.match(/<nav class="task-nav"[^>]*>([\s\S]+?)<\/nav>/)[1];
   assert.deepEqual([...nav.matchAll(/<a href="([^"]+)"/g)].map(([, href]) => href),
     ['tasks.html', 'approvals.html', 'sessions.html', 'subagents.html', 'tools.html', 'audit.html']);
@@ -49,6 +49,7 @@ test('one inert sidebar fragment owns the navigation markup and link targets', a
 test('session homepage exposes the current operation projection and scoped links', async () => {
   const html = await readFile(new URL('html/index.html', root), 'utf8');
   const js = await readFile(new URL('js/views.js', root), 'utf8');
+  const webApp = await readFile(new URL('js/web-app.js', root), 'utf8');
   assert.match(html, /id="operation-search"/);
   assert.match(html, /id="operation-stream"/);
   assert.match(js, /s\.operations/);
@@ -56,6 +57,11 @@ test('session homepage exposes the current operation projection and scoped links
   assert.match(js, /tasks\.html/);
   assert.match(js, /searchParams\.set\('session', operation\.session_id\)/);
   assert.match(js, /searchParams\.set\('operation', operation\.id\)/);
+  assert.match(html, /id="conversation-results"[^>]*role="status"/);
+  assert.match(webApp, /sessionTurnMatches\(turn, query\)/);
+  assert.doesNotMatch(webApp, /renderSearch\(conversationResults/);
+  assert.match(js, /renderConversation/);
+  assert.doesNotMatch(js, /renderConversationSearch/);
 });
 
 test('approval queue exposes all unified terminal states', async () => {
