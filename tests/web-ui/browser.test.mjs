@@ -18,9 +18,33 @@ const browserCandidates = process.platform === 'win32'
       'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
     ]
   : ['/usr/bin/google-chrome', '/usr/bin/chromium', '/usr/bin/chromium-browser'];
-const executable = process.env.TOY_HARNESS_BROWSER || browserCandidates.find((candidate) => existsSync(candidate));
+// Resolve the browser once per acceptance entry. An explicit
+// TOY_HARNESS_BROWSER must exist (misconfiguration fails instead of silently
+// skipping); otherwise probe the usual Chrome/Edge locations and export the
+// match so the whole run uses the same executable.
+function resolveBrowser() {
+  const configured = (process.env.TOY_HARNESS_BROWSER || '').trim();
+  if (configured) {
+    if (!existsSync(configured)) throw new Error(`TOY_HARNESS_BROWSER not found: ${configured}`);
+    return configured;
+  }
+  return browserCandidates.find((candidate) => existsSync(candidate));
+}
+const executable = resolveBrowser();
+if (executable) process.env.TOY_HARNESS_BROWSER = executable;
 const root = new URL('../../static/', import.meta.url);
+const repo = fileURLToPath(new URL('../../', import.meta.url));
 const mime = { html: 'text/html', css: 'text/css', js: 'application/javascript' };
+
+// Boot the offline Web app without assuming a repository-relative
+// interpreter: use the synced .venv when present, otherwise let uv resolve
+// the locked environment (the acceptance entry runs `uv sync --locked` first).
+function pythonLauncher() {
+  const venvPython = join(repo, '.venv',
+    ...(process.platform === 'win32' ? ['Scripts', 'python.exe'] : ['bin', 'python']));
+  if (existsSync(venvPython)) return { command: venvPython, args: ['-m'] };
+  return { command: 'uv', args: ['run', 'python', '-m'] };
+}
 
 async function evaluateIn(run, expression) {
   const { result, exceptionDetails } = await run('Runtime.evaluate', { expression, returnByValue: true });
@@ -38,11 +62,7 @@ async function offlineServer(t) {
   const logPath = join(temp, 'server.log');
   await mkdir(workspace);
   await writeFile(join(workspace, 'hello.txt'), 'hello Web UI');
-  const repo = fileURLToPath(new URL('../../', import.meta.url));
-  const python = process.platform === 'win32' ? ['Scripts', 'python.exe'] : ['bin', 'python'];
-  const venvPython = join(repo, '.venv', ...python);
-  const command = existsSync(venvPython) ? venvPython : 'uv';
-  const commandArgs = existsSync(venvPython) ? ['-m'] : ['run', '--no-sync', 'python', '-m'];
+  const { command, args: commandArgs } = pythonLauncher();
   const log = await open(logPath, 'w');
   const server = spawn(command, [...commandArgs, 'app.web', '--workspace', workspace,
     '--offline', '--port', String(port)], { cwd: repo, stdio: ['ignore', log.fd, log.fd] });
