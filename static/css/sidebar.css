@@ -56,3 +56,9 @@
   .task-nav { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .sidebar nav a { padding: 5px; gap: 3px; min-height: 34px; font-size: 12px; overflow-wrap: anywhere; }
 }
+
+/* Capsule page jumps and a raised card edge shared by every real Web page. */
+.sidebar { box-shadow: 0 1px 2px #1f2d3d0d, 0 10px 26px #1f2d3d08; }
+.sidebar nav a { border: 1px solid transparent; border-radius: 999px; }
+.sidebar nav a:hover, .sidebar nav a[aria-current] { border-color: var(--line); }
+.sidebar-foot { border-radius: 999px; }

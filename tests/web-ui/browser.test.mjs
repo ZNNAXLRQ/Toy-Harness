@@ -100,11 +100,51 @@ test('browser: offline Web runs, current-turn events, live directory and isolate
   await waitText('#chat-stream', '还没有发送问题');
   assert.notEqual(await text('#chat-stream'), demoChat);
 
+  // Real Web chrome: no demo-mode wording, separate rounded cards for the
+  // chat and operations areas, a dashed empty state and status-coloured mode.
+  const chrome = await evaluate(`{
+    const cards = [...document.querySelectorAll('#page .card')];
+    const mode = document.querySelector('.badge.mode');
+    const grid = document.querySelector('#page .grid');
+    ({
+      mode: mode.textContent,
+      modeColor: getComputedStyle(mode).backgroundColor,
+      cards: cards.map((card) => {
+        const rect = card.getBoundingClientRect();
+        return {
+          radius: parseFloat(getComputedStyle(card).borderTopLeftRadius),
+          shadow: getComputedStyle(card).boxShadow,
+          left: rect.left, right: rect.right, top: rect.top, bottom: rect.bottom,
+        };
+      }),
+      grid: parseFloat(getComputedStyle(grid).columnGap),
+      empty: getComputedStyle(document.querySelector('#chat-stream .empty')).borderStyle,
+      demo: /示例模式|本地演示|演示用户|演示消息|所有演示会话|丢失演示进度/.test(document.body.innerText),
+      widths: [document.documentElement.scrollWidth, innerWidth],
+    });
+  }`);
+  assert.match(chrome.mode, /^Web 模式/);
+  assert.notEqual(chrome.modeColor, 'rgb(236, 240, 243)');
+  assert.equal(chrome.demo, false, 'real Web pages hide demo-mode wording');
+  assert.ok(chrome.cards.length >= 2, 'chat and operations are separate cards');
+  assert.ok(chrome.cards.every(({ radius, shadow }) => radius >= 12 && shadow !== 'none'), 'cards are rounded and raised');
+  assert.ok(chrome.grid >= 8, `cards keep their spacing (${chrome.grid}px)`);
+  const cardRects = [...chrome.cards].sort((left, right) => left.left - right.left || left.top - right.top);
+  assert.ok(cardRects.slice(1).every((card, index) => card.left - cardRects[index].right >= 8 || card.top - cardRects[index].bottom >= 8));
+  assert.equal(chrome.empty, 'dashed');
+  assert.ok(chrome.widths[0] <= chrome.widths[1]);
+
   assert.equal(await send('List my workspace'), true);
   await waitText('#chat-stream', 'Offline demonstration finished. This is a scripted response.');
   assert.equal(await evaluate('document.querySelectorAll("#operation-stream > [data-operation-id]").length'), 1);
   assert.match(await text('#operation-stream'), /list_files/);
   assert.match(await text('#operation-stream'), /成功：是/);
+  const operationBadge = await evaluate(`{
+    const badge = document.querySelector('#operation-stream .badge');
+    ({ className: badge.className, background: getComputedStyle(badge).backgroundColor });
+  }`);
+  assert.match(operationBadge.className, /\b(?:completed|success|approved)\b/);
+  assert.equal(operationBadge.background, 'rgb(220, 240, 232)', 'completed operations use the success colour');
   await evaluate('document.querySelector("#operation-stream details").open = true');
   assert.match(await text('#operation-stream'), /tool_end/);
   const firstOperations = await text('#operation-stream');
@@ -141,6 +181,27 @@ test('browser: offline Web runs, current-turn events, live directory and isolate
   const secondSession = await evaluate('new URLSearchParams(location.search).get("session")');
   await navigate(`/html/sessions.html?mode=web&session=${encodeURIComponent(secondSession)}`);
   await ready('sessions');
+  const sessionSurface = await evaluate(`{
+    const link = document.querySelector('#session-list a');
+    const action = document.querySelector('#session-detail-content > .actions > a');
+    const blocks = [...document.querySelectorAll('#checkpoint-rollback, #context')];
+    ({
+      link: [parseFloat(getComputedStyle(link).borderTopLeftRadius), link.getBoundingClientRect().height],
+      action: [parseFloat(getComputedStyle(action).borderTopLeftRadius), action.getBoundingClientRect().height],
+      blocks: blocks.map((block) => ({
+        radius: parseFloat(getComputedStyle(block).borderTopLeftRadius),
+        background: getComputedStyle(block).backgroundColor,
+        top: block.getBoundingClientRect().top,
+      })),
+      demo: /示例模式|本地演示|演示用户|演示消息|所有演示会话/.test(document.body.innerText),
+    });
+  }`);
+  assert.ok(sessionSurface.link[0] >= sessionSurface.link[1] / 2, 'detail link is capsule-shaped');
+  assert.ok(sessionSurface.action[0] >= sessionSurface.action[1] / 2, 'history links are capsule-shaped');
+  assert.equal(sessionSurface.demo, false);
+  assert.equal(sessionSurface.blocks.length, 2);
+  assert.ok(sessionSurface.blocks.every(({ radius, background }) => radius >= 12 && background === 'rgb(255, 255, 255)'));
+  assert.ok(sessionSurface.blocks[1].top > sessionSurface.blocks[0].top, 'checkpoints and context are separate cards');
   await evaluate(`document.querySelector('#session-search').value = 'Only second Web body'; document.querySelector('#session-search').dispatchEvent(new Event('input'))`);
   await waitText('#session-search-results', 'Only second Web body');
   assert.equal(await evaluate('document.querySelectorAll("#session-search-results .search-result").length'), 1);
@@ -165,6 +226,34 @@ test('browser: offline Web runs, current-turn events, live directory and isolate
     .map(({ schema, enabled, selectable }) => [schema.function.name,
       selectable ? (enabled ? '已启用 · 只读' : '未启用') : '受限 · 不可用']));
   assert.ok(requests.some(({ url }) => url === `${origin}/api/tools`));
+  const toolSurface = await evaluate(`{
+    const enabled = document.querySelector('.tool-toggle:has(input:checked) + .badge');
+    const restricted = document.querySelector('.tool-toggle:has(input:disabled) + .badge');
+    ({
+      enabled: getComputedStyle(enabled).backgroundColor,
+      enabledText: enabled.textContent,
+      restricted: getComputedStyle(restricted).backgroundColor,
+      restrictedText: restricted.textContent,
+      capsule: getComputedStyle(document.querySelector('.sidebar .new-link')).borderRadius,
+    });
+  }`);
+  assert.match(toolSurface.enabledText, /已启用/);
+  assert.match(toolSurface.restrictedText, /受限/);
+  assert.notEqual(toolSurface.enabled, toolSurface.restricted, 'enabled and restricted tools use different status colours');
+  assert.equal(toolSurface.capsule, '999px');
+  await run('Emulation.setDeviceMetricsOverride', { width: 320, height: 820, deviceScaleFactor: 1, mobile: false });
+  const narrowWeb = await evaluate(`{
+    ({ widths: [document.documentElement.scrollWidth, innerWidth],
+       cards: [...document.querySelectorAll('#page .card')].map((card) => [card.scrollWidth, card.clientWidth]),
+       offenders: [...document.querySelectorAll('#page *')].filter((node) => {
+         const rect = node.getBoundingClientRect();
+         return rect.width > 0 && rect.right > innerWidth + 0.5;
+       }).slice(0, 5).map((node) => node.className || node.tagName) });
+  }`);
+  assert.ok(narrowWeb.widths[0] <= narrowWeb.widths[1], `real Web page fits at 320px: ${JSON.stringify(narrowWeb)}`);
+  assert.deepEqual(narrowWeb.offenders, []);
+  assert.ok(narrowWeb.cards.every(([scroll, client]) => scroll <= client), JSON.stringify(narrowWeb.cards));
+  await run('Emulation.clearDeviceMetricsOverride');
   const listToggle = 'input[aria-label="list_files 工具开关"]';
   assert.equal(await evaluate(`document.querySelector(${JSON.stringify(listToggle)}).checked`), true);
   await evaluate(`document.querySelector(${JSON.stringify(listToggle)}).focus()`);
