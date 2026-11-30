@@ -79,4 +79,4 @@ python -m http.server 8765 --bind 127.0.0.1 --directory static
 node --test tests/web-ui
 ```
 
-浏览器验收另需 Node.js 22+ 和本机 Chromium 系浏览器。先运行 `uv sync`，将 `TOY_HARNESS_BROWSER` 设为 Chrome、Edge 或 Chromium 的可执行文件绝对路径后运行同一命令。浏览器用例会启动独立的静态演示和离线 Web 服务；未设置浏览器路径时只跳过浏览器用例，静态契约与服务回归仍会执行。
+浏览器验收另需 Node.js 22+ 和本机 Chromium 系浏览器。先运行 `uv sync`，再运行同一命令。可用 `TOY_HARNESS_BROWSER` 显式指定 Chrome、Edge 或 Chromium 的可执行文件绝对路径；未设置时自动探测 Windows 的常见安装位置（以及 Linux/macOS 的默认路径和 `PATH`）。浏览器用例会启动独立的静态演示和离线 Web 服务；找不到浏览器时用例会以明确错误失败并提示设置 `TOY_HARNESS_BROWSER`，不会静默跳过。

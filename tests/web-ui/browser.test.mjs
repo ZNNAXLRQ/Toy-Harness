@@ -5,12 +5,59 @@ import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, open, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 
-const executable = process.env.TOY_HARNESS_BROWSER;
+const BROWSER_ENV = 'TOY_HARNESS_BROWSER';
+
+// Common install locations, probed when TOY_HARNESS_BROWSER is not set.  The
+// stage acceptance runs the plain `node --test tests/web-ui` command on a
+// machine that already has Chrome/Edge installed, so silently skipping the
+// browser cases there would hide the very regressions they cover.
+function defaultBrowserPaths(env = process.env) {
+  if (process.platform === 'win32') {
+    const roots = [env.ProgramFiles, env['ProgramFiles(x86)'], env.LOCALAPPDATA].filter(Boolean);
+    return roots.flatMap((base) => [
+      join(base, 'Google', 'Chrome', 'Application', 'chrome.exe'),
+      join(base, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+      join(base, 'Chromium', 'Application', 'chrome.exe'),
+    ]);
+  }
+  if (process.platform === 'darwin') {
+    return [
+      '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+      '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
+      '/Applications/Chromium.app/Contents/MacOS/Chromium',
+    ];
+  }
+  const names = ['google-chrome', 'google-chrome-stable', 'chromium', 'chromium-browser',
+    'microsoft-edge', 'microsoft-edge-stable'];
+  return (env.PATH || '').split(delimiter).filter(Boolean).flatMap((dir) => names.map((name) => join(dir, name)));
+}
+
+// Resolution never falls back to a skip: a missing browser is a hard failure
+// with an actionable message, because the acceptance criteria require the
+// Chromium cases themselves to run.
+function resolveBrowser(env = process.env, exists = existsSync) {
+  const configured = (env[BROWSER_ENV] || '').trim();
+  if (configured) {
+    if (exists(configured)) return configured;
+    throw new Error(`${BROWSER_ENV} does not name an existing browser executable: ${configured}`);
+  }
+  const detected = defaultBrowserPaths(env).find((candidate) => exists(candidate));
+  if (detected) return detected;
+  throw new Error(`No Chromium-family browser found; set ${BROWSER_ENV} to the absolute path of ` +
+    'Chrome, Edge, or Chromium');
+}
+
+let resolvedExecutable;
+function browserExecutable() {
+  resolvedExecutable ??= resolveBrowser();
+  return resolvedExecutable;
+}
+
 const root = new URL('../../static/', import.meta.url);
 const mime = { html: 'text/html', css: 'text/css', js: 'application/javascript' };
 
@@ -67,11 +114,23 @@ async function offlineServer(t) {
   return origin;
 }
 
+test('browser executable resolution honors the explicit path and fails loudly when absent', async (t) => {
+  const temp = await mkdtemp(join(tmpdir(), 'toy-harness-browser-path-'));
+  t.after(() => rm(temp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
+  const fake = join(temp, 'chrome.exe');
+  await writeFile(fake, '');
+  assert.equal(resolveBrowser({ [BROWSER_ENV]: fake }), fake);
+  assert.throws(() => resolveBrowser({ [BROWSER_ENV]: join(temp, 'missing.exe') }),
+    /TOY_HARNESS_BROWSER does not name an existing browser executable/);
+  assert.throws(() => resolveBrowser({}), /No Chromium-family browser found/);
+});
+
 test('browser: offline Web runs, current-turn events, live directory and isolated demo state', {
-  skip: !executable && 'Set TOY_HARNESS_BROWSER to run Chromium acceptance', timeout: 45_000,
+  timeout: 45_000,
 }, async (t) => {
+  const executable = browserExecutable();
   const origin = await offlineServer(t);
-  const { tab, exceptions, requests } = await browser(t);
+  const { tab, exceptions, requests } = await browser(t, executable);
   const run = await tab();
   const evaluate = (expression) => evaluateIn(run, expression);
   const navigate = (path) => run('Page.navigate', { url: `${origin}${path}` });
@@ -267,7 +326,7 @@ async function until(check, description, attempts = 100) {
   assert.fail(`Timed out: ${description}`);
 }
 
-async function browser(t) {
+async function browser(t, executable) {
   const profile = await mkdtemp(join(tmpdir(), 'toy-harness-browser-'));
   const process = spawn(executable, ['--headless', '--disable-background-networking', '--no-first-run',
     '--remote-debugging-port=0', `--user-data-dir=${profile}`, 'about:blank'], { stdio: 'ignore' });
@@ -321,9 +380,10 @@ async function browser(t) {
 }
 
 test('browser: workspace history, task ownership, settings keyboard, responsive pages and tab isolation', {
-  skip: !executable && 'Set TOY_HARNESS_BROWSER to run Chromium acceptance', timeout: 45_000,
+  timeout: 45_000,
 }, async (t) => {
   assert.equal(typeof WebSocket, 'function', 'Browser acceptance requires Node.js 22+');
+  const executable = browserExecutable();
   const asset = /^\/(?:html\/[a-z]+\.html|css\/[a-z]+\.css|js\/[a-z-]+\.js)$/;
   const server = createServer(async (req, res) => {
     try {
@@ -336,7 +396,7 @@ test('browser: workspace history, task ownership, settings keyboard, responsive 
   t.after(() => { server.close(); server.closeAllConnections(); });
   await once(server, 'listening');
   const origin = `http://127.0.0.1:${server.address().port}`;
-  const { tab, exceptions, requests } = await browser(t);
+  const { tab, exceptions, requests } = await browser(t, executable);
 
   const client = (run) => {
     const evaluate = (expression) => evaluateIn(run, expression);
