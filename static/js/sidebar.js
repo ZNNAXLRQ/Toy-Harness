@@ -23,17 +23,18 @@ export async function mountSidebar(slot) {
           const targetBox = event.target.getBoundingClientRect();
           const visibleTop = Math.max(sidebarBox.top, 0);
           const visibleBottom = Math.min(sidebarBox.bottom, window.innerHeight);
-          const targetCenter = (targetBox.top + targetBox.bottom) / 2;
-          const sidebarCenter = (visibleTop + visibleBottom) / 2;
-          visible = targetCenter >= visibleTop && targetCenter <= visibleBottom;
+          visible = targetBox.top >= visibleTop && targetBox.bottom <= visibleBottom;
           if (visible) break;
           if (targetBox.top < visibleTop) sidebar.scrollTop -= visibleTop - targetBox.top;
           else if (targetBox.bottom > visibleBottom) sidebar.scrollTop += targetBox.bottom - visibleBottom;
-          else if (targetCenter < sidebarCenter) sidebar.scrollTop -= sidebarCenter - targetCenter;
-          else sidebar.scrollTop += targetCenter - sidebarCenter;
         }
         if (!visible) requestAnimationFrame(reveal);
       };
+      if (event.target.id === 'global-search') {
+        sidebar.scrollTop = 0;
+        window.scrollTo(0, 0);
+      }
+      event.target.scrollIntoView({ block: 'nearest', inline: 'nearest' });
       reveal();
       requestAnimationFrame(reveal);
     }

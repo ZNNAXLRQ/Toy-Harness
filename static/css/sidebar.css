@@ -61,6 +61,13 @@
     margin-bottom: 12px;
     padding: 10px;
   }
+  .sidebar-search {
+    position: sticky;
+    top: 0;
+    z-index: 2;
+    padding-block: 4px;
+    background: var(--surface);
+  }
   .sidebar-foot { margin-top: 8px; }
   .sidebar .new-link { align-self: start; width: auto; margin-top: 8px; }
   .task-nav { grid-template-columns: repeat(3, minmax(0, 1fr)); }
