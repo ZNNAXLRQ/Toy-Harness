@@ -90,7 +90,7 @@ function recovery(s, ui, resumeKey = 'resume') {
     return button('查看待审批请求', (e) => ui.approval(approval, e.currentTarget), { 'data-focus': 'review', class: 'primary' });
   }
   if (s.turn?.status === 'open' || approval?.decision) {
-    return button('恢复演示轮次', () => ui.resume(s.session.id, approval?.id), { 'data-focus': resumeKey, class: 'primary' });
+    return button('恢复未完成轮次', () => ui.resume(s.session.id, approval?.id), { 'data-focus': resumeKey, class: 'primary' });
   }
   return null;
 }
@@ -210,44 +210,32 @@ function approvals(s, ui) {
 }
 
 function sessions(s, ui) {
-  const input = $('session-search');
-  const render = () => {
-    const term = ui.filters.sessionSearch.trim().toLowerCase();
-    table('session-list', ui.sessions.filter((row) => (!ui.filters.sessionStatus || row.status === ui.filters.sessionStatus) &&
-      `${row.title ?? ''} ${row.id}`.toLowerCase().includes(term)).map((row) => [
-      identity('▤', row.title ?? row.id, row.id), time(row.updated_at), badge(row.status),
-      el('a', { href: ui.chatLink(row.id), class: 'button', 'data-focus': row.id }, row.id === s.session.id ? '打开当前会话' : '打开会话'),
-    ]), '没有符合筛选条件的会话。');
-  };
-  input.value = ui.filters.sessionSearch;
-  input.oninput = () => { ui.filters.sessionSearch = input.value; render(); };
-  select('session-filter', ui.filters.sessionStatus, (value) => { ui.filters.sessionStatus = value; render(); },
-    [['', '全部状态'], ...['idle', 'open', 'waiting_approval', 'completed', 'failed', 'abandoned'].map((key) => [key, labels[key]])]);
-  render();
-  $('new-session-form').onsubmit = (e) => { e.preventDefault(); ui.createSession($('new-session').value); };
-  const searchInput = $('session-search');
-  const searchScope = $('session-search-scope');
-  const renderSearch = async () => {
-    const term = searchInput.value.trim();
-    const target = $('session-search-results');
-    if (!term) { target?.replaceChildren(); return; }
-    const results = await ui.search(term, searchScope.value);
-    if (target) renderSearchResults(ui, target, results);
-  };
-  searchInput.oninput = () => { ui.filters.sessionSearch = searchInput.value; renderSearch(); };
-  searchScope.onchange = renderSearch;
+  if (!s.session) {
+    $('session-detail-content')?.setAttribute('hidden', '');
+    $('session-empty')?.removeAttribute('hidden');
+    return;
+  }
+  $('session-detail-content')?.removeAttribute('hidden');
+  $('session-empty')?.setAttribute('hidden', '');
   fill('session-summary', ...pairs([['会话 ID', s.session.id], ['消息数', s.messages.length],
     ['创建时间', time(s.session.created_at)], ['状态', badge(s.session.status)]]));
   fill($('context-recovery-action') ? 'context-recovery-action' : 'recovery-action', recovery(s, ui) ?? empty('当前没有待恢复的轮次。'));
   // Session details are the single home for recovery, rollback, and context.
-  checkpoints(s, ui);
+  checkpoints(s, ui, { sessionOnly: true });
   context(s, ui);
 }
 
-function checkpoints(s, ui) {
+function checkpoints(s, ui, { sessionOnly = false } = {}) {
   $('checkpoint-form').onsubmit = (e) => { e.preventDefault(); ui.checkpoint($('checkpoint-description').value); };
-  const points = scoped(ui, ui.snapshots.flatMap((snapshot) => snapshot.checkpoints), (c) => c.session_id);
-  scope('checkpoint-scope', ui, () => checkpoints(s, ui));
+  const points = sessionOnly
+    ? [...(s.checkpoints ?? [])].sort((a, b) => (b.created_at ?? -Infinity) - (a.created_at ?? -Infinity))
+    : scoped(ui, ui.snapshots.flatMap((snapshot) => snapshot.checkpoints), (c) => c.session_id);
+  const scopeControl = $('checkpoint-scope');
+  if (sessionOnly) {
+    scopeControl?.closest('.scope-field')?.setAttribute('hidden', '');
+  } else {
+    scope('checkpoint-scope', ui, () => checkpoints(s, ui));
+  }
   const target = $('rollback-target');
   const selected = target.value;
   $('checkpoint-count').textContent = `${points.length} 个检查点`;

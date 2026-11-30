@@ -47,7 +47,7 @@ test('each HTML document owns one stylesheet and works as a static navigation ta
     assert.match(html, /<script type="module" src="\.\.\/js\/app\.js"><\/script>/);
     assert.match(html, /<div id="sidebar-slot"><\/div>\s*<main\b/);
     assert.doesNotMatch(html, /class="sidebar\b|id="session-history"/);
-    assert.match(html, /示例模式/);
+    assert.match(html, /Web 模式/);
   }
 });
 
@@ -56,7 +56,7 @@ test('one inert sidebar fragment owns the navigation markup and link targets', a
   const css = await readFile(new URL('css/sidebar.css', root), 'utf8');
   assert.match(html, /^<aside class="sidebar">[\s\S]*<\/aside>\s*$/);
   assert.doesNotMatch(html, /<!doctype\b|<(?:html|head|body|main|style|script|link)\b|\s(?:style|on[\w-]+|aria-current)\s*=|javascript\s*:/i);
-  assert.match(html, /class="brand"[^>]*>.*<\/div>\s*<a class="button primary new-link" href="sessions.html#new-session">.*<\/a>[\s\S]*<h2[^>]*>工作区<\/h2>\s*<section class="sidebar-search"[\s\S]*<nav\b[^>]*id="session-history"><\/nav>[\s\S]*<nav class="task-nav"/);
+  assert.match(html, /class="brand"[^>]*>.*<\/div>\s*<a class="button primary new-link" href="index.html\?mode=web#new-session">.*<\/a>[\s\S]*<h2[^>]*>工作区<\/h2>\s*<section class="sidebar-search"[\s\S]*<nav\b[^>]*id="session-history"><\/nav>[\s\S]*<nav class="task-nav"/);
   // The markup order is the paint and Tab order: never re-order sidebar blocks
   // with flex `order`, so keyboard focus follows the visible search field.
   assert.doesNotMatch(css, /\.sidebar > [^{]*\{[^}]*\border\s*:/);
@@ -109,4 +109,18 @@ test('tool directories sort default and filtered results by name stably', async 
 
 test('stage acceptance can start the Python suite from a fresh worktree', () => {
   assert.ok(existsSync(ensureProjectEnvironment()), 'expected the locked .venv Python interpreter');
+});
+
+test('stage acceptance entry resolves a browser and runs both suites', async () => {
+  const script = await readFile(new URL('../../scripts/run-tests.ps1', import.meta.url), 'utf8');
+  assert.match(script, /TOY_HARNESS_BROWSER/);
+  assert.match(script, /Google\\Chrome\\Application\\chrome\.exe/);
+  assert.match(script, /Microsoft\\Edge\\Application\\msedge\.exe/);
+  assert.match(script, /uv sync --locked/);
+  assert.match(script, /node --test tests\/web-ui tests\/test_chat_modules\.mjs tests\/test_operation_model\.mjs/);
+  assert.match(script, /uv run --no-sync pytest -q -ra/);
+  const browser = await readFile(new URL('./browser.test.mjs', import.meta.url), 'utf8');
+  assert.match(browser, /function resolveBrowser\(/);
+  assert.match(browser, /function browserExecutable\(\)/);
+  assert.match(browser, /function pythonLauncher\(\)/);
 });
