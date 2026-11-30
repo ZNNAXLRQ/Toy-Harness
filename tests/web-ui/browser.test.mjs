@@ -33,8 +33,9 @@ async function offlineServer(t) {
   const repo = fileURLToPath(new URL('../../', import.meta.url));
   const python = process.platform === 'win32' ? ['Scripts', 'python.exe'] : ['bin', 'python'];
   const venvPython = join(repo, '.venv', ...python);
-  const command = existsSync(venvPython) ? venvPython : 'uv';
-  const commandArgs = existsSync(venvPython) ? ['-m'] : ['run', 'python', '-m'];
+  const isolatedEnvironment = process.env.UV_PROJECT_ENVIRONMENT?.trim();
+  const command = isolatedEnvironment || !existsSync(venvPython) ? 'uv' : venvPython;
+  const commandArgs = command === 'uv' ? ['run', '--no-sync', 'python', '-m'] : ['-m'];
   const log = await open(logPath, 'w');
   const server = spawn(command, [...commandArgs, 'app.web', '--workspace', workspace,
     '--offline', '--port', String(port)], { cwd: repo, stdio: ['ignore', log.fd, log.fd] });
