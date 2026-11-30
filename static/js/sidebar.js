@@ -16,6 +16,7 @@ export async function mountSidebar(slot) {
   slot.replaceWith(sidebar);
   sidebar.addEventListener('focusin', (event) => {
     if (event.target.matches('.sidebar a, .sidebar input, .sidebar select, .sidebar button')) {
+      const isGlobalSearch = event.target.id === 'global-search';
       const reveal = () => {
         let visible = false;
         for (let attempt = 0; attempt < 3; attempt++) {
@@ -30,11 +31,21 @@ export async function mountSidebar(slot) {
         }
         if (!visible) requestAnimationFrame(reveal);
       };
-      if (event.target.id === 'global-search') {
-        sidebar.scrollTop = 0;
-        window.scrollTo(0, 0);
+      if (isGlobalSearch) {
+        const resetSearchPosition = () => {
+          sidebar.scrollTop = 0;
+          sidebar.querySelector('.history-nav')?.scrollTo(0, 0);
+          window.scrollTo(0, 0);
+          reveal();
+        };
+        resetSearchPosition();
+        requestAnimationFrame(() => {
+          resetSearchPosition();
+          requestAnimationFrame(resetSearchPosition);
+        });
+      } else {
+        event.target.scrollIntoView({ block: 'nearest', inline: 'nearest' });
       }
-      event.target.scrollIntoView({ block: 'nearest', inline: 'nearest' });
       reveal();
       requestAnimationFrame(reveal);
     }
