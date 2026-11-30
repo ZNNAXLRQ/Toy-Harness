@@ -79,13 +79,12 @@ python -m http.server 8765 --bind 127.0.0.1 --directory static
 node --test tests/web-ui
 ```
 
-完整回归还包括聊天输入与操作投影的 Node 用例以及 Python 用例；先运行 `uv sync`，再在仓库根目录执行：
+完整回归还包括聊天输入与操作投影的 Node 用例以及 Python 用例，统一走脚本入口 `scripts/run-acceptance.ps1`。脚本会进入自身所在的仓库根目录，依次执行 `uv sync --locked`、上面的 Node 用例和 `uv run --no-sync python -m pytest -q -ra`，任一步失败都以该步的退出码结束：
 
 ```powershell
-node --test tests/web-ui tests/test_chat_modules.mjs tests/test_operation_model.mjs
-uv run python -m pytest -q
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/run-acceptance.ps1
 ```
 
-`.venv` 按工作树隔离：新建的 git worktree 需要先在该目录执行 `uv sync`，否则直接调用 `.venv/Scripts/python.exe` 会因文件不存在而退出。
+新建的 git worktree 不需要手工创建 `.venv`：脚本会在当前工作树内按 `uv.lock` 同步依赖，本地与工作流共用这一条命令。
 
-浏览器验收另需 Node.js 22+ 和本机 Chromium 系浏览器。先运行 `uv sync`，将 `TOY_HARNESS_BROWSER` 设为 Chrome、Edge 或 Chromium 的可执行文件绝对路径后运行同一命令。浏览器用例会启动独立的静态演示和离线 Web 服务；未设置浏览器路径时只跳过浏览器用例，静态契约与服务回归仍会执行。
+浏览器验收另需 Node.js 22+ 和本机 Chromium 系浏览器。将 `TOY_HARNESS_BROWSER` 设为 Chrome、Edge 或 Chromium 的可执行文件绝对路径后运行同一脚本。浏览器用例会启动独立的静态演示和离线 Web 服务；未设置浏览器路径时只跳过浏览器用例，静态契约与服务回归仍会执行。

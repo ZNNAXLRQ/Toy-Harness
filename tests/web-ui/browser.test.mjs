@@ -78,11 +78,16 @@ test('browser: offline Web runs, current-turn events, live directory and isolate
   const text = (selector) => evaluate(`document.querySelector(${JSON.stringify(selector)})?.textContent ?? ''`);
   const waitText = (selector, value) => until(async () => (await text(selector)).includes(value), value);
   const ready = (page) => until(() => evaluate(`document.querySelector('#page[data-page=${page}]:not([hidden])[aria-busy="false"]') !== null`), page);
-  const send = (prompt) => evaluate(`{
-    document.querySelector('#message').value = ${JSON.stringify(prompt)};
-    document.querySelector('#composer').requestSubmit();
-    document.querySelector('#send').disabled;
-  }`);
+  const send = async (prompt) => {
+    // A submission is ignored while the previous run is still streaming, so
+    // wait for the composer to become idle before driving the next turn.
+    await until(() => evaluate('!document.querySelector("#send").disabled'), 'composer is idle');
+    return evaluate(`{
+      document.querySelector('#message').value = ${JSON.stringify(prompt)};
+      document.querySelector('#composer').requestSubmit();
+      document.querySelector('#send').disabled;
+    }`);
+  };
 
   // Seed the demo on this exact origin and tab before using Web mode.
   await navigate('/html/index.html');
@@ -731,17 +736,46 @@ test('browser: workspace history, task ownership, settings keyboard, responsive 
     assert.ok(crowded.scrollHeight > crowded.clientHeight, viewport);
     if (short) continue;
 
-    await setLayoutViewport(...viewports[i]);
-    const point = await layout.evaluate(`{
+    const [width, height] = viewports[i];
+    await setLayoutViewport(width, height);
+    // Wheel input only reaches the fronted tab, so raise this document first
+    // and wait for the emulated viewport and the container hit target to settle.
+    await layout.run('Page.bringToFront');
+    await until(() => layout.evaluate(`innerWidth === ${width} && innerHeight === ${height}`),
+      `layout viewport ${viewport}`);
+    const wheelTarget = () => layout.evaluate(`{
       window.scrollTo(0, 0);
       const history = document.querySelector('#session-history');
       history.scrollTop = 0;
       const { left, top, width, height } = history.getBoundingClientRect();
-      ({ x: left + width / 2, y: top + height / 2 });
+      const x = left + width / 2;
+      const y = top + height / 2;
+      const hit = document.elementFromPoint(x, y);
+      ({
+        point: { x, y },
+        ready: scrollY === 0 && document.querySelector('.sidebar').scrollTop === 0 &&
+          history.scrollTop === 0 && hit !== null && history.contains(hit),
+      });
     }`);
-    await layout.run('Input.dispatchMouseEvent', { type: 'mouseWheel', ...point, deltaX: 0, deltaY: 120 });
-    await until(() => layout.evaluate('document.querySelector("#session-history").scrollTop > 0'), `history scrolls at ${viewport}`);
-    assert.deepEqual(await layout.evaluate('[scrollY, document.querySelector(".sidebar").scrollTop]'), [0, 0], viewport);
+    const scrollState = () => layout.evaluate(`{
+      const history = document.querySelector('#session-history');
+      ({ scrolled: history.scrollTop > 0, page: scrollY,
+        sidebar: document.querySelector('.sidebar').scrollTop });
+    }`);
+    const reset = await until(async () => {
+      const target = await wheelTarget();
+      return target.ready ? target : null;
+    }, `history container is hit-testable at ${viewport}`);
+    let scrolled;
+    for (let attempt = 0; attempt < 3 && !scrolled?.scrolled; attempt++) {
+      await layout.run('Input.dispatchMouseEvent', { type: 'mouseWheel', ...reset.point, deltaX: 0, deltaY: 120 });
+      for (let check = 0; check < 20 && !scrolled?.scrolled; check++) {
+        scrolled = await scrollState();
+        if (!scrolled.scrolled) await sleep(50);
+      }
+    }
+    assert.ok(scrolled?.scrolled, `history scrolls at ${viewport}`);
+    assert.deepEqual([scrolled.page, scrolled.sidebar], [0, 0], viewport);
   }
   assert.equal(many[1].height - many[0].height, viewports[1][1] - viewports[0][1]);
   assert.equal(many[1].taskTop - many[0].taskTop, many[1].height - many[0].height);
