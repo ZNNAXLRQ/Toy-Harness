@@ -1,5 +1,6 @@
 ﻿import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { once } from 'node:events';
 import { mkdir, mkdtemp, open, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
@@ -9,9 +10,56 @@ import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 
-const executable = process.env.TOY_HARNESS_BROWSER;
+// The stage entry may invoke this file directly (without scripts/run-acceptance.ps1),
+// so mirror that script's browser discovery instead of only honouring the env var.
+function resolveBrowser() {
+  const configured = process.env.TOY_HARNESS_BROWSER;
+  if (configured) return configured;
+
+  const programFiles = process.env.ProgramFiles ?? '';
+  const programFilesX86 = process.env['ProgramFiles(x86)'] ?? '';
+  const localAppData = process.env.LOCALAPPDATA ?? '';
+  const candidates = process.platform === 'win32' ? [
+    join(programFiles, 'Google', 'Chrome', 'Application', 'chrome.exe'),
+    join(programFilesX86, 'Google', 'Chrome', 'Application', 'chrome.exe'),
+    join(localAppData, 'Google', 'Chrome', 'Application', 'chrome.exe'),
+    join(programFiles, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+    join(programFilesX86, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+    join(localAppData, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+  ] : process.platform === 'darwin' ? [
+    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+    '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
+    '/Applications/Chromium.app/Contents/MacOS/Chromium',
+  ] : [
+    '/usr/bin/google-chrome',
+    '/usr/bin/google-chrome-stable',
+    '/usr/bin/chromium',
+    '/usr/bin/chromium-browser',
+    '/usr/bin/microsoft-edge',
+    '/snap/bin/chromium',
+  ];
+  return candidates.find((candidate) => candidate && existsSync(candidate)) ?? null;
+}
+
+const executable = resolveBrowser();
+const repo = fileURLToPath(new URL('../../', import.meta.url));
 const root = new URL('../../static/', import.meta.url);
 const mime = { html: 'text/html', css: 'text/css', js: 'application/javascript' };
+
+// A fresh worktree has no `.venv`, and the stage entry runs Python right after
+// these tests.  Prepare the locked environment once, exactly like the strict script.
+function ensureProjectEnvironment() {
+  const python = process.platform === 'win32'
+    ? join(repo, '.venv', 'Scripts', 'python.exe') : join(repo, '.venv', 'bin', 'python');
+  if (existsSync(python)) return python;
+  const sync = spawnSync('uv', ['sync', '--locked'], { cwd: repo, encoding: 'utf8' });
+  if (sync.error) throw new Error(`uv sync --locked could not start: ${sync.error.message}`);
+  if (sync.status !== 0) {
+    throw new Error(`uv sync --locked exited ${sync.status}\n${(sync.stderr || '').trim().split(/\r?\n/).slice(-10).join('\n')}`);
+  }
+  if (!existsSync(python)) throw new Error(`uv sync --locked did not create ${python}`);
+  return python;
+}
 
 async function evaluateIn(run, expression) {
   const { result, exceptionDetails } = await run('Runtime.evaluate', { expression, returnByValue: true });
@@ -20,6 +68,7 @@ async function evaluateIn(run, expression) {
 }
 
 async function offlineServer(t) {
+  ensureProjectEnvironment();
   const reservation = createServer().listen(0, '127.0.0.1');
   await once(reservation, 'listening');
   const port = reservation.address().port;
@@ -29,7 +78,6 @@ async function offlineServer(t) {
   const logPath = join(temp, 'server.log');
   await mkdir(workspace);
   await writeFile(join(workspace, 'hello.txt'), 'hello Web UI');
-  const repo = fileURLToPath(new URL('../../', import.meta.url));
   const command = 'uv';
   const commandArgs = ['run', '--no-sync', 'python', '-m'];
   const log = await open(logPath, 'w');
@@ -126,8 +174,14 @@ async function browser(t) {
   return { tab, exceptions, requests };
 }
 
+test('prepares the locked project environment for the stage Python entry', () => {
+  const python = ensureProjectEnvironment();
+  assert.ok(existsSync(python), `${python} must exist after preparation`);
+});
+
 test('browser: real Web lifecycle, current-session settings, and responsive navigation', {
-  skip: !executable && 'Set TOY_HARNESS_BROWSER to run Chromium acceptance', timeout: 45_000,
+  skip: !executable && 'Install Chrome, Edge or Chromium, or set TOY_HARNESS_BROWSER, to run Chromium acceptance',
+  timeout: 45_000,
 }, async (t) => {
   assert.equal(typeof WebSocket, 'function', 'Browser acceptance requires Node.js 22+');
   const origin = await offlineServer(t);
