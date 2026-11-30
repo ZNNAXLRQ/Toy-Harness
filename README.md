@@ -86,3 +86,11 @@ node --test tests/web-ui
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\run-acceptance.ps1
 ```
+
+脚本只向标准输出和标准错误写日志，不在工作树中生成或覆盖任何文件。需要留档时用进程级重定向把整次运行写到仓库之外，再查看退出码：
+
+```powershell
+$log = Join-Path $env:TEMP 'toy-harness-acceptance.log'
+$process = Start-Process powershell -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', '.\scripts\run-acceptance.ps1' -RedirectStandardOutput $log -RedirectStandardError "$log.err" -PassThru -Wait
+$process.ExitCode   # 0 表示通过；运行前后 git status --porcelain 都应无输出
+```
