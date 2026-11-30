@@ -27,7 +27,8 @@ if (-not $browser) {
 }
 
 $env:TOY_HARNESS_BROWSER = $browser
-uv sync --locked
+$syncOutput = Join-Path $PWD 'acceptance-uv-sync.log'
+cmd /c "uv sync --locked > `"$syncOutput`" 2>&1"
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 node --test tests/web-ui tests/test_chat_modules.mjs tests/test_operation_model.mjs
