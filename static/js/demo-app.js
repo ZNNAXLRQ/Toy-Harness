@@ -329,7 +329,6 @@ async function start() {
       });
     }
     initGlobalSearch();
-    initGlobalSearch();
     const [workspace] = await service.listWorkspaces();
     sessionRows = workspace.sessions;
     const requested = urlSession();
