@@ -32,7 +32,7 @@ from typing import Any
 from app.common.api.agent_loop import TurnOutcome
 from app.common.api.agents_md_loader import AgentsMdLoader
 from app.common.api.approval_service import ApprovalService
-from app.common.api.context_manager import ContextManager
+from app.common.api.context_manager import ContextBudgetExceeded, ContextManager, HistoryInfo
 from app.common.api.llm_provider import CompletionRequest, LLMProvider
 from app.common.api.state_store import (
     TERMINAL_SESSION_STATUSES,
@@ -288,6 +288,9 @@ class TurnEngine:
                 outcome = await self._model_step(session_id, progress, document)
                 if outcome is not None:
                     return outcome
+        except ContextBudgetExceeded as error:
+            return TurnOutcome(session_id, TurnStatus.OPEN, error=str(error),
+                               iterations=progress.iteration, tokens=progress.tokens)
         except (ConflictError, EventContractError):
             # 并发争用 → 交给调用方（409）；事件 payload 错 → 代码 bug，不能被吞。
             raise
@@ -308,21 +311,27 @@ class TurnEngine:
         prefix, agents_version = self._build_prefix(document)
         await self._sync_prefix(session_id, prefix, agents_version)
 
-        wire_messages = await self._wire_messages(session_id)
+        wire_messages, sources = await self._wire_messages(session_id)
         if self.context.should_compact():
             summary = await self.context.build_summary(session_id, wire_messages)
             if summary:
                 await self.state.append_message(session_id, MessageRole.SUMMARY, summary)
-                wire_messages = await self._wire_messages(session_id)
+                wire_messages, sources = await self._wire_messages(session_id)
 
+        load_requirements = getattr(self.state, "load_requirements", None)
+        requirements = await load_requirements(session_id) if load_requirements else {}
+        tools = list(self.tools.schemas)
         prepared = await self.context.prepare(
-            session_id, prefix, wire_messages, budget=self.config.token_budget
+            session_id, prefix, wire_messages, budget=self.config.token_budget,
+            history=HistoryInfo(sources, requirements, tools),
         )
+        if prepared.summary:
+            await self.state.append_message(session_id, MessageRole.SUMMARY, prepared.summary)
         response = await self.provider.complete(
             CompletionRequest(
                 prefix=prepared.prefix,
                 messages=prepared.messages,
-                tools=list(self.tools.schemas),
+                tools=tools,
             )
         )
         progress.record_response(response)
@@ -695,7 +704,7 @@ class TurnEngine:
                 return await self._message_seq(session_id, call.message_id)
         return 0
 
-    async def _wire_messages(self, session_id: str) -> list[dict[str, Any]]:
+    async def _wire_messages(self, session_id: str) -> tuple[list[dict[str, Any]], list[tuple[int, str, str]]]:
         messages = await self.state.list_messages(session_id)
         calls_by_message: dict[str, list[Any]] = defaultdict(list)
         for call in await self.state.list_tool_calls(session_id):
@@ -703,8 +712,11 @@ class TurnEngine:
                 calls_by_message[call.message_id].append(call)
 
         wire: list[dict[str, Any]] = []
+        sources = []
         for message in messages:
             role = message.role
+            if role != MessageRole.SYSTEM.value:
+                sources.append((message.seq, role, message.id))
             if role == MessageRole.TOOL.value:
                 wire.append(
                     {
@@ -737,7 +749,7 @@ class TurnEngine:
                 continue  # 系统提示在前缀里，不重复
             else:
                 wire.append({"role": "user", "content": message.content or ""})
-        return wire
+        return wire, sources
 
     @staticmethod
     def _parse_arguments(raw: str | None) -> dict[str, Any] | ToolResult:

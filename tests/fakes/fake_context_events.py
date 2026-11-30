@@ -23,6 +23,7 @@ class PassThroughContext:
         messages: Sequence[Mapping[str, Any]],
         *,
         budget: int | None = None,
+        history=None,
     ) -> PreparedContext:
         self._calls += 1
         prepared = PreparedContext(

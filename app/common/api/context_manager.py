@@ -15,8 +15,20 @@ prefix 一旦被裁，供应商的 prefix cache 每轮都失效——两个「�
 再判断轮次状态（见 ``state_store`` 的规则）。
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Mapping, Protocol, Sequence
+
+
+@dataclass(frozen=True)
+class HistoryInfo:
+    # One persisted (sequence, role, id) per wire message; system rows are excluded.
+    sources: Sequence[tuple[int, str, str]]
+    requirements: Mapping[str, Any] = field(default_factory=dict)
+    tools: Sequence[Mapping[str, Any]] = ()
+
+
+class ContextBudgetExceeded(Exception):
+    """Protected input exceeds budget. The caller may resume the open turn."""
 
 
 @dataclass(frozen=True)
@@ -28,6 +40,7 @@ class PreparedContext:
     estimated_tokens: int
     trimmed_messages: int = 0
     needs_summary: bool = False
+    summary: str | None = None
 
 
 class ContextManager(Protocol):
@@ -38,6 +51,7 @@ class ContextManager(Protocol):
         messages: Sequence[Mapping[str, Any]],
         *,
         budget: int | None = None,
+        history: HistoryInfo | None = None,
     ) -> PreparedContext:
         """按预算裁剪尾部并估算 token；prefix 原样返回，不裁不改。"""
         ...
