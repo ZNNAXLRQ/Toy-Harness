@@ -6,6 +6,8 @@ import pytest
 from app.common.api.llm_provider import ModelResponse, ModelToolCall
 from app.common.api.state_store import ToolCallStatus
 from app.common.exception import ConflictError
+from app.core.config.settings import HarnessSettings
+from app.state.persistence.factory import create_stores
 from app.state.persistence.store import SqliteStore
 
 
@@ -55,3 +57,12 @@ async def test_independent_stores_claim_once_and_recover_unknown(tmp_path):
     assert (await reopened.peek_open_turn(sid)).notes["in_flight"] == ["c1"]
     assert (await reopened.load_open_turn(sid)).notes["unknown_calls"] == ["c1"]
     assert await reopened.load_open_turn(sid) is None
+
+
+async def test_factory_opens_configured_database(tmp_path):
+    settings = HarnessSettings()
+    settings.database.path = str(tmp_path / "configured.db")
+    state, _ = create_stores(settings)
+    session = await state.create_session(title="factory")
+    reopened, _ = create_stores(settings)
+    assert (await reopened.load_session(session.id)).title == "factory"
