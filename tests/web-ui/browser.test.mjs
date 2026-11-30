@@ -10,11 +10,16 @@ import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 
-// The stage entry may invoke this file directly (without scripts/run-acceptance.ps1),
-// so mirror that script's browser discovery instead of only honouring the env var.
+// The stage entry may invoke this file directly (without an acceptance script),
+// so discover the browser the same way those scripts do. An explicit
+// TOY_HARNESS_BROWSER must exist (misconfiguration fails instead of silently
+// skipping); the resolved path is exported so the whole run uses it.
 function resolveBrowser() {
-  const configured = process.env.TOY_HARNESS_BROWSER;
-  if (configured) return configured;
+  const configured = (process.env.TOY_HARNESS_BROWSER || '').trim();
+  if (configured) {
+    if (!existsSync(configured)) throw new Error(`TOY_HARNESS_BROWSER not found: ${configured}`);
+    return configured;
+  }
 
   const programFiles = process.env.ProgramFiles ?? '';
   const programFilesX86 = process.env['ProgramFiles(x86)'] ?? '';
@@ -42,12 +47,13 @@ function resolveBrowser() {
 }
 
 const executable = resolveBrowser();
-const repo = fileURLToPath(new URL('../../', import.meta.url));
+if (executable) process.env.TOY_HARNESS_BROWSER = executable;
 const root = new URL('../../static/', import.meta.url);
+const repo = fileURLToPath(new URL('../../', import.meta.url));
 const mime = { html: 'text/html', css: 'text/css', js: 'application/javascript' };
 
 // A fresh worktree has no `.venv`, and the stage entry runs Python right after
-// these tests.  Prepare the locked environment once, exactly like the strict script.
+// these tests. Prepare the locked environment once, exactly like the entry script.
 function ensureProjectEnvironment() {
   const python = process.platform === 'win32'
     ? join(repo, '.venv', 'Scripts', 'python.exe') : join(repo, '.venv', 'bin', 'python');
@@ -59,6 +65,16 @@ function ensureProjectEnvironment() {
   }
   if (!existsSync(python)) throw new Error(`uv sync --locked did not create ${python}`);
   return python;
+}
+
+// Boot the offline Web app without assuming a repository-relative
+// interpreter: use the synced .venv when present, otherwise let uv resolve
+// the locked environment (the acceptance entry runs `uv sync --locked` first).
+function pythonLauncher() {
+  const venvPython = join(repo, '.venv',
+    ...(process.platform === 'win32' ? ['Scripts', 'python.exe'] : ['bin', 'python']));
+  if (existsSync(venvPython)) return { command: venvPython, args: ['-m'] };
+  return { command: 'uv', args: ['run', 'python', '-m'] };
 }
 
 async function evaluateIn(run, expression) {
@@ -78,8 +94,7 @@ async function offlineServer(t) {
   const logPath = join(temp, 'server.log');
   await mkdir(workspace);
   await writeFile(join(workspace, 'hello.txt'), 'hello Web UI');
-  const command = 'uv';
-  const commandArgs = ['run', '--no-sync', 'python', '-m'];
+  const { command, args: commandArgs } = pythonLauncher();
   const log = await open(logPath, 'w');
   const server = spawn(command, [...commandArgs, 'app.web', '--workspace', workspace,
     '--offline', '--port', String(port)], { cwd: repo, stdio: ['ignore', log.fd, log.fd] });

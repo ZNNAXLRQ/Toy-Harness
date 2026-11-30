@@ -73,3 +73,17 @@ test('tool directories sort default and filtered results by name stably', async 
   assert.match(webApp, /a\.index - b\.index/);
   assert.match(views, /a\.index - b\.index/);
 });
+
+test('stage acceptance entry resolves a browser and runs both suites', async () => {
+  const script = await readFile(new URL('../../scripts/run-tests.ps1', import.meta.url), 'utf8');
+  assert.match(script, /TOY_HARNESS_BROWSER/);
+  assert.match(script, /Google\\Chrome\\Application\\chrome\.exe/);
+  assert.match(script, /Microsoft\\Edge\\Application\\msedge\.exe/);
+  assert.match(script, /uv sync --locked/);
+  assert.match(script, /node --test tests\/web-ui tests\/test_chat_modules\.mjs tests\/test_operation_model\.mjs/);
+  assert.match(script, /uv run --no-sync pytest -q -ra/);
+  const browser = await readFile(new URL('./browser.test.mjs', import.meta.url), 'utf8');
+  assert.match(browser, /function resolveBrowser\(\)/);
+  assert.match(browser, /process\.env\.TOY_HARNESS_BROWSER = executable/);
+  assert.match(browser, /function pythonLauncher\(\)/);
+});
