@@ -14,5 +14,14 @@ export async function mountSidebar(slot) {
     if (target.pathname === location.pathname) link.setAttribute('aria-current', 'page');
   }
   slot.replaceWith(sidebar);
+  sidebar.addEventListener('focusin', (event) => {
+    if (event.target.matches('.sidebar a, .sidebar input, .sidebar select, .sidebar button')) {
+      const sidebarBox = sidebar.getBoundingClientRect();
+      const targetBox = event.target.getBoundingClientRect();
+      if (targetBox.top < sidebarBox.top) sidebar.scrollTop -= sidebarBox.top - targetBox.top;
+      if (targetBox.bottom > sidebarBox.bottom) sidebar.scrollTop += targetBox.bottom - sidebarBox.bottom;
+      event.target.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    }
+  });
   return sidebar;
 }
