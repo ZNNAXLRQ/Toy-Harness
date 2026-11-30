@@ -21,7 +21,11 @@ test('acceptance entry syncs uv, then runs the Node suite and pytest behind one 
   assert.doesNotMatch(script, worktreeInterpreter);
 });
 
-test('automated callers reuse the entry instead of a pre-built worktree interpreter', async () => {
+// 本用例只静态核对仓库内可提交的调用方：README 与 GitHub Actions。
+// 本地工作流保存的阶段测试命令（stageTestCommand / test）属于运行时配置，
+// 不在仓库内，无法由本用例断言；它必须由工作流维护方配置成
+// `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/run-acceptance.ps1`。
+test('repository README and GitHub Actions call the entry instead of a pre-built worktree interpreter', async () => {
   for (const file of ['README.md', '.github/workflows/ci.yml']) {
     const text = await read(file);
     assert.match(text, /run-acceptance\.ps1/, `${file} 应调用统一验收入口`);
