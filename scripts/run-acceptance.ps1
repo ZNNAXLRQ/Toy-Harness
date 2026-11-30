@@ -25,6 +25,9 @@ if (-not $browser) {
 }
 
 $env:TOY_HARNESS_BROWSER = $browser
+uv sync --locked
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
 node --test tests/web-ui tests/test_chat_modules.mjs tests/test_operation_model.mjs
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
