@@ -33,7 +33,10 @@ test('one inert sidebar fragment owns the navigation markup and link targets', a
   const css = await readFile(new URL('css/sidebar.css', root), 'utf8');
   assert.match(html, /^<aside class="sidebar">[\s\S]*<\/aside>\s*$/);
   assert.doesNotMatch(html, /<!doctype\b|<(?:html|head|body|main|style|script|link)\b|\s(?:style|on[\w-]+|aria-current)\s*=|javascript\s*:/i);
-  assert.match(html, /class="brand"[^>]*>.*<\/div>\s*<a class="button primary new-link" href="sessions.html#new-session">.*<\/a>[\s\S]*<h2[^>]*>工作区<\/h2>[\s\S]*<section class="sidebar-search"[\s\S]*<nav\b[^>]*id="session-history"><\/nav>[\s\S]*<nav class="task-nav"/);
+  assert.match(html, /class="brand"[^>]*>.*<\/div>\s*<a class="button primary new-link" href="sessions.html#new-session">.*<\/a>[\s\S]*<h2[^>]*>工作区<\/h2>\s*<nav\b[^>]*id="session-history"><\/nav>[\s\S]*<section class="sidebar-search"[\s\S]*<nav class="task-nav"/);
+  const visualOrder = (name) => Number(css.match(new RegExp(`\\.sidebar > \\.${name} \\{ order: (\\d+); \\}`))?.[1]);
+  assert.deepEqual(['brand', 'new-link', 'nav-label', 'sidebar-search', 'history-nav', 'task-nav', 'sidebar-foot']
+    .map(visualOrder), [1, 2, 3, 4, 5, 6, 7]);
   const nav = html.match(/<nav class="task-nav"[^>]*>([\s\S]+?)<\/nav>/)[1];
   assert.deepEqual([...nav.matchAll(/<a href="([^"]+)"/g)].map(([, href]) => href),
     ['tasks.html', 'approvals.html', 'sessions.html', 'subagents.html', 'tools.html', 'audit.html']);

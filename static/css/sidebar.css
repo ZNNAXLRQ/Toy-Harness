@@ -15,6 +15,16 @@
   background: var(--surface);
 }
 .sidebar > :not(.history-nav) { flex: none; }
+/* The markup order is the Tab order (workspace history -> workspace search ->
+   task navigation). Flex order keeps the same search field directly under the
+   "工作区" label while the history list scrolls on its own. */
+.sidebar > .brand { order: 1; }
+.sidebar > .new-link { order: 2; }
+.sidebar > .nav-label { order: 3; }
+.sidebar > .sidebar-search { order: 4; }
+.sidebar > .history-nav { order: 5; }
+.sidebar > .task-nav { order: 6; }
+.sidebar > .sidebar-foot { order: 7; }
 .brand, .sidebar-foot { display: flex; align-items: center; gap: 10px; min-width: 0; }
 .brand { padding: 0 4px; font-size: 18px; white-space: nowrap; }
 .logo { display: inline-grid; flex: none; place-items: center; font-weight: 750; width: 36px; height: 36px; border-radius: 12px; background: var(--primary); color: #fff; font-size: 13px; }
@@ -31,6 +41,7 @@
   min-block-size: 3rem;
   grid-template-columns: minmax(0, 1fr);
   overflow-y: auto;
+  overscroll-behavior: contain;
   scrollbar-gutter: stable;
   padding: 5px;
 }
@@ -63,16 +74,7 @@
     overflow-y: auto;
     overscroll-behavior: contain;
   }
-  .sidebar-search {
-    position: sticky;
-    top: -1px;
-    z-index: 20;
-    padding-block: 4px;
-    background: var(--surface);
-    isolation: isolate;
-  }
-  .sidebar-search .field,
-  .sidebar-search .field input { position: relative; z-index: 1; }
+  .sidebar-search { padding-block: 4px; }
   .sidebar-foot { margin-top: 8px; }
   .sidebar .new-link { align-self: start; width: auto; margin-top: 8px; }
   .task-nav { grid-template-columns: repeat(3, minmax(0, 1fr)); }

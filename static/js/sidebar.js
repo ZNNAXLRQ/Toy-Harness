@@ -14,39 +14,9 @@ export async function mountSidebar(slot) {
     if (target.pathname === location.pathname) link.setAttribute('aria-current', 'page');
   }
   slot.replaceWith(sidebar);
-  sidebar.addEventListener('focusin', (event) => {
-    if (event.target.matches('.sidebar a, .sidebar input, .sidebar select, .sidebar button')) {
-      const isGlobalSearch = event.target.id === 'global-search';
-      const reveal = () => {
-        const sidebarBox = sidebar.getBoundingClientRect();
-        const targetBox = event.target.getBoundingClientRect();
-        const visibleTop = Math.max(sidebarBox.top, 0);
-        const visibleBottom = Math.min(sidebarBox.bottom, window.innerHeight);
-        const visible = targetBox.top >= visibleTop && targetBox.bottom <= visibleBottom;
-        if (!visible) {
-          sidebar.scrollTop += targetBox.top < visibleTop
-            ? targetBox.top - visibleTop
-            : targetBox.bottom - visibleBottom;
-          requestAnimationFrame(reveal);
-        }
-      };
-      if (isGlobalSearch) {
-        // Center the focused control in the outer scroller. This is more
-        // reliable than resetting scrollTop on compact viewports, where the
-        // browser's focus scrolling and the nested history scroller compete.
-        event.target.focus({ preventScroll: true });
-        sidebar.querySelector('.history-nav')?.scrollTo(0, 0);
-        sidebar.scrollTop = 0;
-        window.scrollTo(0, 0);
-        event.target.scrollIntoView({ block: 'nearest', inline: 'nearest' });
-        window.scrollTo(0, 0);
-        requestAnimationFrame(reveal);
-      } else {
-        event.target.scrollIntoView({ block: 'nearest', inline: 'nearest' });
-      }
-      reveal();
-      requestAnimationFrame(reveal);
-    }
-  });
+  // Native focus scrolling already reveals nested entries: the browser scrolls
+  // the history list and then the sidebar only when the target is outside it.
+  // Custom scroll math here used to fight the browser and hide #global-search
+  // on short viewports, so the markup order now matches the Tab sequence.
   return sidebar;
 }
