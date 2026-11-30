@@ -87,7 +87,8 @@ function initGlobalSearch() {
       if (result.type === 'message' && result.anchor) url.searchParams.set('message', result.id);
       return el('a', { class: 'search-result', href: `${url.pathname}${url.search}`, 'data-session-id': result.session_id,
         'data-result-type': result.type }, el('strong', {}, result.label || result.type),
-        el('span', { class: 'meta' }, `${result.type} · ${result.session_id}`));
+        el('span', { class: 'result-meta' }, el('span', {}, ({ session: '会话', message: '消息', operation: '操作', event: '事件' }[result.type] ?? result.type)),
+          el('span', {}, result.status || '已记录'), el('span', {}, result.session_title || sessionRows.find((row) => row.id === result.session_id)?.title || '当前会话')));
     }) : [el('p', { class: 'empty' }, '没有匹配结果。')]));
   };
 }
@@ -328,7 +329,6 @@ async function start() {
   $('retry').hidden = true;
   try {
     sidebar ??= await mountSidebar($('sidebar-slot'));
-    initGlobalSearch();
     initGlobalSearch();
     const [workspace] = await service.listWorkspaces();
     sessionRows = workspace.sessions;

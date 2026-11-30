@@ -4,7 +4,7 @@ import { createWebService } from './web-service.js';
 import { projectOperations } from './operation-model.js';
 import { mountProviderSettings } from './settings-provider.js';
 import { createBrowserSession, findBrowserSession, loadSessionHistory, saveSessionHistory, stableTurnId } from './session-history.js';
-import { searchBrowserSessions, searchHref } from './session-search.js';
+import { searchBrowserSessions, searchHref, sessionTurnMatches } from './session-search.js';
 import { renderMarkdown } from './markdown.js';
 import { bindChatInput } from './chat-input.js';
 
@@ -69,7 +69,13 @@ function detailUrl(id, anchor = '') {
 function searchRows(query, scope = 'workspace') {
   return searchBrowserSessions(sessions, query, { scope, sessionId: currentSessionId });
 }
-function renderSearch(target, rows) { target.replaceChildren(...(rows.length ? rows.map((r) => el('a', { class: 'search-result', href: searchHref(r) }, el('strong', {}, r.label), el('span', { class: 'meta' }, `${r.type} · ${r.session_id}${r.anchor ? ` · ${r.anchor}` : ''}`))) : [el('p', { class: 'empty' }, '没有匹配结果。')])); }
+const searchType = (result) => ({ session: '会话', message: '消息', operation: '操作', event: '事件' }[result.type] ?? result.type);
+function renderSearch(target, rows) {
+  target.replaceChildren(...(rows.length ? rows.map((result) => el('a', { class: 'search-result', href: searchHref(result) },
+    el('strong', {}, result.label || result.type),
+    el('span', { class: 'result-meta' }, el('span', {}, searchType(result)), el('span', {}, result.status || '已记录'),
+      el('span', {}, result.session_title || '当前会话')))) : [el('p', { class: 'empty' }, '没有匹配结果。')]));
+}
 
 function renderNavigation() {
   const selector = $('session-select');
@@ -235,9 +241,12 @@ function initChat() {
   const conversationSearch = $('conversation-search');
   const conversationResults = $('conversation-results');
   const renderHistory = () => {
-    const query = conversationSearch?.value.trim().toLocaleLowerCase() ?? '';
-    const turns = session.turns.filter((turn) => !query || `${turn.prompt} ${turn.response}`.toLocaleLowerCase().includes(query));
-    if (conversationResults) query ? renderSearch(conversationResults, searchRows(query, 'session')) : conversationResults.replaceChildren();
+    const query = conversationSearch?.value.trim() ?? '';
+    const turns = session.turns.filter((turn) => sessionTurnMatches(turn, query));
+    if (conversationResults) {
+      conversationResults.replaceChildren();
+      if (query) conversationResults.textContent = turns.length ? `${turns.length} 个匹配轮次` : '没有匹配轮次。';
+    }
     messages.replaceChildren(...(turns.length ? turns.flatMap((turn) => [
       el('article', { class: 'message', id: `turn-${session.id}-${turn.id}`, 'data-turn-id': turn.id }, el('strong', {}, '你'), el('p', { class: 'message-text' }, turn.prompt)),
       turn.response ? (() => { const article = el('article', { class: 'message update', 'data-turn-id': turn.id }, el('strong', {}, 'Harness')); const body = el('div', { class: 'message-text' }); body.append(renderMarkdown(turn.response, document)); article.append(body); return article; })() : null,

@@ -14,5 +14,9 @@ export async function mountSidebar(slot) {
     if (target.pathname === location.pathname) link.setAttribute('aria-current', 'page');
   }
   slot.replaceWith(sidebar);
+  // Native focus scrolling already reveals nested entries: the browser scrolls
+  // the history list and then the sidebar only when the target is outside it.
+  // Custom scroll math here used to fight the browser and hide #global-search
+  // on short viewports, so the markup order now matches the Tab sequence.
   return sidebar;
 }
