@@ -1,7 +1,6 @@
 ﻿import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, open, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -31,11 +30,8 @@ async function offlineServer(t) {
   await mkdir(workspace);
   await writeFile(join(workspace, 'hello.txt'), 'hello Web UI');
   const repo = fileURLToPath(new URL('../../', import.meta.url));
-  const python = process.platform === 'win32' ? ['Scripts', 'python.exe'] : ['bin', 'python'];
-  const venvPython = join(repo, '.venv', ...python);
-  const isolatedEnvironment = process.env.UV_PROJECT_ENVIRONMENT?.trim();
-  const command = isolatedEnvironment || !existsSync(venvPython) ? 'uv' : venvPython;
-  const commandArgs = command === 'uv' ? ['run', '--no-sync', 'python', '-m'] : ['-m'];
+  const command = 'uv';
+  const commandArgs = ['run', '--no-sync', 'python', '-m'];
   const log = await open(logPath, 'w');
   const server = spawn(command, [...commandArgs, 'app.web', '--workspace', workspace,
     '--offline', '--port', String(port)], { cwd: repo, stdio: ['ignore', log.fd, log.fd] });
