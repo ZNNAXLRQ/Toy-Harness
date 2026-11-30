@@ -1,6 +1,9 @@
 # Full acceptance regression for one worktree.
 # Usage (from any directory):
 #   powershell -NoProfile -ExecutionPolicy Bypass -File scripts/run-acceptance.ps1
+# This is the single automated acceptance entry: CI and the workflow stage test
+# call it instead of invoking a worktree interpreter directly, so a freshly
+# created worktree never needs a hand-made virtual environment.
 # The script enters its own repository root, syncs the worktree-local virtual
 # environment from the committed uv.lock, then runs the Node and Python suites.
 # Every failed step exits with that step's own exit code.
@@ -11,6 +14,13 @@ $ErrorActionPreference = 'Continue'
 # uv writes progress to stderr; when a caller merges the streams into one log
 # those lines must stay informational instead of aborting the run.
 $PSNativeCommandUseErrorActionPreference = $false
+# Keep test names and skip reasons readable in the captured stage/CI log.
+try {
+    [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+    $OutputEncoding = [System.Text.Encoding]::UTF8
+} catch {}
+$env:PYTHONIOENCODING = 'utf-8'
+$env:PYTHONUTF8 = '1'
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
 Set-Location -LiteralPath $repoRoot

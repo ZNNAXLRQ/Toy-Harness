@@ -87,4 +87,6 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/run-acceptance.ps1
 
 新建的 git worktree 不需要手工创建 `.venv`：脚本会在当前工作树内按 `uv.lock` 同步依赖，本地与工作流共用这一条命令。
 
+CI 的 Windows 验收作业与工作流阶段测试也调用同一入口。自动化配置里不要再直接执行工作树内 `.venv` 里的 python 解释器：全新检出时它要等脚本同步依赖后才存在，直接调用会以「找不到命令」退出 1。`tests/web-ui/acceptance-entry.test.mjs` 会核对入口脚本、本文档和 CI 配置是否仍然满足这条约定。
+
 浏览器验收另需 Node.js 22+ 和本机 Chromium 系浏览器。将 `TOY_HARNESS_BROWSER` 设为 Chrome、Edge 或 Chromium 的可执行文件绝对路径后运行同一脚本。浏览器用例会启动独立的静态演示和离线 Web 服务；未设置浏览器路径时只跳过浏览器用例，静态契约与服务回归仍会执行。
