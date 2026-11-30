@@ -1,5 +1,16 @@
 $ErrorActionPreference = 'Stop'
 
+# Prepare the worktree interpreter before anything else.  Direct stage entries
+# invoke `.venv/Scripts/python.exe`, so a missing browser must not leave a fresh
+# worktree without the environment this script is responsible for creating.
+uv sync --locked
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+$python = Join-Path (Get-Location).Path '.venv\Scripts\python.exe'
+if (-not (Test-Path -LiteralPath $python)) {
+    throw "uv sync did not create $python; run 'uv sync --locked' in the worktree root."
+}
+
 function Resolve-Browser {
     if ($env:TOY_HARNESS_BROWSER -and (Test-Path -LiteralPath $env:TOY_HARNESS_BROWSER)) {
         return (Resolve-Path -LiteralPath $env:TOY_HARNESS_BROWSER).Path
@@ -27,8 +38,6 @@ if (-not $browser) {
 }
 
 $env:TOY_HARNESS_BROWSER = $browser
-uv sync --locked
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 node --test tests/web-ui tests/test_chat_modules.mjs tests/test_operation_model.mjs
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

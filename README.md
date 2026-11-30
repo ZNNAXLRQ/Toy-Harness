@@ -79,9 +79,9 @@ python -m http.server 8765 --bind 127.0.0.1 --directory static
 node --test tests/web-ui
 ```
 
-浏览器验收另需 Node.js 22+ 和本机 Chromium 系浏览器。先运行 `uv sync`，将 `TOY_HARNESS_BROWSER` 设为 Chrome、Edge 或 Chromium 的可执行文件绝对路径后运行同一命令。浏览器用例会启动独立的离线 Web 服务；未设置浏览器路径时只跳过浏览器用例，静态契约与服务回归仍会执行。
+浏览器验收另需 Node.js 22+ 和本机 Chromium 系浏览器。运行同一命令即可：用例会与 `scripts/run-acceptance.ps1` 一样自动发现 Chrome、Edge 或 Chromium（Windows、macOS、Linux 的常用安装位置），也可用 `TOY_HARNESS_BROWSER` 指定其他可执行文件。浏览器用例会启动独立的离线 Web 服务；工作树缺少 `.venv` 时会先按 `uv.lock` 执行一次 `uv sync --locked`。未安装浏览器时只跳过浏览器用例，静态契约与服务回归仍会执行。
 
-阶段验收可在 Windows 工作树根目录直接运行以下严格入口。它会自动发现 Chrome/Edge（也可预先设置 `TOY_HARNESS_BROWSER`），并使用 `uv run --no-sync` 绑定当前工作树环境，不依赖硬编码的 `.venv/Scripts/python.exe` 路径：
+阶段验收可在 Windows 工作树根目录直接运行以下严格入口。它先按 `uv.lock` 准备工作树 `.venv`，再自动发现 Chrome/Edge（也可预先设置 `TOY_HARNESS_BROWSER`），并以 `uv run --no-sync` 运行 Python 测试，不要求预先存在或手工指定解释器路径：
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\run-acceptance.ps1
