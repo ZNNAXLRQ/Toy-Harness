@@ -120,12 +120,14 @@ test('browser: offline Web runs, current-turn events, live directory and isolate
       grid: parseFloat(getComputedStyle(grid).columnGap),
       empty: getComputedStyle(document.querySelector('#chat-stream .empty')).borderStyle,
       demo: /示例模式|本地演示|演示用户|演示消息|所有演示会话|丢失演示进度/.test(document.body.innerText),
+      chromeText: [document.querySelector('.masthead').innerText, document.querySelector('main > footer').innerText],
       widths: [document.documentElement.scrollWidth, innerWidth],
     });
   }`);
   assert.match(chrome.mode, /^Web 模式/);
   assert.notEqual(chrome.modeColor, 'rgb(236, 240, 243)');
   assert.equal(chrome.demo, false, 'real Web pages hide demo-mode wording');
+  for (const text of chrome.chromeText) assert.doesNotMatch(text, /演示|示例模式/, 'shared Web chrome uses real-service wording');
   assert.ok(chrome.cards.length >= 2, 'chat and operations are separate cards');
   assert.ok(chrome.cards.every(({ radius, shadow }) => radius >= 12 && shadow !== 'none'), 'cards are rounded and raised');
   assert.ok(chrome.grid >= 8, `cards keep their spacing (${chrome.grid}px)`);
