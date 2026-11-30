@@ -7,7 +7,7 @@ on:
     branches: [main, dev]
 
 jobs:
-  test:
+  python:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -27,3 +27,26 @@ jobs:
       #      否则「交付了没验收」会一直看起来是绿的。
       - name: Run tests
         run: uv run --no-sync pytest -q -ra
+
+  # 与本地、工作流阶段测试共用的完整验收入口。作业从没有 .venv 的全新检出开始，
+  # 由同一条脚本先按 uv.lock 同步依赖，再跑 Node 用例与 pytest；
+  # 不在这里另写工作树内的 python 解释器路径，否则新检出会因它还不存在而直接失败。
+  acceptance:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+
+      # 浏览器用例在未设置 TOY_HARNESS_BROWSER 时自动跳过，静态契约与服务回归照常执行。
+      - name: Acceptance regression
+        shell: pwsh
+        run: pwsh -NoProfile -ExecutionPolicy Bypass -File ./scripts/run-acceptance.ps1
