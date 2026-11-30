@@ -3,8 +3,8 @@ import { code, el, kv, table } from './views.js';
 import { createWebService } from './web-service.js';
 import { projectOperations } from './operation-model.js';
 import { mountProviderSettings } from './settings-provider.js';
-import { createBrowserSession, findBrowserSession, loadSessionHistory, saveSessionHistory, stableTurnId } from './session-history.js';
-import { searchBrowserSessions, searchHref } from './session-search.js';
+import { createBrowserSession, findBrowserSession, loadSessionHistory, renameBrowserSession, saveSessionHistory, stableTurnId } from './session-history.js';
+import { searchBrowserSessions, searchHref, sessionTurnMatches } from './session-search.js';
 import { renderMarkdown } from './markdown.js';
 import { bindChatInput } from './chat-input.js';
 
@@ -18,6 +18,7 @@ const intro = document.querySelector('.masthead p');
 const footer = document.querySelector('main > footer');
 let sessions = [];
 let currentSessionId;
+const NO_SESSION = '__none__';
 const TOOL_PREFS = 'toy-harness.web.tools.v1';
 function readToolPrefs() {
   try { const value = JSON.parse(localStorage.getItem(TOOL_PREFS)); return Array.isArray(value) ? value : null; }
@@ -56,30 +57,52 @@ function currentSession() {
   // important for isolation when a tab is refreshed after its sessionStorage
   // has been cleared or when a link came from a different tab.
   if (requested && !found) throw new Error('此标签页找不到链接中的会话；请从工作区历史打开可用会话。');
-  return found || createSession();
+  return found || null;
+}
+function requestedSession() {
+  const requested = new URLSearchParams(location.search).get('session');
+  if (!requested) return null;
+  const found = findBrowserSession(sessions, requested);
+  if (requested && !found) throw new Error('此标签页找不到链接中的会话；请从工作区历史打开可用会话。');
+  return found;
 }
 function sessionUrl(id, anchor = '') { return searchHref({ session_id: id, anchor }, location); }
 function detailUrl(id, anchor = '') {
   const url = new URL('sessions.html', location.href);
   url.searchParams.set('mode', 'web');
-  url.searchParams.set('session', id);
+  if (id) url.searchParams.set('session', id);
   if (anchor) url.hash = anchor;
+  return `${url.pathname}${url.search}${url.hash}`;
+}
+function settingsUrl(id) {
+  const url = new URL('settings.html', location.href);
+  url.searchParams.set('mode', 'web');
+  url.searchParams.set('session', id ?? NO_SESSION);
   return `${url.pathname}${url.search}${url.hash}`;
 }
 function searchRows(query, scope = 'workspace') {
   return searchBrowserSessions(sessions, query, { scope, sessionId: currentSessionId });
 }
-function renderSearch(target, rows) { target.replaceChildren(...(rows.length ? rows.map((r) => el('a', { class: 'search-result', href: searchHref(r) }, el('strong', {}, r.label), el('span', { class: 'meta' }, `${r.type} · ${r.session_id}${r.anchor ? ` · ${r.anchor}` : ''}`))) : [el('p', { class: 'empty' }, '没有匹配结果。')])); }
+const searchType = (result) => ({ session: '会话', message: '消息', operation: '操作', event: '事件' }[result.type] ?? result.type);
+function renderSearch(target, rows) {
+  target.replaceChildren(...(rows.length ? rows.map((result) => el('a', { class: 'search-result', href: searchHref(result) },
+    el('strong', {}, result.label || result.type),
+    el('span', { class: 'result-meta' }, el('span', {}, searchType(result)), el('span', {}, result.status || '已记录'),
+      el('span', {}, result.session_title || '当前会话')))) : [el('p', { class: 'empty' }, '没有匹配结果。')]));
+}
 
 function renderNavigation() {
+  document.querySelector('.header-tools .workspace')?.toggleAttribute('hidden', route === 'sessions');
   const selector = $('session-select');
   if (selector) {
-    selector.replaceChildren(...sessions.map((session) => el('option', { value: session.id }, session.title)));
-    selector.value = currentSessionId;
+    selector.replaceChildren(...(sessions.length ? sessions.map((session) => el('option', { value: session.id }, session.title)) :
+      [el('option', {}, '尚未创建会话')]));
+    selector.value = currentSessionId ?? '';
     selector.disabled = sessions.length === 0;
     selector.onchange = () => location.assign(sessionUrl(selector.value));
   }
   const history = $('session-history');
+  history.hidden = route === 'sessions';
   history.replaceChildren(...sessions.map((session) => el('a', {
     href: sessionUrl(session.id), 'data-session-id': session.id,
     'aria-current': session.id === currentSessionId ? 'page' : null,
@@ -87,22 +110,15 @@ function renderNavigation() {
   for (const link of sidebar?.querySelectorAll('[data-current-session]') ?? []) {
     link.href = detailUrl(currentSessionId, link.hash.slice(1));
   }
-}
-
-function renderSessionTable(rows = sessions) {
-  const body = $('session-list');
-  if (!body) return;
-  body.replaceChildren(...(rows.length ? rows.map((session) => el('tr', { 'data-session-id': session.id },
-    el('th', { scope: 'row' }, session.title),
-    el('td', {}, new Date(session.updated_at).toLocaleString()),
-    el('td', {}, `${session.turns.length} 个问答轮次`),
-    el('td', {}, el('a', { href: sessionUrl(session.id) }, '打开详情')))) :
-    [el('tr', {}, el('td', { colspan: 4 }, el('p', { class: 'empty' }, '还没有会话。')))]));
+  const settings = sidebar?.querySelector('.sidebar-foot');
+  if (settings) settings.href = settingsUrl(currentSessionId);
 }
 
 function renderSessionDetail() {
   const session = sessions.find((row) => row.id === currentSessionId);
   if (!session) return;
+  const chatLink = $('session-chat-link');
+  if (chatLink) chatLink.href = sessionUrl(session.id);
   $('session-summary')?.replaceChildren(...[['会话 ID', session.id], ['消息轮次', session.turns.length],
     ['状态', '浏览器本地历史'], ['最近更新', new Date(session.updated_at).toLocaleString()]]
     .flatMap(([key, value]) => [el('dt', {}, key), el('dd', {}, value)]));
@@ -127,24 +143,12 @@ function renderSessionDetail() {
 }
 
 function initSessionPage() {
-  renderSessionTable();
+  if (!currentSessionId) {
+    $('session-detail-content')?.setAttribute('hidden', '');
+    $('session-empty')?.removeAttribute('hidden');
+    return;
+  }
   renderSessionDetail();
-  const input = $('session-search');
-  const scope = $('session-search-scope');
-  const result = $('session-search-results');
-  const render = () => {
-    const rows = searchRows(input?.value, scope?.value || 'workspace');
-    renderSearch(result, rows);
-  };
-  input?.addEventListener('input', render);
-  scope?.addEventListener('change', render);
-  $('new-session-form')?.addEventListener('submit', (event) => {
-    event.preventDefault();
-    const created = createSession($('new-session').value);
-    currentSessionId = created.id;
-    location.assign(sessionUrl(created.id));
-  });
-  if (location.hash === '#new-session') $('new-session')?.focus();
 }
 
 function sortToolsByName(tools) {
@@ -160,18 +164,19 @@ function initChrome() {
   mode.textContent = 'Web 模式';
   document.querySelector('.header-tools .workspace').hidden = true;
   intro.textContent = '通过同源 HTTP 连接本机 Harness。';
-  footer.textContent = '本机 Harness Web';
+  footer.textContent = '本机 Harness Web · 通过同源服务运行';
   $('loading').textContent = '正在加载 Web 页面…';
   $('skip').onclick = (event) => { event.preventDefault(); $('main').focus(); };
 }
 
 function initSidebar(sidebar) {
   const chat = sidebar.querySelector('.new-link');
-  chat.href = detailUrl(currentSessionId, 'new-session');
+  chat.href = 'index.html?mode=web#new-session';
   chat.textContent = '＋ 新建会话';
   for (const link of sidebar.querySelectorAll('a')) {
     const url = new URL(link.href);
     url.searchParams.set('mode', 'web');
+    if (link !== chat && currentSessionId) url.searchParams.set('session', currentSessionId);
     link.href = url.href;
   }
   sidebar.querySelector('.nav-label').textContent = '本机 Web';
@@ -188,11 +193,11 @@ function initSidebar(sidebar) {
 function initChat() {
   heading.textContent = '聊天与本轮事件';
   intro.textContent = '聊天按 Web 模式保存在本浏览器；每次请求仍只发送当前问题。';
-  const session = sessions.find((s) => s.id === currentSessionId);
-  $('chat-session').textContent = `会话 · ${session.title}`;
+  const draft = location.hash === '#new-session';
+  let session = draft ? null : sessions.find((s) => s.id === currentSessionId) ?? null;
+  $('chat-session').textContent = session ? `会话 · ${session.title}` : '尚未创建会话';
   $('operations-title').textContent = '本轮操作';
   document.querySelector('.event-panel .meta').textContent = '运行中增量显示事件，按操作归并';
-  $('write').remove();
   const input = $('message');
   const send = $('send');
   const messages = $('chat-stream');
@@ -235,9 +240,12 @@ function initChat() {
   const conversationSearch = $('conversation-search');
   const conversationResults = $('conversation-results');
   const renderHistory = () => {
-    const query = conversationSearch?.value.trim().toLocaleLowerCase() ?? '';
-    const turns = session.turns.filter((turn) => !query || `${turn.prompt} ${turn.response}`.toLocaleLowerCase().includes(query));
-    if (conversationResults) query ? renderSearch(conversationResults, searchRows(query, 'session')) : conversationResults.replaceChildren();
+    const query = conversationSearch?.value.trim() ?? '';
+    const turns = (session?.turns ?? []).filter((turn) => sessionTurnMatches(turn, query));
+    if (conversationResults) {
+      conversationResults.replaceChildren();
+      if (query) conversationResults.textContent = turns.length ? `${turns.length} 个匹配轮次` : '没有匹配轮次。';
+    }
     messages.replaceChildren(...(turns.length ? turns.flatMap((turn) => [
       el('article', { class: 'message', id: `turn-${session.id}-${turn.id}`, 'data-turn-id': turn.id }, el('strong', {}, '你'), el('p', { class: 'message-text' }, turn.prompt)),
       turn.response ? (() => { const article = el('article', { class: 'message update', 'data-turn-id': turn.id }, el('strong', {}, 'Harness')); const body = el('div', { class: 'message-text' }); body.append(renderMarkdown(turn.response, document)); article.append(body); return article; })() : null,
@@ -274,6 +282,13 @@ function initChat() {
     currentOperations = [];
     renderOperations(currentOperations);
     eventNote('正在运行，等待本轮事件…');
+    if (!session) {
+      session = createSession();
+      currentSessionId = session.id;
+      history.replaceState(null, '', sessionUrl(session.id));
+      renderNavigation();
+      $('chat-session').textContent = `会话 · ${session.title}`;
+    }
     const ownerId = currentSessionId;
     const turn = { id: stableTurnId(), prompt, response: '', events: [], created_at: Date.now() };
     session.turns.push(turn); session.updated_at = Date.now(); saveSessionHistory(sessions); renderHistory();
@@ -354,6 +369,32 @@ function initSettings(provider) {
     ['Provider 模式', provider === 'offline' ? '离线 FakeProvider（脚本化回放）' : '服务端配置的 Provider'],
     ['聊天', '单轮'], ['工具策略', '只读'], ['事件返回', '增量事件与最终结果'], ['会话恢复', '不支持'],
   ]).childNodes);
+  const current = () => sessions.find((row) => row.id === currentSessionId) ?? null;
+  const renderCurrent = () => {
+    const session = current();
+    $('current-session-summary')?.replaceChildren(...(session ? [
+      ...[['会话 ID', session.id], ['会话名称', session.title], ['消息轮次', session.turns.length]]
+        .flatMap(([key, value]) => [el('dt', {}, key), el('dd', {}, value)]),
+    ] : [el('p', { class: 'empty' }, '尚未创建会话；发送首条非空消息后才会创建。')]));
+    const form = $('current-session-form');
+    if (!form) return;
+    form.elements.name.value = session?.title ?? '';
+    form.elements.name.disabled = !session;
+    form.querySelector('button').disabled = !session;
+  };
+  $('current-session-form')?.addEventListener('submit', (event) => {
+    event.preventDefault();
+    const session = current();
+    if (!session) return;
+    try {
+      renameBrowserSession(session, event.currentTarget.elements.name.value);
+      saveSessionHistory(sessions);
+      renderNavigation();
+      renderCurrent();
+      $('current-session-status').textContent = '已保存会话名称。';
+    } catch (error) { $('current-session-status').textContent = error.message; }
+  });
+  renderCurrent();
   const editor = mountProviderSettings({ get: service.getProviderSettings,
     save: service.saveProviderSettings, report });
   void editor.load().catch((error) => report(`无法加载 Provider 设置：${error.message}`));
@@ -403,11 +444,14 @@ async function start() {
   page.setAttribute('aria-busy', 'true');
   try {
     sessions = loadSessionHistory();
-    currentSessionId = currentSession().id;
+    const requested = new URLSearchParams(location.search).get('session');
+    currentSessionId = location.hash === '#new-session' || (route === 'settings' && requested === NO_SESSION)
+      ? undefined
+      : (route === 'sessions' ? requestedSession() : currentSession())?.id;
     if (route === 'context' || route === 'checkpoints') {
       const target = new URL('sessions.html', location.href);
       target.searchParams.set('mode', 'web');
-      target.searchParams.set('session', currentSessionId);
+      if (currentSessionId) target.searchParams.set('session', currentSessionId);
       target.hash = route === 'context' ? 'context' : 'checkpoint-rollback';
       location.replace(target.href);
       return;
@@ -421,8 +465,8 @@ async function start() {
       page.replaceChildren(el('section', { class: 'card panel stack' }, el('h2', {}, 'Web 尚未接入'),
         el('p', { class: 'empty' }, descriptions[route])));
     } else {
-      const provider = await service.getRuntime();
-      mode.textContent = provider === 'offline' ? 'Web 模式 · 离线' : 'Web 模式 · 已配置 Provider';
+      const provider = route === 'sessions' ? null : await service.getRuntime();
+      if (provider) mode.textContent = provider === 'offline' ? 'Web 模式 · 离线' : 'Web 模式 · 已配置 Provider';
       if (route === 'chat') initChat();
       else if (route === 'sessions') initSessionPage();
       else if (route === 'tools') initTools(await service.listTools());

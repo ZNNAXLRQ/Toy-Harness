@@ -14,14 +14,14 @@
   <div id="sidebar-slot"></div>
   <main id="main" tabindex="-1">
     <header class="masthead">
-      <div><h1 id="page-title" tabindex="-1">聊天与实时事件</h1><p>发送问题，并在同一时间线查看模型、工具与审批事件。</p></div>
-      <div class="header-tools"><label class="workspace" for="session-select"><span class="sr-only">当前会话</span><select id="session-select" disabled><option>加载中…</option></select></label><span class="badge mode">示例模式</span><span class="avatar" aria-hidden="true">U</span></div>
+      <div><h1 id="page-title" tabindex="-1">聊天与实时事件</h1><p>发送消息，并在同一时间线查看模型、工具与审批事件。</p></div>
+      <div class="header-tools"><label class="workspace" for="session-select"><span class="sr-only">当前会话</span><select id="session-select" disabled><option>加载中…</option></select></label><span class="badge mode">Web 模式</span><span class="avatar" aria-hidden="true">U</span></div>
     </header>
     <div class="content">
       <div id="error" class="notice error" role="alert" hidden></div>
-      <p id="storage-warning" class="notice error" role="alert" hidden>无法读取或保存页面状态；此时换页或刷新可能丢失当前进度。</p>
+      <p id="storage-warning" class="notice error" role="alert" hidden>无法保存浏览器中的会话历史；换页或刷新可能丢失本地历史。</p>
       <div id="status" class="sr-only" role="status"></div>
-      <p id="loading" class="empty">正在加载…</p>
+      <p id="loading" class="empty">正在加载 Web 页面…</p>
       <button type="button" id="retry" hidden>重试</button>
       <div id="page" data-page="chat" aria-busy="true" hidden>
         <div class="grid split">
@@ -31,9 +31,8 @@
             <div id="chat-stream" class="chat-stream" tabindex="0" aria-label="消息历史"></div>
             <div id="recovery" class="composer actions" hidden><span id="recovery-action"></span><a href="sessions.html#context" data-current-session>会话详情与上下文</a></div>
             <form id="composer" class="composer stack">
-              <label class="field" for="message"><span class="sr-only">消息</span><textarea id="message" rows="1" maxlength="4000" placeholder="输入问题…" required></textarea></label>
+              <label class="field" for="message"><span class="sr-only">消息</span><textarea id="message" rows="1" maxlength="4000" placeholder="输入消息…" required></textarea></label>
               <div class="actions">
-                <button type="button" id="write" data-focus="write">模拟更新便笺</button>
                 <button type="submit" id="send" class="primary" data-focus="send">发送消息</button>
               </div>
             </form>
@@ -48,9 +47,9 @@
           </section>
         </div>
       </div>
-      <noscript><p class="notice error">此页面需要启用 JavaScript。</p></noscript>
+      <noscript><p class="notice error">此 Web 页面需要启用 JavaScript。</p></noscript>
     </div>
-    <footer>Toy Harness · 本机运行</footer>
+    <footer>本机 Web · 通过同源服务运行</footer>
   </main>
   <dialog id="dialog" aria-labelledby="dialog-title" aria-describedby="dialog-description">
     <header class="dialog-head"><span class="dialog-mark" aria-hidden="true">!</span><div><h2 id="dialog-title"></h2><p id="dialog-description"></p></div><button type="button" id="dialog-close" class="icon-button" aria-label="关闭弹窗" autofocus>×</button></header>

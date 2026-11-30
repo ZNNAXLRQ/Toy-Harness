@@ -37,10 +37,6 @@ function error(message = '', target = errorBox) {
 }
 const focus = (node) => node?.focus({ preventScroll: true });
 const announce = (message) => { $('status').textContent = message; };
-let focusNewSession = route === 'sessions' && location.hash === '#new-session';
-window.addEventListener('hashchange', () => {
-  if (route === 'sessions' && location.hash === '#new-session') $('new-session').focus();
-});
 $('skip').addEventListener('click', (event) => { event.preventDefault(); $('main').focus(); });
 // Keep a cached document from briefly exposing stale actions before it reloads.
 window.addEventListener('pagehide', (event) => {
@@ -54,10 +50,13 @@ window.addEventListener('pagehide', (event) => {
 window.addEventListener('pageshow', (event) => { if (event.persisted) location.reload(); });
 
 function renderNavigation(rows) {
+  const detailRoute = route === 'sessions';
+  document.querySelector('.header-tools .workspace')?.toggleAttribute('hidden', detailRoute);
   const options = rows.map(({ id, title: name }) => el('option', { value: id }, name ?? id));
   selector.replaceChildren(...(options.length ? options : [el('option', {}, '暂无会话')]));
   selector.value = sessionId ?? '';
   selector.disabled = !options.length;
+  $('session-history').hidden = detailRoute;
   $('session-history').replaceChildren(...[...rows].sort((a, b) => b.created_at - a.created_at)
     .map(({ id, title: name }) => el('a', {
       href: chatLink(id), 'data-session-id': id,
@@ -87,7 +86,8 @@ function initGlobalSearch() {
       if (result.type === 'message' && result.anchor) url.searchParams.set('message', result.id);
       return el('a', { class: 'search-result', href: `${url.pathname}${url.search}`, 'data-session-id': result.session_id,
         'data-result-type': result.type }, el('strong', {}, result.label || result.type),
-        el('span', { class: 'meta' }, `${result.type} · ${result.session_id}`));
+        el('span', { class: 'result-meta' }, el('span', {}, ({ session: '会话', message: '消息', operation: '操作', event: '事件' }[result.type] ?? result.type)),
+          el('span', {}, result.status || '已记录'), el('span', {}, result.session_title || sessionRows.find((row) => row.id === result.session_id)?.title || '当前会话')));
     }) : [el('p', { class: 'empty' }, '没有匹配结果。')]));
   };
 }
@@ -103,7 +103,6 @@ function switchSession(id, historyMethod) {
   error();
   page.hidden = true;
   $('loading').hidden = false;
-  $('new-session')?.form.reset();
   $('checkpoint-description')?.form.reset();
   try {
     unsubscribe = service.subscribe(id, () => {
@@ -200,15 +199,15 @@ async function refresh(options = {}) {
     };
     // Queue pages are global by default; they can render all workspace
     // snapshots without a selected session. Detail pages still require one.
-    if (!snapshot && !['tools', 'settings', 'audit', 'approvals', 'checkpoints', 'subagents', 'tasks'].includes(route)) {
+    if (!snapshot && !['tools', 'settings', 'audit', 'approvals', 'checkpoints', 'subagents', 'tasks', 'sessions'].includes(route)) {
       throw new Error('暂无可查看的会话。');
     }
     const viewSnapshot = snapshot ?? {
-      session: snapshots[0]?.session ?? null,
+      session: route === 'sessions' && !id ? null : snapshots[0]?.session ?? null,
       operations: snapshots.flatMap((entry) => entry.operations ?? []),
       approvals: snapshots.flatMap((entry) => entry.approvals ?? []),
       events: [], messages: [],
-      checkpoints: snapshots.flatMap((entry) => entry.checkpoints ?? []),
+      checkpoints: route === 'sessions' && id ? (snapshot?.checkpoints ?? []) : snapshots.flatMap((entry) => entry.checkpoints ?? []),
       subagents: snapshots.flatMap((entry) => entry.subagents ?? []),
       demo: snapshots[0]?.demo ?? { note: null, rollback: null },
     };
@@ -222,10 +221,6 @@ async function refresh(options = {}) {
     page.hidden = false;
     $('loading').hidden = true;
     restorePage(before, options);
-    if (focusNewSession) {
-      focusNewSession = false;
-      $('new-session').focus();
-    }
   } catch (cause) {
     console.error('demo refresh failed', cause.stack || cause);
     if (version !== loadVersion) return;
@@ -327,8 +322,13 @@ async function start() {
   error();
   $('retry').hidden = true;
   try {
-    sidebar ??= await mountSidebar($('sidebar-slot'));
-    initGlobalSearch();
+    if (!sidebar) {
+      sidebar = await mountSidebar($('sidebar-slot'));
+      sidebar.querySelector('.new-link').addEventListener('click', (event) => {
+        event.preventDefault();
+        void perform(() => service.createSession(), { redirect: (row) => chatLink(row.id) });
+      });
+    }
     initGlobalSearch();
     const [workspace] = await service.listWorkspaces();
     sessionRows = workspace.sessions;
@@ -338,7 +338,10 @@ async function start() {
       renderNavigation(sessionRows);
       throw new Error('此标签页找不到链接中的会话；请从工作区历史打开可用会话。');
     }
-    if (sessionRows.length && !sessionId) {
+    if (route === 'sessions' && requested === null) {
+      await refresh();
+    }
+    else if (sessionRows.length && !sessionId) {
       const row = sessionRows.find(({ id }) => id === (requested ?? selected)) ?? sessionRows[0];
       switchSession(row.id, requested === null ? 'replaceState' : undefined);
     }

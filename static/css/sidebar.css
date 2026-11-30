@@ -15,6 +15,10 @@
   background: var(--surface);
 }
 .sidebar > :not(.history-nav) { flex: none; }
+/* Markup order is the only order: the workspace search field sits directly
+   under the "工作区" label, the history list follows it in the Tab sequence and
+   scrolls on its own, then the task navigation. Never re-order these with flex
+   `order`, so focus order and paint order cannot diverge. */
 .brand, .sidebar-foot { display: flex; align-items: center; gap: 10px; min-width: 0; }
 .brand { padding: 0 4px; font-size: 18px; white-space: nowrap; }
 .logo { display: inline-grid; flex: none; place-items: center; font-weight: 750; width: 36px; height: 36px; border-radius: 12px; background: var(--primary); color: #fff; font-size: 13px; }
@@ -31,11 +35,22 @@
   min-block-size: 3rem;
   grid-template-columns: minmax(0, 1fr);
   overflow-y: auto;
+  overscroll-behavior: contain;
   scrollbar-gutter: stable;
   padding: 5px;
 }
 .history-nav a { min-inline-size: 0; overflow-wrap: anywhere; }
 .task-nav { border-top: 1px solid var(--line); margin: 8px 0; padding-top: 8px; }
+.sidebar-search { display: grid; gap: 4px; margin: 0 5px 5px; }
+.sidebar-search .field input { min-height: 34px; padding-inline: 10px; }
+.sidebar-search .search-results { margin: 0 0 4px; }
+.sidebar-search .search-result { font-size: 11px; }
+.search-results { display: grid; gap: 6px; }
+.search-result { display: grid; gap: 2px; min-width: 0; padding: 7px 10px; border: 1px solid var(--line); border-radius: 999px; background: var(--subtle); text-decoration: none; color: inherit; }
+.search-result:hover { background: var(--neutral); }
+.search-result strong, .search-result .meta { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.search-result .result-meta { display: flex; gap: 7px; min-width: 0; color: var(--muted); font-size: 11px; }
+.search-result .result-meta span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .sidebar-foot { margin-top: auto; padding: 7px; border: 1px solid var(--line); border-radius: 14px; background: var(--subtle); font-size: 12px; text-decoration: none; color: inherit; }
 .sidebar-foot small { display: block; color: var(--muted); }
 .sidebar-foot:hover, .sidebar-foot[aria-current] { background: var(--neutral); }
@@ -50,7 +65,10 @@
     block-size: calc(100dvh - 20px);
     margin-bottom: 12px;
     padding: 10px;
+    overflow-y: auto;
+    overscroll-behavior: contain;
   }
+  .sidebar-search { padding-block: 4px; }
   .sidebar-foot { margin-top: 8px; }
   .sidebar .new-link { align-self: start; width: auto; margin-top: 8px; }
   .task-nav { grid-template-columns: repeat(3, minmax(0, 1fr)); }

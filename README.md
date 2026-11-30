@@ -29,7 +29,7 @@ uv run python -m app.web --workspace "C:\path\to\readable-workspace"
 
 该入口监听 `127.0.0.1:8080`（可用 `--port` 修改）。省略 `--offline` 时，沿用 CLI Provider 的 `OPENAI_API_KEY` 和 `BASE_URL` 环境变量或仓库根目录 `.env`；`--offline` 使用每轮新建的 FakeProvider，执行一次真实的工作区列表读取并返回脚本化回复，不访问模型服务。不要把仓库根目录、存有凭据的目录或非信任方可修改的目录作为工作区；读取和脱敏不等于操作系统隔离。不要将入口代理暴露到公网。
 
-在浏览器打开 `http://127.0.0.1:8080/`；服务会跳转到 `/html/index.html?mode=web`。也可给其他页面地址加 `?mode=web` 直接打开，侧栏导航会保留该参数。不带该参数的静态页面仍为独立演示；Web 服务不可用时页面报错，不切换到演示。
+在浏览器打开 `http://127.0.0.1:8080/`；服务会跳转到 `/html/index.html`。也可直接打开其他页面地址；Web 服务不可用时页面报错，不切换到其他运行模式。
 
  Web 模式已接入聊天、最近一次请求的事件摘要、工具目录和设置页的公开运行能力。每次发送只提交当前问题，模型不会收到前几轮；聊天记录只保留在当前页面内存中，刷新、离开页面或关标签页后不可恢复。审批、会话与恢复、检查点与回滚、子代理、审计日志及上下文页仅保留导航和未接入说明，不展示示例记录或提供模拟操作。设置页仅通过同源本机 API 读写固定项目 `.env` 的管理键，不显示或写入密钥到浏览器存储；显式进程变量覆盖时保存不会覆盖进程变量。
 
@@ -41,7 +41,7 @@ uv run python -m app.web --workspace "C:\path\to\readable-workspace"
 Invoke-RestMethod http://127.0.0.1:8080/api/runs -Method Post -ContentType application/json -Body '{"prompt":"List my workspace"}'
 ```
 
-## Web UI 本地预览（示例模式）
+## Web UI
 
 从仓库根目录运行：
 
@@ -49,13 +49,13 @@ Invoke-RestMethod http://127.0.0.1:8080/api/runs -Method Post -ContentType appli
 python -m http.server 8765 --bind 127.0.0.1 --directory static
 ```
 
-在浏览器打开 `http://127.0.0.1:8765/html/index.html`，也可直接打开下表中的任意页面。`8765` 只提供静态文件；设置页的 `8080` 是 `4ad52fd` 中 `server.port` 的契约默认值，并非本演示监听的端口。无需启动 CLI、安装前端依赖、填写密钥或启动后端。每页的 HTML 和 CSS 同名配对，动态数据与交互由 `static/js/` 的外部模块处理。
+在浏览器打开 `http://127.0.0.1:8080/`，也可直接打开下表中的任意页面。页面通过同源 Web API 读取真实运行状态；不要使用仅提供静态文件的服务器访问这些页面。
 
 九个页面各自只直接加载同名 CSS，由页样式导入 `static/css/sidebar.css`。外部模块从同一静态服务器加载 `static/html/sidebar.html`，挂载后才初始化会话导航；该文件只是片段，不是第十个页面。请通过上述 HTTP 地址打开页面，不要直接双击 HTML 文件。
 
-侧栏按标题、新建会话、工作区、会话历史和页面跳转排列，底部「演示用户」仍通往设置。会话历史填满视口分配给侧栏的剩余高度；会话增减不会移动底部链接，超出的会话只在列表内滚动。视口太矮时，侧栏也可整体滚动，仍可用 Tab 到达各个入口。点击会话直接打开其聊天链接（例如 `/html/index.html?session=session-001`）；跨页链接保留当前会话，浏览器前进／后退也按链接恢复会话。新建会话会打开空白对话，不会代发消息。**工作区是演示适配层的分组，不映射到真实目录或 SQLite 数据库。**
+侧栏按标题、新建会话、工作区、会话历史和页面跳转排列，底部设置入口用于管理本机配置。会话历史填满视口分配给侧栏的剩余高度；会话增减不会移动底部链接，超出的会话只在列表内滚动。视口太矮时，侧栏也可整体滚动，仍可用 Tab 到达各个入口。点击会话直接打开其聊天链接；跨页链接保留当前会话，浏览器前进／后退也按链接恢复会话。新建会话会打开空白对话，不会代发消息。
 
-演示使用 `sessionStorage` 保存当前标签页的所选会话、聊天历史、审批和检查点等状态；同源页面间导航或刷新会保留进度，不同会话的数据相互隔离。独立打开的新标签页从种子数据开始，因此只在原标签页新建的会话无法用链接在新标签页恢复；浏览器若在复制标签页或通过 opener 打开时复制初始状态，后续修改也不会互相同步。关闭标签页结束该次演示，或在开发者工具中清除本站的会话存储后刷新以重置。未发送的草稿和筛选器不跨页保存。演示不发起真实业务请求，也不会调用模型、执行工具或修改工作区文件。
+浏览器使用 `sessionStorage` 保存当前标签页的会话历史；同源页面间导航或刷新会保留进度，不同会话的数据相互隔离。首次打开聊天页不会创建空会话；只有发送非空消息时才创建会话并保存首轮内容。未发送的草稿和筛选器不跨页保存。
 
 | 页面路径（相对于静态服务器） | 数据对应（参考 `4ad52fd`） |
 | --- | --- |
@@ -69,9 +69,9 @@ python -m http.server 8765 --bind 127.0.0.1 --directory static
 | `/html/context.html` | `ContextManager.PreparedContext`、`AgentsMdLoader.AgentsDocument`、`StateStore.TurnState` |
 | `/html/settings.html` | 本机 Provider 管理键与运行环境能力；密钥仅显示存在标识 |
 
-快速体验：审批、检查点、子代理和审计默认显示「全部会话」，按创建时间倒序；切换到「当前会话」只看正在打开的会话。即使打开的是其他会话，也可在审批页审阅「便笺更新」的请求；批准或拒绝只记录决定，之后再点该行的「恢复演示轮次」。检查点页可以选择该会话的「更新便笺前」做模拟回滚，聊天历史仍保留。「中断恢复示例」可在聊天或上下文页直接继续，无需审批。上下文始终跟随当前会话，工具目录则是全局的。
+审批、检查点、子代理和审计页面当前展示 Web 能力边界；工具目录来自实际注册表。设置页显示当前会话的 ID、名称和轮次，并支持修改名称。
 
-点击侧栏「演示用户」进入只读设置，用左右方向键或 Home / End 切换「模型配置」和「运行环境」，Tab 进入当前面板。在弹窗中可用 Tab / Shift+Tab 循环焦点、Esc 关闭并返回触发按钮。窄窗口下侧栏导航和聊天/事件改为纵向布局。
+点击侧栏设置入口进入配置页，用左右方向键或 Home / End 切换「模型配置」和「运行环境」，Tab 进入当前面板。窄窗口下侧栏导航和聊天/事件改为纵向布局。
 
 定向测试（Node.js 20+，无额外依赖）：
 
@@ -89,4 +89,20 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/run-acceptance.ps1
 
 CI 的 Windows 验收作业与工作流阶段测试也调用同一入口。自动化配置里不要再直接执行工作树内 `.venv` 里的 python 解释器：全新检出时它要等脚本同步依赖后才存在，直接调用会以「找不到命令」退出 1。`tests/web-ui/acceptance-entry.test.mjs` 会核对入口脚本、本文档和 CI 配置是否仍然满足这条约定。
 
-浏览器验收另需 Node.js 22+ 和本机 Chromium 系浏览器。将 `TOY_HARNESS_BROWSER` 设为 Chrome、Edge 或 Chromium 的可执行文件绝对路径后运行同一脚本。浏览器用例会启动独立的静态演示和离线 Web 服务；未设置浏览器路径时只跳过浏览器用例，静态契约与服务回归仍会执行。
+浏览器验收另需 Node.js 22+ 和本机 Chromium 系浏览器。运行同一命令即可：用例会与验收入口一样自动发现 Chrome、Edge 或 Chromium（Windows、macOS、Linux 的常用安装位置），也可用 `TOY_HARNESS_BROWSER` 指定其他可执行文件；显式指定的路径必须存在。浏览器用例会启动独立的离线 Web 服务；工作树缺少 `.venv` 时会先按 `uv.lock` 执行一次 `uv sync --locked`。找不到浏览器时用例会以明确错误失败并提示设置 `TOY_HARNESS_BROWSER`，不会静默跳过。
+
+阶段验收也可在 Windows 工作树根目录运行以下入口。它一次性完成浏览器探测、锁定依赖同步和 Node / Python 测试，不要求预先存在或手工指定解释器路径：
+
+```powershell
+powershell -NoProfile -File scripts/run-tests.ps1
+```
+
+等价命令：`uv sync --locked`、`node --test tests/web-ui tests/test_chat_modules.mjs tests/test_operation_model.mjs`、`uv run --no-sync pytest -q -ra`。
+
+`scripts/run-acceptance.ps1` 与之一致地执行严格检查，只向标准输出和标准错误写日志，不在工作树中生成或覆盖被跟踪文件。需要留档时用进程级重定向把整次运行写到仓库之外，再查看退出码：
+
+```powershell
+$log = Join-Path $env:TEMP 'toy-harness-acceptance.log'
+$process = Start-Process powershell -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', '.\scripts\run-acceptance.ps1' -RedirectStandardOutput $log -RedirectStandardError "$log.err" -PassThru -Wait
+$process.ExitCode   # 0 表示通过；运行前后 git status --porcelain 都应无输出
+```

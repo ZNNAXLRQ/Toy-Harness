@@ -88,16 +88,17 @@ export function searchSnapshot(snapshot, query = '', scope = 'session') {
     return `message-${user?.id ?? message.id}`;
   };
   for (const message of messages) if (haystack(message)) matches.push({ type: 'message', session_id: snapshot.session.id,
-    id: message.id, anchor: turnAnchor(message), created_at: message.created_at, label: message.content ?? '' });
+    session_title: snapshot.session.title, status: snapshot.session.status, id: message.id, anchor: turnAnchor(message), created_at: message.created_at, label: message.content ?? '' });
   for (const event of snapshot?.events ?? []) if (haystack(event)) matches.push({ type: 'event', session_id: snapshot.session.id,
-    id: event.type, created_at: event.created_at, label: event.type });
-  for (const operation of projectOperations(snapshot)) if (haystack(operation)) matches.push({ type: 'operation', ...operation });
+    session_title: snapshot.session.title, status: snapshot.session.status, id: event.type, created_at: event.created_at, label: event.type });
+  for (const operation of projectOperations(snapshot)) if (haystack(operation)) matches.push({ type: 'operation', session_id: snapshot.session.id,
+    session_title: snapshot.session.title, status: operation.status, id: operation.id, created_at: operation.created_at, label: operation.label || operation.id });
   // A body hit is the useful result: operations/events are supplementary and
   // must not hide the stable message target used by the chat view.
   return matches.sort((a, b) => (a.type === 'message' ? -1 : 1) - (b.type === 'message' ? -1 : 1) || b.created_at - a.created_at);
 }
 
-export function createDemoService({ snapshot, save } = {}) {
+export function createWebFixtureService({ snapshot, save } = {}) {
   const sessions = new Map(snapshot?.sessions.map((state) => [
     state.row.id, { ...state, compensated: new Set(state.compensated) },
   ]));
@@ -337,7 +338,7 @@ export function createDemoService({ snapshot, save } = {}) {
         const snapshot = await this.getSession(id);
         const term = String(query).trim().toLocaleLowerCase();
         if (scope === 'workspace' && term && `${snapshot.session.title} ${snapshot.session.id}`.toLocaleLowerCase().includes(term)) {
-          rows.push({ type: 'session', session_id: id, id, created_at: snapshot.session.updated_at,
+          rows.push({ type: 'session', session_id: id, session_title: snapshot.session.title, status: snapshot.session.status, id, created_at: snapshot.session.updated_at,
             label: snapshot.session.title ?? id, anchor: null });
         }
         rows.push(...searchSnapshot(snapshot, query, scope));
