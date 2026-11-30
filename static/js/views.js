@@ -58,7 +58,9 @@ const searchResultHref = (result) => {
 const searchResult = (ui, result) => el('a', {
   class: 'search-result', href: searchResultHref(result),
   'data-session-id': result.session_id, 'data-result-type': result.type,
-}, el('strong', {}, result.label || result.type), meta(`${result.type} · ${sessionName(ui, result.session_id)} · ${time(result.created_at)}`));
+}, el('strong', {}, result.label || result.type), el('span', { class: 'result-meta' },
+  el('span', {}, ({ session: '会话', message: '消息', operation: '操作', event: '事件' }[result.type] ?? result.type)),
+  el('span', {}, result.status || '已记录'), el('span', {}, sessionName(ui, result.session_id))));
 const operationLink = (operation) => {
   const page = ['pending', 'pending_approval', 'requested', 'required'].includes(
     String(operation.approval_status ?? '').toLowerCase()) ? 'approvals.html' : 'tasks.html';

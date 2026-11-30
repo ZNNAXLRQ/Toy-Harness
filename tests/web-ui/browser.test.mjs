@@ -342,7 +342,9 @@ test('browser: workspace history, task ownership, settings keyboard, responsive 
     assert.deepEqual(await main.evaluate('[...document.styleSheets].map(s => new URL(s.href).pathname)'), [`/css/${page}.css`]);
     assert.equal(await main.evaluate('new URL(document.styleSheets[0].cssRules[0].styleSheet.href).pathname'), '/css/sidebar.css');
     assert.deepEqual(await main.evaluate(`[...document.querySelector('.sidebar').children].map(el => el.className)`),
-      ['brand', 'button primary new-link', 'nav-label', 'history-nav', 'sidebar-search', 'task-nav', 'sidebar-foot']);
+      ['brand', 'button primary new-link', 'nav-label', 'sidebar-search', 'history-nav', 'task-nav', 'sidebar-foot']);
+    assert.equal(await main.evaluate('document.querySelector(".task-nav a:first-child").textContent.includes("操作队列")'), true);
+    assert.equal(await main.evaluate('document.querySelector(".task-nav a:nth-child(2)").textContent.includes("审批队列")'), true);
     assert.equal(await main.text('.nav-label'), '工作区');
     assert.deepEqual(await main.evaluate(`[...document.querySelectorAll('.sidebar [aria-current="page"]')]
       .map(link => new URL(link.href).pathname)`), [`/html/${page}.html`]);

@@ -69,7 +69,13 @@ function detailUrl(id, anchor = '') {
 function searchRows(query, scope = 'workspace') {
   return searchBrowserSessions(sessions, query, { scope, sessionId: currentSessionId });
 }
-function renderSearch(target, rows) { target.replaceChildren(...(rows.length ? rows.map((r) => el('a', { class: 'search-result', href: searchHref(r) }, el('strong', {}, r.label), el('span', { class: 'meta' }, `${r.type} · ${r.session_id}${r.anchor ? ` · ${r.anchor}` : ''}`))) : [el('p', { class: 'empty' }, '没有匹配结果。')])); }
+const searchType = (result) => ({ session: '会话', message: '消息', operation: '操作', event: '事件' }[result.type] ?? result.type);
+function renderSearch(target, rows) {
+  target.replaceChildren(...(rows.length ? rows.map((result) => el('a', { class: 'search-result', href: searchHref(result) },
+    el('strong', {}, result.label || result.type),
+    el('span', { class: 'result-meta' }, el('span', {}, searchType(result)), el('span', {}, result.status || '已记录'),
+      el('span', {}, result.session_title || '当前会话')))) : [el('p', { class: 'empty' }, '没有匹配结果。')]));
+}
 
 function renderNavigation() {
   const selector = $('session-select');

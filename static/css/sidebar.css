@@ -36,6 +36,16 @@
 }
 .history-nav a { min-inline-size: 0; overflow-wrap: anywhere; }
 .task-nav { border-top: 1px solid var(--line); margin: 8px 0; padding-top: 8px; }
+.sidebar-search { display: grid; gap: 4px; margin: 0 5px 5px; }
+.sidebar-search .field input { min-height: 34px; padding-inline: 10px; }
+.sidebar-search .search-results { margin: 0 0 4px; }
+.sidebar-search .search-result { font-size: 11px; }
+.search-results { display: grid; gap: 6px; }
+.search-result { display: grid; gap: 2px; min-width: 0; padding: 7px 10px; border: 1px solid var(--line); border-radius: 999px; background: var(--subtle); text-decoration: none; color: inherit; }
+.search-result:hover { background: var(--neutral); }
+.search-result strong, .search-result .meta { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.search-result .result-meta { display: flex; gap: 7px; min-width: 0; color: var(--muted); font-size: 11px; }
+.search-result .result-meta span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .sidebar-foot { margin-top: auto; padding: 7px; border: 1px solid var(--line); border-radius: 14px; background: var(--subtle); font-size: 12px; text-decoration: none; color: inherit; }
 .sidebar-foot small { display: block; color: var(--muted); }
 .sidebar-foot:hover, .sidebar-foot[aria-current] { background: var(--neutral); }
