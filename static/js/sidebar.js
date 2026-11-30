@@ -18,31 +18,29 @@ export async function mountSidebar(slot) {
     if (event.target.matches('.sidebar a, .sidebar input, .sidebar select, .sidebar button')) {
       const isGlobalSearch = event.target.id === 'global-search';
       const reveal = () => {
-        let visible = false;
-        for (let attempt = 0; attempt < 3; attempt++) {
-          const sidebarBox = sidebar.getBoundingClientRect();
-          const targetBox = event.target.getBoundingClientRect();
-          const visibleTop = Math.max(sidebarBox.top, 0);
-          const visibleBottom = Math.min(sidebarBox.bottom, window.innerHeight);
-          visible = targetBox.top >= visibleTop && targetBox.bottom <= visibleBottom;
-          if (visible) break;
-          if (targetBox.top < visibleTop) sidebar.scrollTop -= visibleTop - targetBox.top;
-          else if (targetBox.bottom > visibleBottom) sidebar.scrollTop += targetBox.bottom - visibleBottom;
+        const sidebarBox = sidebar.getBoundingClientRect();
+        const targetBox = event.target.getBoundingClientRect();
+        const visibleTop = Math.max(sidebarBox.top, 0);
+        const visibleBottom = Math.min(sidebarBox.bottom, window.innerHeight);
+        const visible = targetBox.top >= visibleTop && targetBox.bottom <= visibleBottom;
+        if (!visible) {
+          sidebar.scrollTop += targetBox.top < visibleTop
+            ? targetBox.top - visibleTop
+            : targetBox.bottom - visibleBottom;
+          requestAnimationFrame(reveal);
         }
-        if (!visible) requestAnimationFrame(reveal);
       };
       if (isGlobalSearch) {
-        const resetSearchPosition = () => {
-          sidebar.scrollTop = 0;
-          sidebar.querySelector('.history-nav')?.scrollTo(0, 0);
-          window.scrollTo(0, 0);
-          reveal();
-        };
-        resetSearchPosition();
-        requestAnimationFrame(() => {
-          resetSearchPosition();
-          requestAnimationFrame(resetSearchPosition);
-        });
+        // Center the focused control in the outer scroller. This is more
+        // reliable than resetting scrollTop on compact viewports, where the
+        // browser's focus scrolling and the nested history scroller compete.
+        event.target.focus({ preventScroll: true });
+        sidebar.querySelector('.history-nav')?.scrollTo(0, 0);
+        sidebar.scrollTop = 0;
+        window.scrollTo(0, 0);
+        event.target.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+        window.scrollTo(0, 0);
+        requestAnimationFrame(reveal);
       } else {
         event.target.scrollIntoView({ block: 'nearest', inline: 'nearest' });
       }

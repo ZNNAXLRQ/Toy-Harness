@@ -60,14 +60,19 @@
     block-size: calc(100dvh - 20px);
     margin-bottom: 12px;
     padding: 10px;
+    overflow-y: auto;
+    overscroll-behavior: contain;
   }
   .sidebar-search {
     position: sticky;
-    top: 0;
-    z-index: 2;
+    top: -1px;
+    z-index: 20;
     padding-block: 4px;
     background: var(--surface);
+    isolation: isolate;
   }
+  .sidebar-search .field,
+  .sidebar-search .field input { position: relative; z-index: 1; }
   .sidebar-foot { margin-top: 8px; }
   .sidebar .new-link { align-self: start; width: auto; margin-top: 8px; }
   .task-nav { grid-template-columns: repeat(3, minmax(0, 1fr)); }
