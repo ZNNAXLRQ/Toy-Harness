@@ -98,3 +98,13 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_messages_session_seq ON messages(session_id
 CREATE INDEX IF NOT EXISTS idx_checkpoints_session ON checkpoints(session_id, seq);
 CREATE INDEX IF NOT EXISTS idx_audit_session ON audit_logs(session_id);
 CREATE INDEX IF NOT EXISTS idx_approvals_session ON approvals(session_id, status);
+
+-- Each revision keeps the complete reviewed snapshot so a checkpoint can refer
+-- to an immutable version. Sessions created before this table start at version 0.
+CREATE TABLE IF NOT EXISTS requirement_revisions (
+    session_id TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    requirements_json TEXT NOT NULL,
+    reviewed_seqs_json TEXT NOT NULL,
+    PRIMARY KEY (session_id, version)
+);
