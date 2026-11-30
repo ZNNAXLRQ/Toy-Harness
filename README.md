@@ -80,3 +80,9 @@ node --test tests/web-ui
 ```
 
 浏览器验收另需 Node.js 22+ 和本机 Chromium 系浏览器。先运行 `uv sync`，将 `TOY_HARNESS_BROWSER` 设为 Chrome、Edge 或 Chromium 的可执行文件绝对路径后运行同一命令。浏览器用例会启动独立的离线 Web 服务；未设置浏览器路径时只跳过浏览器用例，静态契约与服务回归仍会执行。
+
+阶段验收可在 Windows 工作树根目录直接运行以下严格入口。它会自动发现 Chrome/Edge（也可预先设置 `TOY_HARNESS_BROWSER`），并使用 `uv run --no-sync` 绑定当前工作树环境，不依赖硬编码的 `.venv/Scripts/python.exe` 路径：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\run-acceptance.ps1
+```
