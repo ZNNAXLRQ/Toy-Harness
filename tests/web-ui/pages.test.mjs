@@ -1,9 +1,32 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { readFile, readdir } from 'node:fs/promises';
+import { join } from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 
 const root = new URL('../../static/', import.meta.url);
+const repo = fileURLToPath(new URL('../../', import.meta.url));
 const pages = ['index', 'approvals', 'sessions', 'checkpoints', 'subagents', 'tasks', 'tools', 'audit', 'context', 'settings'];
+
+// A fresh worktree has no `.venv` because it is not tracked. The stage entry
+// runs this Node suite first and then `.venv/Scripts/python.exe -m pytest`, so
+// prepare the locked environment here; otherwise the Python half cannot start.
+function ensureProjectEnvironment() {
+  const python = process.platform === 'win32'
+    ? join(repo, '.venv', 'Scripts', 'python.exe') : join(repo, '.venv', 'bin', 'python');
+  if (existsSync(python)) return python;
+  const sync = spawnSync('uv', ['sync', '--locked'], { cwd: repo, encoding: 'utf8' });
+  if (sync.error) throw new Error(`uv sync --locked could not start: ${sync.error.message}`);
+  if (sync.status !== 0) {
+    throw new Error(`uv sync --locked exited ${sync.status}\n${(sync.stderr || '').trim().split(/\r?\n/).slice(-10).join('\n')}`);
+  }
+  if (!existsSync(python)) throw new Error(`uv sync --locked did not create ${python}`);
+  return python;
+}
+
+ensureProjectEnvironment();
 
 test('each HTML document owns one stylesheet and works as a static navigation target', async () => {
   for (const [dir, ext] of [['html', 'html'], ['css', 'css']]) {
@@ -82,4 +105,8 @@ test('tool directories sort default and filtered results by name stably', async 
   assert.match(views, /sortedTools\.filter\(/);
   assert.match(webApp, /a\.index - b\.index/);
   assert.match(views, /a\.index - b\.index/);
+});
+
+test('stage acceptance can start the Python suite from a fresh worktree', () => {
+  assert.ok(existsSync(ensureProjectEnvironment()), 'expected the locked .venv Python interpreter');
 });
