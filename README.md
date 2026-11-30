@@ -79,7 +79,7 @@ python -m http.server 8765 --bind 127.0.0.1 --directory static
 node --test tests/web-ui
 ```
 
-浏览器验收另需 Node.js 22+ 和本机 Chromium 系浏览器。运行同一命令即可：用例会与验收入口一样自动发现 Chrome、Edge 或 Chromium（Windows、macOS、Linux 的常用安装位置），也可用 `TOY_HARNESS_BROWSER` 指定其他可执行文件；显式指定的路径必须存在。浏览器用例会启动独立的离线 Web 服务；工作树缺少 `.venv` 时会先按 `uv.lock` 执行一次 `uv sync --locked`。未安装浏览器时只跳过浏览器用例，静态契约与服务回归仍会执行。
+浏览器验收另需 Node.js 22+ 和本机 Chromium 系浏览器。运行同一命令即可：用例会与验收入口一样自动发现 Chrome、Edge 或 Chromium（Windows、macOS、Linux 的常用安装位置），也可用 `TOY_HARNESS_BROWSER` 指定其他可执行文件；显式指定的路径必须存在。浏览器用例会启动独立的离线 Web 服务；工作树缺少 `.venv` 时会先按 `uv.lock` 执行一次 `uv sync --locked`。找不到浏览器时用例会以明确错误失败并提示设置 `TOY_HARNESS_BROWSER`，不会静默跳过。
 
 阶段验收可在 Windows 工作树根目录运行以下入口。它一次性完成浏览器探测、锁定依赖同步和 Node / Python 测试，不要求预先存在或手工指定解释器路径：
 

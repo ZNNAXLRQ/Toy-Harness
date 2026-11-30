@@ -1,9 +1,32 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { readFile, readdir } from 'node:fs/promises';
+import { join } from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 
 const root = new URL('../../static/', import.meta.url);
+const repo = fileURLToPath(new URL('../../', import.meta.url));
 const pages = ['index', 'approvals', 'sessions', 'checkpoints', 'subagents', 'tasks', 'tools', 'audit', 'context', 'settings'];
+
+// A fresh worktree has no `.venv` because it is not tracked. The stage entry
+// runs this Node suite first and then `.venv/Scripts/python.exe -m pytest`, so
+// prepare the locked environment here; otherwise the Python half cannot start.
+function ensureProjectEnvironment() {
+  const python = process.platform === 'win32'
+    ? join(repo, '.venv', 'Scripts', 'python.exe') : join(repo, '.venv', 'bin', 'python');
+  if (existsSync(python)) return python;
+  const sync = spawnSync('uv', ['sync', '--locked'], { cwd: repo, encoding: 'utf8' });
+  if (sync.error) throw new Error(`uv sync --locked could not start: ${sync.error.message}`);
+  if (sync.status !== 0) {
+    throw new Error(`uv sync --locked exited ${sync.status}\n${(sync.stderr || '').trim().split(/\r?\n/).slice(-10).join('\n')}`);
+  }
+  if (!existsSync(python)) throw new Error(`uv sync --locked did not create ${python}`);
+  return python;
+}
+
+ensureProjectEnvironment();
 
 test('each HTML document owns one stylesheet and works as a static navigation target', async () => {
   for (const [dir, ext] of [['html', 'html'], ['css', 'css']]) {
@@ -33,10 +56,14 @@ test('one inert sidebar fragment owns the navigation markup and link targets', a
   const css = await readFile(new URL('css/sidebar.css', root), 'utf8');
   assert.match(html, /^<aside class="sidebar">[\s\S]*<\/aside>\s*$/);
   assert.doesNotMatch(html, /<!doctype\b|<(?:html|head|body|main|style|script|link)\b|\s(?:style|on[\w-]+|aria-current)\s*=|javascript\s*:/i);
-  assert.match(html, /class="brand"[^>]*>.*<\/div>\s*<a class="button primary new-link" href="index.html\?mode=web#new-session">.*<\/a>[\s\S]*<h2[^>]*>工作区<\/h2>\s*<nav\b[^>]*id="session-history"><\/nav>[\s\S]*<nav class="task-nav"/);
+  assert.match(html, /class="brand"[^>]*>.*<\/div>\s*<a class="button primary new-link" href="index.html\?mode=web#new-session">.*<\/a>[\s\S]*<h2[^>]*>工作区<\/h2>\s*<section class="sidebar-search"[\s\S]*<nav\b[^>]*id="session-history"><\/nav>[\s\S]*<nav class="task-nav"/);
+  // The markup order is the paint and Tab order: never re-order sidebar blocks
+  // with flex `order`, so keyboard focus follows the visible search field.
+  assert.doesNotMatch(css, /\.sidebar > [^{]*\{[^}]*\border\s*:/);
   const nav = html.match(/<nav class="task-nav"[^>]*>([\s\S]+?)<\/nav>/)[1];
   assert.deepEqual([...nav.matchAll(/<a href="([^"]+)"/g)].map(([, href]) => href),
-    pages.filter((name) => !['index', 'settings', 'checkpoints', 'context'].includes(name)).map((name) => `${name}.html`));
+    ['tasks.html', 'approvals.html', 'sessions.html', 'subagents.html', 'tools.html', 'audit.html']);
+  assert.ok(nav.indexOf('tasks.html') < nav.indexOf('approvals.html'));
   assert.equal((html.match(/href="settings\.html"/g) ?? []).length, 1);
   assert.match(html, /<\/nav>\s*<a class="sidebar-foot" href="settings\.html"[^>]*>.*<\/a>\s*<\/aside>/);
   assert.doesNotMatch(css, /@import\b|url\s*\(/i);
@@ -45,6 +72,7 @@ test('one inert sidebar fragment owns the navigation markup and link targets', a
 test('session homepage exposes the current operation projection and scoped links', async () => {
   const html = await readFile(new URL('html/index.html', root), 'utf8');
   const js = await readFile(new URL('js/views.js', root), 'utf8');
+  const webApp = await readFile(new URL('js/web-app.js', root), 'utf8');
   assert.match(html, /id="operation-search"/);
   assert.match(html, /id="operation-stream"/);
   assert.match(js, /s\.operations/);
@@ -52,6 +80,11 @@ test('session homepage exposes the current operation projection and scoped links
   assert.match(js, /tasks\.html/);
   assert.match(js, /searchParams\.set\('session', operation\.session_id\)/);
   assert.match(js, /searchParams\.set\('operation', operation\.id\)/);
+  assert.match(html, /id="conversation-results"[^>]*role="status"/);
+  assert.match(webApp, /sessionTurnMatches\(turn, query\)/);
+  assert.doesNotMatch(webApp, /renderSearch\(conversationResults/);
+  assert.match(js, /renderConversation/);
+  assert.doesNotMatch(js, /renderConversationSearch/);
 });
 
 test('approval queue exposes all unified terminal states', async () => {
@@ -74,6 +107,10 @@ test('tool directories sort default and filtered results by name stably', async 
   assert.match(views, /a\.index - b\.index/);
 });
 
+test('stage acceptance can start the Python suite from a fresh worktree', () => {
+  assert.ok(existsSync(ensureProjectEnvironment()), 'expected the locked .venv Python interpreter');
+});
+
 test('stage acceptance entry resolves a browser and runs both suites', async () => {
   const script = await readFile(new URL('../../scripts/run-tests.ps1', import.meta.url), 'utf8');
   assert.match(script, /TOY_HARNESS_BROWSER/);
@@ -83,7 +120,7 @@ test('stage acceptance entry resolves a browser and runs both suites', async () 
   assert.match(script, /node --test tests\/web-ui tests\/test_chat_modules\.mjs tests\/test_operation_model\.mjs/);
   assert.match(script, /uv run --no-sync pytest -q -ra/);
   const browser = await readFile(new URL('./browser.test.mjs', import.meta.url), 'utf8');
-  assert.match(browser, /function resolveBrowser\(\)/);
-  assert.match(browser, /process\.env\.TOY_HARNESS_BROWSER = executable/);
+  assert.match(browser, /function resolveBrowser\(/);
+  assert.match(browser, /function browserExecutable\(\)/);
   assert.match(browser, /function pythonLauncher\(\)/);
 });

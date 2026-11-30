@@ -1,53 +1,63 @@
-﻿import assert from 'node:assert/strict';
+import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { once } from 'node:events';
 import { mkdir, mkdtemp, open, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 
-// The stage entry may invoke this file directly (without an acceptance script),
-// so discover the browser the same way those scripts do. An explicit
-// TOY_HARNESS_BROWSER must exist (misconfiguration fails instead of silently
-// skipping); the resolved path is exported so the whole run uses it.
-function resolveBrowser() {
-  const configured = (process.env.TOY_HARNESS_BROWSER || '').trim();
-  if (configured) {
-    if (!existsSync(configured)) throw new Error(`TOY_HARNESS_BROWSER not found: ${configured}`);
-    return configured;
-  }
+const BROWSER_ENV = 'TOY_HARNESS_BROWSER';
 
-  const programFiles = process.env.ProgramFiles ?? '';
-  const programFilesX86 = process.env['ProgramFiles(x86)'] ?? '';
-  const localAppData = process.env.LOCALAPPDATA ?? '';
-  const candidates = process.platform === 'win32' ? [
-    join(programFiles, 'Google', 'Chrome', 'Application', 'chrome.exe'),
-    join(programFilesX86, 'Google', 'Chrome', 'Application', 'chrome.exe'),
-    join(localAppData, 'Google', 'Chrome', 'Application', 'chrome.exe'),
-    join(programFiles, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
-    join(programFilesX86, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
-    join(localAppData, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
-  ] : process.platform === 'darwin' ? [
-    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-    '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
-    '/Applications/Chromium.app/Contents/MacOS/Chromium',
-  ] : [
-    '/usr/bin/google-chrome',
-    '/usr/bin/google-chrome-stable',
-    '/usr/bin/chromium',
-    '/usr/bin/chromium-browser',
-    '/usr/bin/microsoft-edge',
-    '/snap/bin/chromium',
-  ];
-  return candidates.find((candidate) => candidate && existsSync(candidate)) ?? null;
+// Common install locations, probed when TOY_HARNESS_BROWSER is not set. The
+// stage acceptance runs the plain `node --test tests/web-ui` command on a
+// machine that already has Chrome/Edge installed, so silently skipping the
+// browser cases there would hide the very regressions they cover.
+function defaultBrowserPaths(env = process.env) {
+  if (process.platform === 'win32') {
+    const roots = [env.ProgramFiles, env['ProgramFiles(x86)'], env.LOCALAPPDATA].filter(Boolean);
+    return roots.flatMap((base) => [
+      join(base, 'Google', 'Chrome', 'Application', 'chrome.exe'),
+      join(base, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+      join(base, 'Chromium', 'Application', 'chrome.exe'),
+    ]);
+  }
+  if (process.platform === 'darwin') {
+    return [
+      '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+      '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
+      '/Applications/Chromium.app/Contents/MacOS/Chromium',
+    ];
+  }
+  const names = ['google-chrome', 'google-chrome-stable', 'chromium', 'chromium-browser',
+    'microsoft-edge', 'microsoft-edge-stable'];
+  return (env.PATH || '').split(delimiter).filter(Boolean).flatMap((dir) => names.map((name) => join(dir, name)));
 }
 
-const executable = resolveBrowser();
-if (executable) process.env.TOY_HARNESS_BROWSER = executable;
+// Resolution never falls back to a skip: a missing browser is a hard failure
+// with an actionable message, because the acceptance criteria require the
+// Chromium cases themselves to run.
+function resolveBrowser(env = process.env, exists = existsSync) {
+  const configured = (env[BROWSER_ENV] || '').trim();
+  if (configured) {
+    if (exists(configured)) return configured;
+    throw new Error(`${BROWSER_ENV} does not name an existing browser executable: ${configured}`);
+  }
+  const detected = defaultBrowserPaths(env).find((candidate) => exists(candidate));
+  if (detected) return detected;
+  throw new Error(`No Chromium-family browser found; set ${BROWSER_ENV} to the absolute path of ` +
+    'Chrome, Edge, or Chromium');
+}
+
+let resolvedExecutable;
+function browserExecutable() {
+  resolvedExecutable ??= resolveBrowser();
+  return resolvedExecutable;
+}
+
 const root = new URL('../../static/', import.meta.url);
 const repo = fileURLToPath(new URL('../../', import.meta.url));
 const mime = { html: 'text/html', css: 'text/css', js: 'application/javascript' };
@@ -136,7 +146,7 @@ async function until(check, description, attempts = 100) {
   assert.fail(`Timed out: ${description}`);
 }
 
-async function browser(t) {
+async function browser(t, executable) {
   const profile = await mkdtemp(join(tmpdir(), 'toy-harness-browser-'));
   const process = spawn(executable, ['--headless', '--disable-background-networking', '--no-first-run',
     '--remote-debugging-port=0', `--user-data-dir=${profile}`, 'about:blank'], { stdio: 'ignore' });
@@ -189,23 +199,42 @@ async function browser(t) {
   return { tab, exceptions, requests };
 }
 
+test('browser executable resolution honors the explicit path and fails loudly when absent', async (t) => {
+  const temp = await mkdtemp(join(tmpdir(), 'toy-harness-browser-path-'));
+  t.after(() => rm(temp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
+  const fake = join(temp, 'chrome.exe');
+  await writeFile(fake, '');
+  assert.equal(resolveBrowser({ [BROWSER_ENV]: fake }), fake);
+  assert.throws(() => resolveBrowser({ [BROWSER_ENV]: join(temp, 'missing.exe') }),
+    /TOY_HARNESS_BROWSER does not name an existing browser executable/);
+  assert.throws(() => resolveBrowser({}), /No Chromium-family browser found/);
+});
+
 test('prepares the locked project environment for the stage Python entry', () => {
   const python = ensureProjectEnvironment();
   assert.ok(existsSync(python), `${python} must exist after preparation`);
 });
 
-test('browser: real Web lifecycle, current-session settings, and responsive navigation', {
-  skip: !executable && 'Install Chrome, Edge or Chromium, or set TOY_HARNESS_BROWSER, to run Chromium acceptance',
-  timeout: 45_000,
+test('browser: real Web lifecycle, search navigation, current-session settings and responsive sidebar', {
+  timeout: 60_000,
 }, async (t) => {
   assert.equal(typeof WebSocket, 'function', 'Browser acceptance requires Node.js 22+');
+  const executable = browserExecutable();
   const origin = await offlineServer(t);
-  const { tab, exceptions, requests } = await browser(t);
+  const { tab, exceptions, requests } = await browser(t, executable);
   const run = await tab();
   const evaluate = (expression) => evaluateIn(run, expression);
   const text = (selector) => evaluate(`document.querySelector(${JSON.stringify(selector)})?.textContent ?? ''`);
   const ready = (page) => until(() => evaluate(`document.querySelector('#page[data-page="${page}"]:not([hidden])[aria-busy="false"]') !== null`), page);
   const navigate = async (path, page) => { await run('Page.navigate', { url: `${origin}${path}` }); await ready(page); };
+  const settled = () => until(() => evaluate('!document.querySelector("#send").disabled'), 'run settled');
+  const setConversationQuery = (value) => evaluate(`{
+    const field = document.querySelector('#conversation-search');
+    field.value = ${JSON.stringify(value)};
+    field.dispatchEvent(new Event('input'));
+  }`);
+  const visibleTurns = () => evaluate(`new Set([...document.querySelectorAll('#chat-stream [data-turn-id]')]
+    .map((node) => node.dataset.turnId)).size`);
 
   await navigate('/html/index.html?mode=web', 'chat');
   assert.equal(await evaluate('document.querySelectorAll("#session-history a").length'), 0);
@@ -214,21 +243,78 @@ test('browser: real Web lifecycle, current-session settings, and responsive navi
   await evaluate('document.querySelector("#message").value = "first real message"; document.querySelector("#composer").requestSubmit()');
   await until(() => evaluate('document.querySelectorAll("#session-history a").length === 1'), 'first send creates session');
   await until(() => text('#chat-stream').then((value) => value.includes('first real message')), 'first message rendered');
+  await settled();
   const sessionId = await evaluate('document.querySelector("#session-history a").dataset.sessionId');
   const history = await evaluate('JSON.parse(sessionStorage.getItem("toy-harness.web.sessions.v3"))');
   assert.equal(history.web.length, 1);
   assert.equal(history.web[0].id, sessionId);
   assert.equal(history.web[0].turns[0].prompt, 'first real message');
 
+  // In-session search filters the rendered turn anchors in place; it must never
+  // append a second list of navigation links above the conversation.
+  await evaluate('document.querySelector("#message").value = "second searchable message"; document.querySelector("#composer").requestSubmit()');
+  await until(() => text('#chat-stream').then((value) => value.includes('second searchable message')), 'second message rendered');
+  await settled();
+  assert.equal(await visibleTurns(), 2);
+  await setConversationQuery('first real message');
+  assert.equal(await visibleTurns(), 1);
+  assert.match(await text('#chat-stream'), /first real message/);
+  assert.doesNotMatch(await text('#chat-stream'), /second searchable message/);
+  assert.equal(await evaluate('document.querySelectorAll("#conversation-results a, #conversation-results .search-result").length'), 0);
+  assert.match(await text('#conversation-results'), /1 个匹配轮次/);
+  await setConversationQuery('');
+  assert.equal(await visibleTurns(), 2);
+  assert.equal(await text('#conversation-results'), '');
+
+  // The shared sidebar keeps markup order for both paint and Tab order, and the
+  // workspace search sits under the "工作区" heading, above the history list.
+  assert.deepEqual(await evaluate(`[...document.querySelector('.sidebar').children].map((node) => node.className)`),
+    ['brand', 'button primary new-link', 'nav-label', 'sidebar-search', 'history-nav', 'task-nav', 'sidebar-foot']);
+  assert.equal(await evaluate('document.querySelector(".task-nav a:first-child").textContent.includes("操作队列")'), true);
+  assert.equal(await evaluate('document.querySelector(".task-nav a:nth-child(2)").textContent.includes("审批队列")'), true);
+  const boxes = await evaluate(`{
+    const box = (selector) => document.querySelector(selector).getBoundingClientRect();
+    const label = box('.nav-label');
+    const search = box('.sidebar-search');
+    const historyList = box('#session-history');
+    ({ labelBottom: label.bottom, labelLeft: label.left, searchTop: search.top,
+      searchLeft: search.left, historyTop: historyList.top });
+  }`);
+  assert.ok(boxes.searchTop >= boxes.labelBottom, 'workspace search below the title');
+  assert.ok(boxes.searchTop <= boxes.historyTop, 'workspace search above the history list');
+  assert.ok(Math.abs(boxes.searchLeft - boxes.labelLeft) <= 8, 'workspace search aligned with the title');
+
+
   await navigate(`/html/settings.html?mode=web&session=${encodeURIComponent(sessionId)}`, 'settings');
   assert.match(await text('#current-session-summary'), new RegExp(sessionId));
-  assert.match(await text('#current-session-summary'), /1/);
+  assert.match(await text('#current-session-summary'), /2/);
   await evaluate('document.querySelector("#current-session-name").value = "renamed session"; document.querySelector("#current-session-form").requestSubmit()');
   await until(() => text('#current-session-summary').then((value) => value.includes('renamed session')), 'session renamed');
   assert.equal(await evaluate('JSON.parse(sessionStorage.getItem("toy-harness.web.sessions.v3")).web[0].title'), 'renamed session');
   await run('Page.reload');
   await ready('settings');
   assert.match(await text('#current-session-summary'), /renamed session/);
+
+  // Global workspace search uses the compact operation-style result capsule:
+  // name, type, status and owning session in one focusable link.
+  await evaluate(`{
+    const field = document.querySelector('#global-search');
+    field.value = 'first real message';
+    field.dispatchEvent(new Event('input'));
+  }`);
+  await until(() => evaluate('document.querySelectorAll("#global-search-results .search-result").length === 1'), 'workspace search result');
+  assert.equal(await evaluate('document.querySelector("#global-search-results .search-result").tagName'), 'A');
+  assert.deepEqual(await evaluate(`[...document.querySelectorAll('#global-search-results .search-result .result-meta span')]
+    .map((node) => node.textContent)`), ['消息', '已记录', 'renamed session']);
+  assert.equal(await evaluate('getComputedStyle(document.querySelector("#global-search-results .search-result")).borderRadius'), '999px');
+  const resultHref = await evaluate('document.querySelector("#global-search-results .search-result").href');
+  assert.match(resultHref, /session=/);
+  assert.match(resultHref, /message=turn-/);
+  await evaluate('document.querySelector("#global-search-results .search-result").click()');
+  await ready('chat');
+  assert.match(await evaluate('location.search'), new RegExp(`session=${encodeURIComponent(sessionId)}`));
+  assert.match(await evaluate('location.search'), /message=turn-/);
+  assert.match(await text('#chat-stream'), /first real message/);
 
   await evaluate('document.querySelector(".new-link").click()');
   await ready('chat');
@@ -246,6 +332,7 @@ test('browser: real Web lifecycle, current-session settings, and responsive navi
   await evaluate('document.querySelector("#message").value = "second real message"; document.querySelector("#composer").requestSubmit()');
   await until(() => evaluate('document.querySelectorAll("#session-history a").length === 2'), 'second send creates session');
   await until(() => text('#chat-stream').then((value) => value.includes('second real message')), 'second message rendered');
+  await settled();
   await evaluate(`document.querySelector('#session-history a[data-session-id="' + ${JSON.stringify(sessionId)} + '"]').click()`);
   await until(() => evaluate(`new URL(location.href).searchParams.get('session') === ${JSON.stringify(sessionId)}`), 'selected session URL');
   await ready('chat');
@@ -256,6 +343,44 @@ test('browser: real Web lifecycle, current-session settings, and responsive navi
   assert.equal(await evaluate('JSON.parse(sessionStorage.getItem("toy-harness.web.sessions.v3")).web[0].title'), '新会话');
   assert.equal(await evaluate('JSON.parse(sessionStorage.getItem("toy-harness.web.sessions.v3")).web[1].title'), 'renamed session');
   assert.doesNotMatch(await text('body'), /demo|演示/i);
+
+
+  // Narrow viewport: no horizontal overflow, the settings entry stays visible,
+  // and Tab follows the markup order from the create link through the search
+  // field, history list, task navigation and settings entry.
+  await run('Emulation.setDeviceMetricsOverride', { width: 320, height: 820, deviceScaleFactor: 1, mobile: false });
+  assert.equal(await evaluate('document.documentElement.scrollWidth <= innerWidth'), true, 'fits at 320px');
+  assert.equal(await evaluate('document.querySelector(".sidebar-foot").checkVisibility()'), true);
+  const pressKey = async (key, code, windowsVirtualKeyCode) => {
+    for (const type of ['rawKeyDown', 'keyUp']) {
+      await run('Input.dispatchKeyEvent', { type, key, code, windowsVirtualKeyCode });
+    }
+  };
+  await evaluate('document.querySelector(".new-link").focus()');
+  await pressKey('Tab', 'Tab', 9);
+  assert.equal(await evaluate('document.activeElement.id'), 'global-search');
+  await pressKey('Tab', 'Tab', 9);
+  assert.equal(await evaluate('document.activeElement.closest("#session-history") !== null'), true);
+  await evaluate('document.querySelector(".task-nav a:last-child").focus()');
+  await pressKey('Tab', 'Tab', 9);
+  assert.equal(await evaluate('document.activeElement.matches(".sidebar-foot")'), true);
+  await run('Emulation.clearDeviceMetricsOverride');
+
+  // A long history scrolls inside the list instead of pushing the fixed entries
+  // out of the sidebar.
+  await evaluate(`{
+    const store = JSON.parse(sessionStorage.getItem('toy-harness.web.sessions.v3'));
+    for (let i = 0; i < 20; i++) {
+      const stamp = Date.now();
+      store.web.push({ id: 'web-seed-' + i, title: 'Seed session ' + i, created_at: stamp, updated_at: stamp, turns: [] });
+    }
+    sessionStorage.setItem('toy-harness.web.sessions.v3', JSON.stringify(store));
+  }`);
+  await navigate(`/html/index.html?mode=web&session=${encodeURIComponent(sessionId)}`, 'chat');
+  assert.equal(await evaluate(`document.querySelector('#session-history').scrollHeight >
+    document.querySelector('#session-history').clientHeight`), true, 'history list scrolls independently');
+  assert.equal(await evaluate('document.querySelector(".sidebar-foot").checkVisibility()'), true);
+
   assert.deepEqual(exceptions, []);
   assert.ok(requests.some(({ url }) => url === `${origin}/api/runtime`));
 });
