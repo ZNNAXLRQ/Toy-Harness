@@ -10,7 +10,15 @@ import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 
-const executable = process.env.TOY_HARNESS_BROWSER;
+const browserCandidates = process.platform === 'win32'
+  ? [
+      'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+      'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
+      'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
+      'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
+    ]
+  : ['/usr/bin/google-chrome', '/usr/bin/chromium', '/usr/bin/chromium-browser'];
+const executable = process.env.TOY_HARNESS_BROWSER || browserCandidates.find((candidate) => existsSync(candidate));
 const root = new URL('../../static/', import.meta.url);
 const mime = { html: 'text/html', css: 'text/css', js: 'application/javascript' };
 
@@ -34,7 +42,7 @@ async function offlineServer(t) {
   const python = process.platform === 'win32' ? ['Scripts', 'python.exe'] : ['bin', 'python'];
   const venvPython = join(repo, '.venv', ...python);
   const command = existsSync(venvPython) ? venvPython : 'uv';
-  const commandArgs = existsSync(venvPython) ? ['-m'] : ['run', 'python', '-m'];
+  const commandArgs = existsSync(venvPython) ? ['-m'] : ['run', '--no-sync', 'python', '-m'];
   const log = await open(logPath, 'w');
   const server = spawn(command, [...commandArgs, 'app.web', '--workspace', workspace,
     '--offline', '--port', String(port)], { cwd: repo, stdio: ['ignore', log.fd, log.fd] });
