@@ -33,7 +33,7 @@ test('one inert sidebar fragment owns the navigation markup and link targets', a
   const css = await readFile(new URL('css/sidebar.css', root), 'utf8');
   assert.match(html, /^<aside class="sidebar">[\s\S]*<\/aside>\s*$/);
   assert.doesNotMatch(html, /<!doctype\b|<(?:html|head|body|main|style|script|link)\b|\s(?:style|on[\w-]+|aria-current)\s*=|javascript\s*:/i);
-  assert.match(html, /class="brand"[^>]*>.*<\/div>\s*<a class="button primary new-link" href="sessions.html#new-session">.*<\/a>[\s\S]*<h2[^>]*>工作区<\/h2>\s*<nav\b[^>]*id="session-history"><\/nav>[\s\S]*<nav class="task-nav"/);
+  assert.match(html, /class="brand"[^>]*>.*<\/div>\s*<a class="button primary new-link" href="index.html">.*<\/a>[\s\S]*<h2[^>]*>工作区<\/h2>\s*<nav\b[^>]*id="session-history"><\/nav>[\s\S]*<nav class="task-nav"/);
   const nav = html.match(/<nav class="task-nav"[^>]*>([\s\S]+?)<\/nav>/)[1];
   assert.deepEqual([...nav.matchAll(/<a href="([^"]+)"/g)].map(([, href]) => href),
     pages.filter((name) => !['index', 'settings', 'checkpoints', 'context'].includes(name)).map((name) => `${name}.html`));
@@ -73,3 +73,18 @@ test('tool directories sort default and filtered results by name stably', async 
   assert.match(webApp, /a\.index - b\.index/);
   assert.match(views, /a\.index - b\.index/);
 });
+
+test('stage acceptance entry resolves a browser and runs both suites', async () => {
+  const script = await readFile(new URL('../../scripts/run-tests.ps1', import.meta.url), 'utf8');
+  assert.match(script, /TOY_HARNESS_BROWSER/);
+  assert.match(script, /Google\\Chrome\\Application\\chrome\.exe/);
+  assert.match(script, /Microsoft\\Edge\\Application\\msedge\.exe/);
+  assert.match(script, /uv sync --locked/);
+  assert.match(script, /node --test tests\/web-ui tests\/test_chat_modules\.mjs tests\/test_operation_model\.mjs/);
+  assert.match(script, /uv run --no-sync pytest -q -ra/);
+  const browser = await readFile(new URL('./browser.test.mjs', import.meta.url), 'utf8');
+  assert.match(browser, /function resolveBrowser\(\)/);
+  assert.match(browser, /process\.env\.TOY_HARNESS_BROWSER = executable/);
+  assert.match(browser, /function pythonLauncher\(\)/);
+});
+

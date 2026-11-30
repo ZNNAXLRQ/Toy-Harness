@@ -142,6 +142,15 @@ dialog[data-variant="approval"] .dialog-actions { margin-top: 36px; }
 }
 .sessions-table thead th:first-child { width: 42%; }
 .session-detail { margin-top: 6px; }
+.session-sections { display: grid; gap: 14px; margin-top: 14px; }
+.detail-card { min-width: 0; padding: 15px; border: 1px solid var(--line); border-radius: 16px; background: var(--subtle); }
+.detail-card > :is(.kv, .actions, .notice, .empty, .filters, .stack, details) { margin-top: 10px; }
+.detail-card .inset { background: var(--surface); }
+.detail-card .scope-field { max-width: 320px; margin-top: 10px; }
 .session-detail .kv { gap: 4px 12px; }
 .session-detail .stack { gap: 5px; }
-#new-session-form { margin-left: auto; }
+@media (max-width: 650px) {
+  .detail-card { padding: 12px; }
+  .detail-card .actions, .detail-card .filters { align-items: stretch; flex-direction: column; }
+  .detail-card .actions > *, .detail-card .filters > * { max-width: 100%; width: 100%; }
+}

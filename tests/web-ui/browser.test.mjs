@@ -10,9 +10,41 @@ import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 
-const executable = process.env.TOY_HARNESS_BROWSER;
+const browserCandidates = process.platform === 'win32'
+  ? [
+      'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+      'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
+      'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
+      'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
+    ]
+  : ['/usr/bin/google-chrome', '/usr/bin/chromium', '/usr/bin/chromium-browser'];
+// Resolve the browser once per acceptance entry. An explicit
+// TOY_HARNESS_BROWSER must exist (misconfiguration fails instead of silently
+// skipping); otherwise probe the usual Chrome/Edge locations and export the
+// match so the whole run uses the same executable.
+function resolveBrowser() {
+  const configured = (process.env.TOY_HARNESS_BROWSER || '').trim();
+  if (configured) {
+    if (!existsSync(configured)) throw new Error(`TOY_HARNESS_BROWSER not found: ${configured}`);
+    return configured;
+  }
+  return browserCandidates.find((candidate) => existsSync(candidate));
+}
+const executable = resolveBrowser();
+if (executable) process.env.TOY_HARNESS_BROWSER = executable;
 const root = new URL('../../static/', import.meta.url);
+const repo = fileURLToPath(new URL('../../', import.meta.url));
 const mime = { html: 'text/html', css: 'text/css', js: 'application/javascript' };
+
+// Boot the offline Web app without assuming a repository-relative
+// interpreter: use the synced .venv when present, otherwise let uv resolve
+// the locked environment (the acceptance entry runs `uv sync --locked` first).
+function pythonLauncher() {
+  const venvPython = join(repo, '.venv',
+    ...(process.platform === 'win32' ? ['Scripts', 'python.exe'] : ['bin', 'python']));
+  if (existsSync(venvPython)) return { command: venvPython, args: ['-m'] };
+  return { command: 'uv', args: ['run', 'python', '-m'] };
+}
 
 async function evaluateIn(run, expression) {
   const { result, exceptionDetails } = await run('Runtime.evaluate', { expression, returnByValue: true });
@@ -30,11 +62,7 @@ async function offlineServer(t) {
   const logPath = join(temp, 'server.log');
   await mkdir(workspace);
   await writeFile(join(workspace, 'hello.txt'), 'hello Web UI');
-  const repo = fileURLToPath(new URL('../../', import.meta.url));
-  const python = process.platform === 'win32' ? ['Scripts', 'python.exe'] : ['bin', 'python'];
-  const venvPython = join(repo, '.venv', ...python);
-  const command = existsSync(venvPython) ? venvPython : 'uv';
-  const commandArgs = existsSync(venvPython) ? ['-m'] : ['run', 'python', '-m'];
+  const { command, args: commandArgs } = pythonLauncher();
   const log = await open(logPath, 'w');
   const server = spawn(command, [...commandArgs, 'app.web', '--workspace', workspace,
     '--offline', '--port', String(port)], { cwd: repo, stdio: ['ignore', log.fd, log.fd] });
@@ -130,30 +158,52 @@ test('browser: offline Web runs, current-turn events, live directory and isolate
   await run('Page.reload');
   await waitText('#chat-stream', 'List my workspace');
 
-  // Web history is tab-local: create a second session, search both persisted
-  // Q&A bodies, and verify the result keeps the stable turn anchor.
-  await navigate('/html/sessions.html?mode=web');
-  await ready('sessions');
-  await evaluate(`document.querySelector('#new-session').value = '第二个 Web 会话'; document.querySelector('#new-session-form').requestSubmit()`);
+  // Web history is tab-local: create a second session and verify a deep link
+  // renders only that session's detail.
+  await navigate('/html/index.html?mode=web');
+  await ready('chat');
+  const previousSession = await evaluate('new URLSearchParams(location.search).get("session")');
+  await evaluate('document.querySelector(".new-link").click()');
+  await until(async () => {
+    const next = await evaluate('new URLSearchParams(location.search).get("session")');
+    return next && next !== previousSession;
+  }, 'new Web session URL');
   await ready('chat');
   await send('Only second Web body');
   await waitText('#chat-stream', 'Only second Web body');
   const secondSession = await evaluate('new URLSearchParams(location.search).get("session")');
+  await until(() => evaluate(`JSON.parse(sessionStorage.getItem("toy-harness.web.sessions.v3")).web.some(({ id }) => id === ${JSON.stringify(secondSession)})`), 'persisted second Web session');
   await navigate(`/html/sessions.html?mode=web&session=${encodeURIComponent(secondSession)}`);
+  await until(() => evaluate(`location.pathname === '/html/sessions.html' &&
+    new URLSearchParams(location.search).get('session') === ${JSON.stringify(secondSession)}`), 'session detail URL');
+  await sleep(100);
+  await until(() => evaluate(`document.querySelector('#session-summary dd') ||
+    !document.querySelector('#error').hidden`), 'sessions');
+  assert.equal(await evaluate('document.querySelector("#error").hidden'), true, await text('#error'));
+  assert.equal(await evaluate('document.querySelector("#session-summary").textContent.includes(new URLSearchParams(location.search).get("session"))'), true);
+  assert.equal(await evaluate(`JSON.parse(sessionStorage.getItem("toy-harness.web.sessions.v3")).web.find(({ id }) => id === ${JSON.stringify(secondSession)}).turns.length`), 1);
+  assert.equal(await evaluate(`JSON.parse(sessionStorage.getItem("toy-harness.web.sessions.v3")).web.find(({ id }) => id === ${JSON.stringify(secondSession)}).turns[0].prompt`), 'Only second Web body');
+  assert.doesNotMatch(await text('#session-detail-content'), /List my workspace/);
+  assert.equal(await evaluate('document.querySelectorAll("#session-detail-content .detail-card").length'), 3);
+  assert.match(await text('#recovery-action'), /未提供恢复/);
+  assert.match(await text('#rollback-result'), /未提供回滚/);
+  assert.match(await text('#context'), /上下文/);
+  await run('Emulation.setDeviceMetricsOverride', { width: 320, height: 820, deviceScaleFactor: 1, mobile: false });
+  assert.equal(await evaluate('document.documentElement.scrollWidth <= innerWidth'), true, 'session detail fits at 320px');
+  await run('Emulation.clearDeviceMetricsOverride');
+  await evaluate('document.querySelector("#session-chat-link").click()');
+  await until(() => evaluate(`location.pathname === '/html/index.html' &&
+    new URLSearchParams(location.search).get('mode') === 'web' &&
+    new URLSearchParams(location.search).get('session') === ${JSON.stringify(secondSession)}`), 'session chat deep link');
+  await ready('chat');
+  assert.match(await text('#chat-stream'), /Only second Web body/);
+
+  await navigate('/html/sessions.html?mode=web');
   await ready('sessions');
-  await evaluate(`document.querySelector('#session-search').value = 'Only second Web body'; document.querySelector('#session-search').dispatchEvent(new Event('input'))`);
-  await waitText('#session-search-results', 'Only second Web body');
-  assert.equal(await evaluate('document.querySelectorAll("#session-search-results .search-result").length'), 1);
-  assert.match(await evaluate('document.querySelector("#session-search-results .search-result").href'), /message=turn-/);
-  await evaluate('document.querySelector("#session-search-results .search-result").click()');
-  await ready('chat');
-  await waitText('#chat-stream', 'Only second Web body');
-  assert.equal(await evaluate('document.querySelector("#chat-stream .message").id.startsWith("turn-")'), true);
-  await run('Page.reload');
-  await waitText('#chat-stream', 'Only second Web body');
-  await navigate(`/html/index.html?mode=web&session=${encodeURIComponent(secondSession)}`);
-  await ready('chat');
-  assert.doesNotMatch(await text('#chat-stream'), /List my workspace/);
+  assert.equal(await evaluate('document.querySelector("#session-empty").hidden'), false);
+  assert.equal(await evaluate('document.querySelector("#session-detail-content").hidden'), true);
+  assert.equal(await evaluate('new URLSearchParams(location.search).has("session")'), false);
+  assert.equal(await evaluate('JSON.parse(sessionStorage.getItem("toy-harness.web.sessions.v3")).web.length'), 2);
 
   await evaluate(`document.querySelector('.task-nav a[href*="/tools.html?mode=web"]').click()`);
   await ready('tools');
@@ -194,9 +244,6 @@ test('browser: offline Web runs, current-turn events, live directory and isolate
   }
   await navigate('/html/sessions.html?mode=web');
   await ready('sessions');
-  assert.match(await text('#recovery-action'), /未提供恢复/);
-  assert.match(await text('#rollback-result'), /未提供回滚/);
-  assert.match(await text('#context'), /上下文/);
   await navigate('/html/settings.html?mode=web');
   await ready('settings');
   await waitText('#page', '离线 FakeProvider');
@@ -332,7 +379,7 @@ test('browser: workspace history, task ownership, settings keyboard, responsive 
   };
   const main = client(await tab());
   const targets = {
-    index: ['#chat-stream', '工作区'], approvals: ['#approval-list', '待决定'], sessions: ['#session-list', '便笺更新'],
+    index: ['#chat-stream', '工作区'], approvals: ['#approval-list', '待决定'], sessions: ['#session-detail-content', '会话与历史'],
     subagents: ['#subagent-results', '已汇总'], tasks: ['#operation-list', 'demo_note'], tools: ['#tool-list', 'demo_note'],
     audit: ['#audit-list', '创建会话'], settings: ['#runtime-config', '8080'],
   };
@@ -346,15 +393,32 @@ test('browser: workspace history, task ownership, settings keyboard, responsive 
     assert.equal(await main.text('.nav-label'), '工作区');
     assert.deepEqual(await main.evaluate(`[...document.querySelectorAll('.sidebar [aria-current="page"]')]
       .map(link => new URL(link.href).pathname)`), [`/html/${page}.html`]);
-    assert.equal(await main.evaluate(`[...document.querySelectorAll('.sidebar a')].every(link => {
+    assert.equal(await main.evaluate(`[...document.querySelectorAll('.sidebar a:not(.new-link)')].every(link => {
       const url = new URL(link.href);
-      return url.origin === location.origin && url.searchParams.has('session');
+      const selected = new URLSearchParams(location.search).has('session');
+      return url.origin === location.origin && (selected || !url.searchParams.has('session') ||
+        url.pathname === '/html/sessions.html' || link.closest('.history-nav'));
     })`), true);
     await main.run('Emulation.setDeviceMetricsOverride', { width: 320, height: 820, deviceScaleFactor: 1, mobile: false });
     assert.equal(await main.evaluate('document.documentElement.scrollWidth <= innerWidth'), true, `${page} fits at 320px`);
     assert.equal(await main.evaluate('document.querySelector(".sidebar-foot").checkVisibility()'), true);
     await main.run('Emulation.clearDeviceMetricsOverride');
   }
+
+  await main.open('sessions');
+  assert.equal(await main.evaluate('document.querySelector("#session-empty").hidden'), false);
+  assert.equal(await main.evaluate(`!![...document.querySelectorAll('.task-nav a')]
+    .find((link) => new URL(link.href).pathname === '/html/sessions.html')`), true);
+  assert.equal(await main.evaluate(`(() => {
+    const link = [...document.querySelectorAll('.task-nav a')]
+      .find((candidate) => new URL(candidate.href).pathname === '/html/sessions.html');
+    return new URL(link.href).origin === location.origin;
+  })()`), true);
+  assert.equal(await main.evaluate(`(() => {
+    const link = [...document.querySelectorAll('.task-nav a')]
+      .find((candidate) => new URL(candidate.href).pathname === '/html/sessions.html');
+    return !new URL(link.href).searchParams.has('session');
+  })()`), true);
 
   const filter = (selector, value, event = 'input') => main.evaluate(`{
     const field = document.querySelector(${JSON.stringify(selector)});
@@ -402,13 +466,14 @@ test('browser: workspace history, task ownership, settings keyboard, responsive 
   await key('End', 'End', 35);
   await key('Tab', 'Tab', 9);
   assert.equal(await main.evaluate('document.activeElement.id'), 'runtime-panel');
+  await main.go('index');
+  await main.chat(selected);
   await main.go('sessions');
-  assert.equal(await main.evaluate('document.querySelectorAll("#session-list > tr").length'), 3);
-  await filter('#session-filter', 'open', 'change');
-  assert.match(await main.text('#session-list'), /中断恢复示例/);
-  assert.doesNotMatch(await main.text('#session-list'), /便笺更新/);
-  await filter('#session-search', 'not found');
-  assert.equal(await main.evaluate('document.querySelectorAll("#session-search-results .search-result").length'), 0);
+  assert.equal(await main.evaluate('new URLSearchParams(location.search).get("session")'), selected);
+  assert.equal(await main.evaluate(`document.querySelector('#session-summary').textContent.includes(${JSON.stringify(selected)})`), true);
+  assert.equal(await main.evaluate('document.querySelectorAll("#session-detail-content .detail-card").length'), 3);
+  assert.match(await main.text('#session-detail-content'), /便笺更新/);
+  assert.doesNotMatch(await main.text('#session-detail-content'), /中断恢复示例/);
   await main.go('tools');
   await filter('#tool-search', 'demo_note');
   assert.equal(await main.evaluate('document.querySelectorAll("#tool-list > tr").length'), 1);
@@ -422,9 +487,6 @@ test('browser: workspace history, task ownership, settings keyboard, responsive 
   assert.equal(await main.evaluate('document.querySelectorAll("#audit-list > tr").length'), 1);
 
   await main.click('.new-link');
-  await main.ready('sessions');
-  await until(() => main.evaluate('document.activeElement.id === "new-session"'), 'create form focused');
-  await main.evaluate(`document.querySelector('#new-session').value = '浏览器新会话'; document.querySelector('#new-session-form').requestSubmit()`);
   await main.ready('index');
   await main.waitText('#chat-stream', '空会话');
   const created = await main.selected();
@@ -520,7 +582,8 @@ test('browser: workspace history, task ownership, settings keyboard, responsive 
     await main.evaluate(`document.querySelector('#message').value = '裁剪测试 ${i}'; document.querySelector('#send').click()`);
     await main.waitText('#chat-stream', `收到这条演示消息：\n裁剪测试 ${i}`);
   }
-  await main.open('sessions');
+  await main.go('sessions');
+  assert.equal(await main.evaluate('new URLSearchParams(location.search).get("session")'), selected);
   await main.evaluate('document.querySelector("#context").scrollIntoView()');
   const summary = await main.evaluate(`Object.fromEntries([...document.querySelectorAll('#context-summary dt')]
     .map(dt => [dt.textContent, dt.nextElementSibling.textContent]))`);
@@ -528,7 +591,8 @@ test('browser: workspace history, task ownership, settings keyboard, responsive 
   const tail = JSON.parse(await main.text('#context-messages'));
   assert.equal(tail.length, 7);
   assert.ok(!tail.some((message) => message.role === 'tool' || message.tool_calls));
-  await main.open('sessions');
+  await main.go('sessions');
+  assert.equal(await main.evaluate('new URLSearchParams(location.search).get("session")'), selected);
   await main.evaluate('document.querySelector("#checkpoint-rollback").scrollIntoView()');
   await main.evaluate('window.beforeReload = true');
   await main.run('Page.reload');
@@ -536,9 +600,10 @@ test('browser: workspace history, task ownership, settings keyboard, responsive 
   await main.waitText('#rollback-result', '最近一次回滚');
   assert.match(await main.text('#note'), /初始版本/);
 
-  await main.evaluate(`document.querySelector('#session-select').selectedIndex = 0;
-    document.querySelector('#session-select').dispatchEvent(new Event('change'));`);
-  await until(async () => await main.selected() === first && await main.evaluate('document.querySelector("#page").getAttribute("aria-busy") === "false"'), 'first checkpoint session');
+  await main.go('index');
+  await main.chat(first);
+  await main.go('sessions');
+  assert.equal(await main.evaluate('new URLSearchParams(location.search).get("session")'), first);
   await filter('#checkpoint-scope', 'current', 'change');
   await main.waitText('#checkpoint-list', '巡检完成 · 初始检查点');
   assert.doesNotMatch(await main.text('#checkpoint-list'), /更新便笺前/);
@@ -552,8 +617,6 @@ test('browser: workspace history, task ownership, settings keyboard, responsive 
   assert.doesNotMatch(await other.text('#session-history'), /浏览器新会话/);
   assert.equal(await main.evaluate('document.querySelector("#session-select").selectedIndex'), 0);
   await other.click('.new-link');
-  await other.ready('sessions');
-  await other.evaluate(`document.querySelector('#new-session').value = '独立标签页新会话'; document.querySelector('#new-session-form').requestSubmit()`);
   await other.ready('index');
   const otherCreated = await other.selected();
   await other.opened(otherCreated);
@@ -702,7 +765,9 @@ test('browser: workspace history, task ownership, settings keyboard, responsive 
   }
   assert.ok(await layout.evaluate('document.querySelector(".sidebar").scrollTop > 0'));
   await layoutKey('Enter', 13);
-  await layout.open('sessions');
+  await layout.run('Page.navigate', { url: `${origin}/html/sessions.html?session=${encodeURIComponent(last)}` });
+  await layout.ready('sessions');
+  await until(() => layout.evaluate(`document.querySelector('#session-summary').textContent.includes(${JSON.stringify(last)})`), 'selected session detail');
   assert.equal(await layout.selected(), last);
 
   await layout.evaluate('document.querySelector(".task-nav a:last-child").focus()');
@@ -716,9 +781,15 @@ test('browser: workspace history, task ownership, settings keyboard, responsive 
   await layoutKey('Tab', 9);
   await assertFocusedAndReachable('.new-link');
   await layoutKey('Enter', 13);
+  await layout.ready('index');
+  const newlyCreated = await layout.selected();
+  assert.ok(newlyCreated);
+  assert.notEqual(newlyCreated, last);
+  assert.equal(await layout.evaluate('new URLSearchParams(location.search).get("session")'), newlyCreated);
+  await layout.run('Page.navigate', { url: `${origin}/html/sessions.html` });
   await layout.ready('sessions');
-  await until(() => layout.evaluate('location.hash === "#new-session" && document.activeElement.id === "new-session"'), 'short viewport create form focused');
-  assert.equal(await layout.selected(), last);
+  await until(() => layout.evaluate('document.querySelector("#session-detail-content").hidden'), 'short viewport session empty state');
+  assert.equal(await layout.evaluate('document.querySelector("#session-empty").hidden'), false);
 
   assert.deepEqual(exceptions, []);
   assert.ok(requests.length > 9);

@@ -58,6 +58,13 @@ function currentSession() {
   if (requested && !found) throw new Error('此标签页找不到链接中的会话；请从工作区历史打开可用会话。');
   return found || createSession();
 }
+function requestedSession() {
+  const requested = new URLSearchParams(location.search).get('session');
+  if (!requested) return null;
+  const found = findBrowserSession(sessions, requested);
+  if (requested && !found) throw new Error('此标签页找不到链接中的会话；请从工作区历史打开可用会话。');
+  return found;
+}
 function sessionUrl(id, anchor = '') { return searchHref({ session_id: id, anchor }, location); }
 function detailUrl(id, anchor = '') {
   const url = new URL('sessions.html', location.href);
@@ -72,6 +79,7 @@ function searchRows(query, scope = 'workspace') {
 function renderSearch(target, rows) { target.replaceChildren(...(rows.length ? rows.map((r) => el('a', { class: 'search-result', href: searchHref(r) }, el('strong', {}, r.label), el('span', { class: 'meta' }, `${r.type} · ${r.session_id}${r.anchor ? ` · ${r.anchor}` : ''}`))) : [el('p', { class: 'empty' }, '没有匹配结果。')])); }
 
 function renderNavigation() {
+  document.querySelector('.header-tools .workspace')?.toggleAttribute('hidden', route === 'sessions');
   const selector = $('session-select');
   if (selector) {
     selector.replaceChildren(...sessions.map((session) => el('option', { value: session.id }, session.title)));
@@ -80,6 +88,7 @@ function renderNavigation() {
     selector.onchange = () => location.assign(sessionUrl(selector.value));
   }
   const history = $('session-history');
+  history.hidden = route === 'sessions';
   history.replaceChildren(...sessions.map((session) => el('a', {
     href: sessionUrl(session.id), 'data-session-id': session.id,
     'aria-current': session.id === currentSessionId ? 'page' : null,
@@ -89,20 +98,11 @@ function renderNavigation() {
   }
 }
 
-function renderSessionTable(rows = sessions) {
-  const body = $('session-list');
-  if (!body) return;
-  body.replaceChildren(...(rows.length ? rows.map((session) => el('tr', { 'data-session-id': session.id },
-    el('th', { scope: 'row' }, session.title),
-    el('td', {}, new Date(session.updated_at).toLocaleString()),
-    el('td', {}, `${session.turns.length} 个问答轮次`),
-    el('td', {}, el('a', { href: sessionUrl(session.id) }, '打开详情')))) :
-    [el('tr', {}, el('td', { colspan: 4 }, el('p', { class: 'empty' }, '还没有会话。')))]));
-}
-
 function renderSessionDetail() {
   const session = sessions.find((row) => row.id === currentSessionId);
   if (!session) return;
+  const chatLink = $('session-chat-link');
+  if (chatLink) chatLink.href = sessionUrl(session.id);
   $('session-summary')?.replaceChildren(...[['会话 ID', session.id], ['消息轮次', session.turns.length],
     ['状态', '浏览器本地历史'], ['最近更新', new Date(session.updated_at).toLocaleString()]]
     .flatMap(([key, value]) => [el('dt', {}, key), el('dd', {}, value)]));
@@ -127,24 +127,12 @@ function renderSessionDetail() {
 }
 
 function initSessionPage() {
-  renderSessionTable();
+  if (!currentSessionId) {
+    $('session-detail-content')?.setAttribute('hidden', '');
+    $('session-empty')?.removeAttribute('hidden');
+    return;
+  }
   renderSessionDetail();
-  const input = $('session-search');
-  const scope = $('session-search-scope');
-  const result = $('session-search-results');
-  const render = () => {
-    const rows = searchRows(input?.value, scope?.value || 'workspace');
-    renderSearch(result, rows);
-  };
-  input?.addEventListener('input', render);
-  scope?.addEventListener('change', render);
-  $('new-session-form')?.addEventListener('submit', (event) => {
-    event.preventDefault();
-    const created = createSession($('new-session').value);
-    currentSessionId = created.id;
-    location.assign(sessionUrl(created.id));
-  });
-  if (location.hash === '#new-session') $('new-session')?.focus();
 }
 
 function sortToolsByName(tools) {
@@ -160,18 +148,24 @@ function initChrome() {
   mode.textContent = 'Web 模式';
   document.querySelector('.header-tools .workspace').hidden = true;
   intro.textContent = '通过同源 HTTP 连接本机 Harness；不是静态演示。';
-  footer.textContent = '本机 Harness Web · 不使用演示数据';
+  if (footer) footer.textContent = '本机 Harness Web · 不使用演示数据';
   $('loading').textContent = '正在加载 Web 页面…';
   $('skip').onclick = (event) => { event.preventDefault(); $('main').focus(); };
 }
 
 function initSidebar(sidebar) {
   const chat = sidebar.querySelector('.new-link');
-  chat.href = detailUrl(currentSessionId, 'new-session');
+  chat.href = `index.html?mode=web&session=${encodeURIComponent(currentSessionId)}`;
   chat.textContent = '＋ 新建会话';
+  chat.onclick = (event) => {
+    event.preventDefault();
+    const created = createSession();
+    location.assign(`index.html?mode=web&session=${encodeURIComponent(created.id)}`);
+  };
   for (const link of sidebar.querySelectorAll('a')) {
     const url = new URL(link.href);
     url.searchParams.set('mode', 'web');
+    if (link !== chat && currentSessionId) url.searchParams.set('session', currentSessionId);
     link.href = url.href;
   }
   sidebar.querySelector('.nav-label').textContent = '本机 Web';
@@ -403,7 +397,8 @@ async function start() {
   page.setAttribute('aria-busy', 'true');
   try {
     sessions = loadSessionHistory();
-    currentSessionId = currentSession().id;
+    const session = route === 'sessions' ? requestedSession() : currentSession();
+    currentSessionId = session?.id;
     if (route === 'context' || route === 'checkpoints') {
       const target = new URL('sessions.html', location.href);
       target.searchParams.set('mode', 'web');
@@ -421,8 +416,8 @@ async function start() {
       page.replaceChildren(el('section', { class: 'card panel stack' }, el('h2', {}, 'Web 尚未接入'),
         el('p', { class: 'empty' }, descriptions[route])));
     } else {
-      const provider = await service.getRuntime();
-      mode.textContent = provider === 'offline' ? 'Web 模式 · 离线' : 'Web 模式 · 已配置 Provider';
+      const provider = route === 'sessions' ? null : await service.getRuntime();
+      if (provider) mode.textContent = provider === 'offline' ? 'Web 模式 · 离线' : 'Web 模式 · 已配置 Provider';
       if (route === 'chat') initChat();
       else if (route === 'sessions') initSessionPage();
       else if (route === 'tools') initTools(await service.listTools());
