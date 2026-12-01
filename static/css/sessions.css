@@ -145,23 +145,20 @@ dialog[data-variant="approval"] .dialog-actions { margin-top: 36px; }
 .sessions-table thead th:first-child { width: 42%; }
 .session-detail { margin-top: 6px; }
 .session-sections { display: grid; gap: 14px; margin-top: 14px; }
-.detail-card { min-width: 0; padding: 15px; border: 1px solid var(--line); border-radius: 16px; background: var(--subtle); }
-.detail-card > :is(.kv, .actions, .notice, .empty, .filters, .stack, details) { margin-top: 10px; }
-.detail-card .inset { background: var(--surface); }
-.detail-card .scope-field { max-width: 320px; margin-top: 10px; }
-.session-detail .kv { gap: 4px 12px; }
-.session-detail .stack { gap: 5px; }
-/* Session detail keeps each functional area as its own rounded card; the
-   unsupported demo controls disappear from the real Web page. */
-body[data-mode="web"] #checkpoint-form,
-body[data-mode="web"] #checkpoint-rollback > .scope-field,
-body[data-mode="web"] #checkpoint-rollback > p.meta,
-body[data-mode="web"] #checkpoint-rollback h3:has(+ label.field select:empty),
-body[data-mode="web"] #checkpoint-rollback h3:has(+ #note),
-body[data-mode="web"] #rollback-target,
-body[data-mode="web"] #rollback-review,
-body[data-mode="web"] #note { display: none; }
-#context details { margin-top: 10px; }
+/* The current-session card keeps its only cross-page action at the right edge of
+   the title row; the detail page itself no longer duplicates in-page jumps. */
+.session-detail .section-head { align-items: flex-start; }
+.chat-history-link { flex: none; margin-inline-start: auto; }
+.workspace-prefs { display: grid; gap: 10px; margin-top: 12px; }
+.workspace-prefs > .section-head { margin-bottom: 0; }
+.workspace-prefs .field.grow { flex: 1 1 220px; }
+#workspace-precedence { margin-bottom: 0; }
+#workspace-card > .notice { margin-top: 10px; }
+#page > .stack { flex: 1; align-content: start; }
+@media (max-width: 650px) {
+  .chat-history-link { margin-inline-start: 0; }
+  .session-detail .section-head { flex-wrap: wrap; }
+}
 
 /* Real Web surface pass: every functional area is its own rounded card, text
    jumps share the capsule button language, and status colours stay legible. */

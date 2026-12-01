@@ -107,6 +107,107 @@ test('tool directories sort default and filtered results by name stably', async 
   assert.match(views, /a\.index - b\.index/);
 });
 
+test('session detail keeps the history switcher, one title-row chat link and no unsupported cards', async () => {
+  const html = await readFile(new URL('html/sessions.html', root), 'utf8');
+  const css = await readFile(new URL('css/sessions.css', root), 'utf8');
+  const js = await readFile(new URL('js/web-app.js', root), 'utf8');
+  // The left history column is the session switcher on the detail page; the
+  // navigation code must not hide it and must link back to sessions.html there.
+  assert.doesNotMatch(js, /history\.hidden = route === 'sessions'/);
+  assert.match(js, /function sessionHref\(id, anchor = ''\) \{\s*return route === 'sessions' \? detailUrl\(id, anchor\) : sessionUrl\(id, anchor\);/);
+  assert.match(js, /history\.hidden = false/);
+  // The chat transcript is the only cross-page entry and closes the title row.
+  assert.ok(html.indexOf('id="sessions-title"') < html.indexOf('id="session-chat-link"'));
+  assert.match(html, /<div class="section-head">\s*<div>[\s\S]*?id="sessions-title"[\s\S]*?<\/div>\s*<a href="index\.html" id="session-chat-link"[^>]*hidden>查看聊天历史<\/a>\s*<\/div>/);
+  assert.match(css, /\.chat-history-link \{ flex: none; margin-inline-start: auto; \}/);
+  // The in-page context jump and the permanently disabled checkpoint/context
+  // cards were the duplicate or non-functional entries this page must drop.
+  assert.doesNotMatch(html, /href="#context"|id="checkpoint-rollback"|id="context"|data-current-session/);
+  assert.doesNotMatch(html, /创建检查点|审阅并恢复检查点/);
+  assert.match(html, /id="session-empty"[^>]*>未选择会话/);
+  assert.equal((html.match(/class="card panel/g) ?? []).length, 2, 'current session and workspace cards only');
+});
+
+test('session detail and settings persist browser-only workspace preferences with a visible priority', async () => {
+  for (const page of ['sessions', 'settings']) {
+    const html = await readFile(new URL(`html/${page}.html`, root), 'utf8');
+    for (const id of ['workspace-form', 'workspace-default', 'workspace-session',
+      'workspace-clear-default', 'workspace-clear-session', 'workspace-precedence', 'workspace-runtime']) {
+      assert.match(html, new RegExp(`id="${id}"`), `${page}.html exposes ${id}`);
+    }
+    assert.match(html, /--workspace/);
+    assert.match(html, /仅浏览器偏好/);
+    assert.match(html, /不会生效/);
+  }
+  const js = await readFile(new URL('js/web-app.js', root), 'utf8');
+  const service = await readFile(new URL('js/web-service.js', root), 'utf8');
+  assert.match(js, /const WORKSPACE_PREFS = 'toy-harness\.web\.workspace\.v1'/);
+  assert.match(js, /当前会话覆盖 → 默认工作区/);
+  assert.match(js, /否：浏览器偏好不会提交到运行请求/);
+  // The saved preference never travels with a run/resume request; those payload
+  // builders have no workspace field at all.
+  const runStream = service.slice(service.indexOf('async runStream'), service.indexOf('async listApprovals'));
+  const resumeRun = service.slice(service.indexOf('async resumeRun'), service.indexOf('async getRun('));
+  assert.ok(runStream && resumeRun);
+  assert.doesNotMatch(runStream, /workspace/i);
+  assert.doesNotMatch(resumeRun, /workspace/i);
+});
+
+test('first-prompt summary is deterministic, single-line and bounded', async () => {
+  const { summarizePrompt } = await import(new URL('../../static/js/session-history.js', import.meta.url));
+  assert.equal(summarizePrompt('first real message'), 'first real message');
+  assert.equal(summarizePrompt('  \n  # Fix the build\n second line'), 'Fix the build');
+  assert.equal(summarizePrompt('one   two\n\nthree'), 'one two');
+  assert.equal(summarizePrompt('x'.repeat(80)), `${'x'.repeat(24)}…`);
+  assert.equal(summarizePrompt('one two three four five six seven eight nine').endsWith('…'), true);
+  assert.equal(summarizePrompt('   '), '');
+  assert.equal(summarizePrompt('same input'), summarizePrompt('same input'));
+});
+
+test('upgraded tabs derive the first-message title without touching saved timestamps', async () => {
+  const { loadSessionHistory } = await import(new URL('../../static/js/session-history.js', import.meta.url));
+  const saved = globalThis.sessionStorage;
+  const stamp = 1_700_000_000_000;
+  const record = (id, title, prompts, extra = {}) => ({
+    id, title, created_at: stamp, updated_at: stamp, ...extra,
+    turns: prompts.map((prompt, index) => ({ id: `${id}-turn-${index}`, prompt, response: 'done',
+      status: 'completed', events: [] })),
+  });
+  const rows = [
+    record('legacy-default', '新会话', ['   ', 'Review release checklist', 'Second prompt']),
+    record('legacy-manual', 'Legacy manual name', ['Unrelated first prompt']),
+    record('untouched', '新会话', []),
+    record('explicit-default', '新会话', ['Explicit default title'], { title_source: 'default' }),
+    record('already-auto', 'Existing summary', ['Later prompt'], { title_source: 'auto' }),
+  ];
+  let writes = 0;
+  globalThis.sessionStorage = {
+    getItem: (key) => (key === 'toy-harness.web.sessions.v3' ? JSON.stringify({ web: rows }) : null),
+    setItem: () => { writes += 1; },
+  };
+  try {
+    const [defaulted, manual, untouched, explicit, auto] = loadSessionHistory();
+    assert.equal(defaulted.title, 'Review release checklist');
+    assert.equal(defaulted.title_source, 'auto');
+    assert.equal(defaulted.turns.length, 3);
+    assert.equal(defaulted.updated_at, stamp);
+    assert.equal(defaulted.created_at, stamp);
+    assert.equal(manual.title, 'Legacy manual name');
+    assert.equal(manual.title_source, 'manual');
+    assert.equal(manual.updated_at, stamp);
+    assert.equal(untouched.title, '新会话');
+    assert.equal(untouched.title_source, 'default');
+    assert.equal(explicit.title, 'Explicit default title');
+    assert.equal(explicit.title_source, 'auto');
+    assert.equal(auto.title, 'Existing summary');
+    assert.equal(auto.title_source, 'auto');
+    assert.equal(writes, 0, 'loading history stays a read; the migration is derived again on every load');
+  } finally {
+    if (saved === undefined) delete globalThis.sessionStorage;
+    else globalThis.sessionStorage = saved;
+  }
+});
+
 test('stage acceptance can start the Python suite from a fresh worktree', () => {
   assert.ok(existsSync(ensureProjectEnvironment()), 'expected the locked .venv Python interpreter');
 });
