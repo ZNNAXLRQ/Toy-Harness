@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { operationLink, projectOperations, resolveOperationTarget } from '../static/js/operation-model.js';
+import { operationApprovalId, operationLink, projectHistoryOperations, projectOperations,
+  projectTurnOperations, resolveOperationTarget, turnKey } from '../static/js/operation-model.js';
 import { createWebFixtureService } from '../static/js/web-fixtures.js';
 
 async function sessionByTitle(service, title) {
@@ -213,4 +214,68 @@ test('does not let a checkpoint steal a waiting approval turn', async () => {
   assert.equal(checkpointRow.kind, 'checkpoint');
   assert.deepEqual(checkpointRow.events.map(({ type }) => type), ['checkpoint_created']);
   assert.equal(turn.checkpoints.filter(({ id }) => id === checkpoint.id).length, 1);
+});
+
+const persistedTurn = (overrides = {}) => ({
+  id: 't-1', run_id: 'run-1', prompt: 'write a file', response: 'done', status: 'completed', created_at: 10,
+  events: [
+    { run_id: 'run-1', seq: 1, kind: 'user_query', timestamp: 1 },
+    { run_id: 'run-1', seq: 2, kind: 'tool_start', call_id: 'call-1', name: 'write_file', timestamp: 2 },
+    { run_id: 'run-1', seq: 3, kind: 'approval_required', call_id: 'call-1', approval_id: 'approval-1', tool_name: 'write_file', timestamp: 3 },
+    { run_id: 'run-1', seq: 4, kind: 'approval_decided', call_id: 'call-1', approval_id: 'approval-1', decision: 'approved', timestamp: 4 },
+    { run_id: 'run-1', seq: 5, kind: 'tool_end', call_id: 'call-1', status: 'success', timestamp: 5 },
+    { run_id: 'run-1', seq: 6, kind: 'agent_end', success: true, timestamp: 6 },
+  ],
+  ...overrides,
+});
+
+test('projects a persisted turn once and keeps session, turn and call targeting stable', () => {
+  const session = { id: 's-1', title: 'first session', turns: [persistedTurn()] };
+  const rows = projectTurnOperations(session, session.turns[0]);
+  const call = rows.find(({ id }) => id === 'call-1');
+  assert.ok(call);
+  assert.equal(call.session_id, 's-1');
+  assert.equal(call.turn_id, 't-1');
+  assert.equal(call.approval_status, 'approved');
+  assert.equal(operationApprovalId(call), 'approval-1');
+  // The approval is folded into its call row instead of being repeated.
+  assert.equal(rows.filter(({ kind }) => kind === 'approval').length, 0);
+  assert.equal(operationLink(call), '/html/tasks.html?session=s-1&operation=call-1&approval=approval-1&turn=t-1#operation');
+  assert.equal(operationLink({ ...call, approval_status: 'pending', events: [{ kind: 'approval_required', approval_id: 'approval-1' }] }),
+    '/html/approvals.html?session=s-1&operation=call-1&approval=approval-1&turn=t-1#review');
+  assert.equal(resolveOperationTarget(rows, { session_id: 's-1', operation_id: 'call-1' }), call);
+  assert.equal(resolveOperationTarget(rows, { session_id: 's-1', approval_id: 'approval-1' }), call);
+  assert.equal(resolveOperationTarget(rows, { session_id: 's-2', operation_id: 'call-1' }), null);
+});
+
+test('legacy browser turns keep deterministic ids and accept missing run ids', () => {
+  const legacy = { id: 'legacy', turns: [
+    { created_at: 5, response: '等待审批', events: [
+      { seq: 1, kind: 'user_query' },
+      { seq: 2, kind: 'approval_required', call_id: 'call-x', approval_id: 'approval-x', tool_name: 'write_file' },
+    ], approvals: [{ id: 'approval-x', call_id: 'call-x', tool_name: 'write_file' }] },
+    { created_at: 8, response: 'Agent 未能完成本轮。', events: [{ seq: 1, kind: 'agent_end', success: false }] },
+  ] };
+  assert.equal(turnKey(legacy.turns[0], 0), 'turn-5-0');
+  const rows = projectHistoryOperations([legacy]);
+  const call = rows.find(({ id }) => id === 'call-x');
+  assert.ok(call);
+  assert.equal(call.turn_id, 'turn-5-0');
+  assert.equal(call.approval_status, 'pending');
+  assert.equal(rows.filter(({ kind }) => kind === 'approval').length, 0);
+  const failed = rows.find((row) => row.turn_id === 'turn-8-1');
+  assert.equal(failed.execution_status, 'failed');
+  assert.equal(resolveOperationTarget(rows, { session_id: 'legacy', approval_id: 'approval-x' }), call);
+});
+
+test('history projection dedupes identical operations and requires a session for ambiguous ids', () => {
+  const first = { id: 's-1', title: 'first', turns: [persistedTurn()] };
+  const second = { id: 's-2', title: 'second', turns: [persistedTurn({ id: 't-2' })] };
+  const rows = projectHistoryOperations([first, second]);
+  assert.equal(rows.filter(({ id }) => id === 'call-1').length, 2);
+  assert.equal(resolveOperationTarget(rows, { operation_id: 'call-1' }), null);
+  assert.equal(resolveOperationTarget(rows, { session_id: 's-2', operation_id: 'call-1' }).turn_id, 't-2');
+  const duplicated = projectHistoryOperations([{ id: 's-1', turns: [persistedTurn(), persistedTurn()] }]);
+  assert.equal(duplicated.filter(({ id }) => id === 'call-1').length, 1);
+  assert.equal(duplicated.find(({ id }) => id === 'call-1').turn_id, 't-1');
 });

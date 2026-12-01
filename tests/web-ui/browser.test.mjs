@@ -673,3 +673,149 @@ test('browser: real subagent delegation streams, shows the summary and re-querie
   assert.match(await text('#subagent-detail'), /允许工具/);
   assert.deepEqual(exceptions, []);
 });
+
+test('browser: refresh restores the latest round and queue deep links target operations and approvals', {
+  timeout: 300_000,
+}, async (t) => {
+  assert.equal(typeof WebSocket, 'function', 'Browser acceptance requires Node.js 22+');
+  const { origin } = await offlineServer(t);
+  const { tab, exceptions } = await browser(t, browserExecutable());
+  const run = await tab();
+  const evaluate = (expression) => evaluateIn(run, expression);
+  const text = (selector) => evaluate(`document.querySelector(${JSON.stringify(selector)})?.textContent ?? ''`);
+  const ready = (page) => until(() => evaluate(`document.querySelector('#page[data-page="${page}"]:not([hidden])[aria-busy="false"]') !== null`), page);
+  const navigate = async (path, page) => { await run('Page.navigate', { url: `${origin}${path}` }); await ready(page); };
+  const settled = () => until(() => evaluate('!document.querySelector("#send").disabled'), 'run settled');
+  const send = async (prompt) => {
+    await evaluate(`document.querySelector('#message').value = ${JSON.stringify(prompt)};
+      document.querySelector('#composer').requestSubmit()`);
+    await settled();
+  };
+
+  await navigate('/html/index.html?mode=web#new-session', 'chat');
+  await send('first ordinary round');
+  await until(() => text('#chat-stream').then((value) => value.includes('Offline demonstration finished')), 'first round answer');
+  const sessionId = await evaluate('document.querySelector("#session-history a").dataset.sessionId');
+  assert.ok(sessionId);
+
+  // Enable the approval-gated tool only after the ordinary round.
+  await navigate('/html/tools.html?mode=web', 'tools');
+  await until(() => evaluate('document.querySelector(\'input[aria-label="write_file 工具开关"]\') !== null'), 'write toggle');
+  await evaluate('document.querySelector(\'input[aria-label="write_file 工具开关"]\').click()');
+  await navigate(`/html/index.html?mode=web&session=${encodeURIComponent(sessionId)}`, 'chat');
+  await until(() => text('#operation-stream').then((value) => value.includes('list_files')), 'first round operations restored');
+  assert.match(await text('#chat-stream'), /first ordinary round/);
+  assert.equal(await evaluate('document.querySelector("#chat-stream [data-turn-history]") === null'), true, 'one round has no history region yet');
+
+  await send('second approval round');
+  await until(() => text('#chat-stream').then((value) => value.includes('等待审批')), 'second waiting round');
+  const chatLayout = await evaluate(`({
+    current: document.querySelectorAll('#chat-stream [data-turn-region="current"][data-turn-id]').length,
+    history: document.querySelectorAll('#chat-stream [data-turn-history] [data-turn-id]').length,
+    turns: new Set([...document.querySelectorAll('#chat-stream [data-turn-id]')].map((node) => node.dataset.turnId)).size,
+  })`);
+  assert.equal(chatLayout.turns, 2);
+  assert.equal(chatLayout.history, 2, 'previous round has a prompt and an answer in its history region');
+  assert.equal(chatLayout.current, 2, 'the waiting round keeps its prompt and status answer in the current region');
+
+  // A refresh rebuilds the latest round (including its pending approval) while
+  // keeping the previous round under the independent history region.
+  await run('Page.reload');
+  await ready('chat');
+  await until(() => text('#operation-stream').then((value) => value.includes('write_file')), 'restored pending approval operation');
+  assert.match(await text('#chat-stream'), /second approval round/);
+  assert.match(await text('#chat-stream'), /first ordinary round/);
+  assert.equal(await evaluate('document.querySelectorAll("#chat-stream [data-turn-history] [data-turn-id]").length'), 2);
+  const turnIds = await evaluate(`JSON.parse(sessionStorage.getItem('toy-harness.web.sessions.v3'))
+    .web.find((session) => session.id === ${JSON.stringify(sessionId)}).turns.map((turn) => turn.id)`);
+  assert.equal(turnIds.length, 2);
+  // The operation queue shows both rounds from this session, folds the approval
+  // into its call row, and routes the pending entry to the approval queue by its
+  // real approval id.
+  await navigate(`/html/tasks.html?mode=web&session=${encodeURIComponent(sessionId)}`, 'tasks');
+  await until(() => evaluate('document.querySelectorAll("#operation-list [data-operation-id]").length > 0'), 'operation rows');
+  assert.equal(await evaluate(`[...document.querySelectorAll('#operation-list [data-operation-id]')]
+    .every((row) => row.dataset.sessionId === ${JSON.stringify(sessionId)})`), true);
+  assert.deepEqual(await evaluate(`[...new Set([...document.querySelectorAll('#operation-list [data-operation-id]')]
+    .map((row) => row.dataset.turnId))].sort()`), turnIds.slice().sort(),
+  'each row belongs to exactly one persisted turn and both turns are represented');
+  assert.equal(await evaluate(`[...document.querySelectorAll('#operation-list [data-operation-id]')]
+    .filter((row) => row.dataset.status === 'approval').length`), 0);
+  const pending = await evaluate(`(() => {
+    const row = document.querySelector('#operation-list [data-requires-approval="true"]');
+    return row && { id: row.dataset.operationId, approval: row.dataset.approvalId,
+      href: row.querySelector('a.operation-link')?.getAttribute('href') ?? '' };
+  })()`);
+  assert.ok(pending?.approval, 'pending row carries the real approval id');
+  assert.match(pending.href, /approvals\.html/);
+  assert.match(pending.href, new RegExp(`approval=${encodeURIComponent(pending.approval)}`));
+
+  const ordinary = await evaluate(`(() => {
+    const row = [...document.querySelectorAll('#operation-list [data-operation-id]')]
+      .find((item) => item.dataset.requiresApproval === 'false');
+    return row && { id: row.dataset.operationId, href: row.querySelector('a.operation-link')?.getAttribute('href') ?? '' };
+  })()`);
+  assert.ok(ordinary?.id, 'ordinary operation row');
+  assert.match(ordinary.href, /tasks\.html/);
+  // Leave a stale filter behind; the deep link must reset it before focusing.
+  await evaluate('document.querySelector("#operation-search").value = "will never match"; ' +
+    'document.querySelector("#operation-search").dispatchEvent(new Event("input"))');
+  await navigate(ordinary.href.replace(/^.*\/html\//, '/html/'), 'tasks');
+  await until(() => evaluate(`document.activeElement?.dataset.operationId === ${JSON.stringify(ordinary.id)}`), 'ordinary operation focused');
+  assert.equal(await evaluate('document.querySelector("#operation-search").value'), '');
+  assert.equal(await evaluate("document.querySelector('[data-focused=true]')?.dataset.operationId"), ordinary.id);
+  assert.match(await text('#operation-notice'), new RegExp(ordinary.id));
+
+  // The pending row's link lands on the exact server approval and focuses it.
+  await navigate(`/html/tasks.html?mode=web&session=${encodeURIComponent(sessionId)}`, 'tasks');
+  await until(() => evaluate("document.querySelector('#operation-list [data-requires-approval=true] a.operation-link') !== null"), 'pending link');
+  await evaluate("document.querySelector('#operation-list [data-requires-approval=true] a.operation-link').click()");
+  await ready('approvals');
+  await until(() => evaluate(`document.activeElement?.dataset.approvalId === ${JSON.stringify(pending.approval)}`), 'approval focused');
+  assert.match(await evaluate('location.search'), new RegExp(`approval=${encodeURIComponent(pending.approval)}`));
+  assert.equal(await evaluate('document.querySelector("#approval-filter").value'), '');
+  assert.equal(await evaluate('document.querySelectorAll("#approval-list [data-approval-id]").length'), 1);
+  assert.equal(await text('#approval-notice').then((value) => value.includes(pending.approval)), true);
+  // Approving continues the original run and writes the result back into the
+  // same persisted turn, preserving the session and turn boundary.
+  await evaluate('document.querySelector(\'#approval-list [data-decision="approved"]\').click()');
+  await until(() => evaluate('document.querySelector(\'#approval-list [data-status="approved"]\') !== null'), 'approved row');
+  await until(() => evaluate(`JSON.parse(sessionStorage.getItem('toy-harness.web.sessions.v3'))
+    .web.find((session) => session.id === ${JSON.stringify(sessionId)}).turns.length === 2`), 'two persisted turns');
+  const resumed = await evaluate(`JSON.parse(sessionStorage.getItem('toy-harness.web.sessions.v3'))
+    .web.find((session) => session.id === ${JSON.stringify(sessionId)}).turns[1]`);
+  assert.equal(resumed.id, turnIds[1]);
+  assert.equal(resumed.status, 'completed');
+  assert.match(resumed.response, /Offline demonstration finished/);
+  assert.equal(resumed.run_id, await evaluate('document.querySelector("#approval-list [data-approval-id]").dataset.runId'));
+
+  await navigate(`/html/index.html?mode=web&session=${encodeURIComponent(sessionId)}`, 'chat');
+  assert.match(await text('#chat-stream'), /second approval round/);
+  assert.match(await text('#chat-stream'), /Offline demonstration finished/);
+  assert.equal(await evaluate('document.querySelectorAll("#chat-stream [data-turn-history] [data-turn-id]").length'), 2);
+
+  // A second session keeps its queue rows separate from the first session.
+  await navigate('/html/tools.html?mode=web', 'tools');
+  await until(() => evaluate('document.querySelector(\'input[aria-label="write_file 工具开关"]\') !== null'), 'write toggle before disable');
+  await evaluate('document.querySelector(\'input[aria-label="write_file 工具开关"]\').click()');
+  await navigate('/html/index.html?mode=web#new-session', 'chat');
+  await send('second session ordinary round');
+  const otherSessionId = await evaluate('document.querySelector("#session-history a").dataset.sessionId');
+  assert.ok(otherSessionId && otherSessionId !== sessionId);
+  await navigate(`/html/tasks.html?mode=web&session=${encodeURIComponent(otherSessionId)}`, 'tasks');
+  await until(() => evaluate('document.querySelectorAll("#operation-list [data-operation-id]").length > 0'), 'second session rows');
+  await evaluate('document.querySelector("#operation-scope").value = "current"; ' +
+    'document.querySelector("#operation-scope").dispatchEvent(new Event("change"))');
+  assert.equal(await evaluate(`[...document.querySelectorAll('#operation-list [data-operation-id]')]
+    .every((row) => row.dataset.sessionId === ${JSON.stringify(otherSessionId)})`), true);
+  assert.equal(await evaluate(`[...document.querySelectorAll('#operation-list [data-operation-id]')]
+    .some((row) => row.dataset.sessionId === ${JSON.stringify(sessionId)})`), false);
+
+  // Stale queue links from another tab/process show an explicit notice instead
+  // of failing the page or silently showing unrelated data.
+  await navigate('/html/approvals.html?mode=web&session=stale-session&operation=missing-operation&approval=missing-approval', 'approvals');
+  assert.match(await text('#approval-notice'), /找不到该审批记录/);
+  await navigate('/html/tasks.html?mode=web&session=stale-session&operation=missing-operation', 'tasks');
+  assert.match(await text('#operation-notice'), /找不到该历史操作/);
+  assert.deepEqual(exceptions, []);
+});
