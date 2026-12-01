@@ -15,9 +15,22 @@ function sessionIdOf(snapshot, source = {}) {
   const session = snapshot?.session ?? source.session_id ?? source.parent_session_id;
   return asString(typeof session === 'object' ? session?.id : session);
 }
+// Subagent tool calls live under a run-scoped call id (``<run>:<call>``); the
+// scheduler and the approval store both use that spelling.  Snapshots written
+// before the scheduler published it only carry the bare call id, which would
+// collide with a parent call reusing the same id in one turn.  Rebuild the
+// scoped id from the event's subagent run so both rows stay addressable.
+function scopedCallKey(source) {
+  const payload = payloadOf(source);
+  const callId = asString(source?.call_id ?? payload.call_id);
+  const runId = asString(source?.subagent_run_id ?? payload.subagent_run_id);
+  if (callId == null || runId == null) return null;
+  return callId === runId || callId.startsWith(`${runId}:`) ? callId : `${runId}:${callId}`;
+}
 function keyOf(source) {
   const payload = payloadOf(source);
-  return asString(source?.operation_id ?? payload.operation_id ?? source?.call_id ?? payload.call_id
+  return scopedCallKey(source) ?? asString(source?.operation_id ?? payload.operation_id
+    ?? source?.call_id ?? payload.call_id
     ?? source?.tool_call_id ?? payload.tool_call_id ?? source?.approval_id ?? payload.approval_id
     ?? source?.run_id ?? payload.run_id ?? source?.checkpoint_id ?? payload.checkpoint_id
     ?? source?.id ?? payload.id);
@@ -260,7 +273,10 @@ export function projectOperations(snapshot = {}, { descending = true } = {}) {
           if (callId != null) aliases.set(asString(callId), current.id);
         }
       }
-      if (payload.call_id != null) aliases.set(asString(payload.call_id), current.id);
+      // Rank the call alias the same way keyOf did: a legacy subagent event
+      // must not steal the parent's bare call id from its own row.
+      const callAlias = scopedCallKey(event) ?? (payload.call_id == null ? null : asString(payload.call_id));
+      if (callAlias != null) aliases.set(callAlias, current.id);
       if (payload.approval_id != null) aliases.set(asString(payload.approval_id), current.id);
       if (payload.status) current.status = payload.status;
       if (kind === 'agent_end') {
