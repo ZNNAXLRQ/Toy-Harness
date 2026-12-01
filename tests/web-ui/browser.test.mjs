@@ -93,7 +93,7 @@ async function evaluateIn(run, expression) {
   return result.value;
 }
 
-async function offlineServer(t) {
+async function offlineServer(t, { profiles = [] } = {}) {
   ensureProjectEnvironment();
   const reservation = createServer().listen(0, '127.0.0.1');
   await once(reservation, 'listening');
@@ -104,10 +104,20 @@ async function offlineServer(t) {
   const logPath = join(temp, 'server.log');
   await mkdir(workspace);
   await writeFile(join(workspace, 'hello.txt'), 'hello Web UI');
+  // Every test process gets its own managed model settings file.  The browser
+  // cases therefore never read or write the checkout's real .env, and a model
+  // profile created by a run is removed with this temporary directory.
+  const providerEnvFile = join(temp, 'provider.env');
+  const envLines = [`MODEL=${JSON.stringify('fake-default-model')}`];
+  if (profiles.length) {
+    envLines.push(`MODEL_PROFILES=${JSON.stringify(JSON.stringify(profiles))}`);
+  }
+  await writeFile(providerEnvFile, `${envLines.join('\n')}\n`, 'utf8');
   const { command, args: commandArgs } = pythonLauncher();
   const log = await open(logPath, 'w');
   const server = spawn(command, [...commandArgs, 'app.web', '--workspace', workspace,
-    '--offline', '--port', String(port)], { cwd: repo, stdio: ['ignore', log.fd, log.fd] });
+    '--offline', '--port', String(port), '--provider-env-file', providerEnvFile],
+  { cwd: repo, stdio: ['ignore', log.fd, log.fd] });
   let launchError;
   server.once('error', (error) => { launchError = error; });
   await log.close();
@@ -259,6 +269,16 @@ async function browser(t, executable) {
   const pending = new Map();
   const exceptions = [];
   const requests = [];
+  const listeners = new Map();
+  // Session-scoped CDP events (for example Fetch.requestPaused) are delivered
+  // through an explicit listener so a case can intercept one request without
+  // changing the application under test.
+  const on = (method, handler) => {
+    const handlers = listeners.get(method) ?? new Set();
+    handlers.add(handler);
+    listeners.set(method, handlers);
+    return () => handlers.delete(handler);
+  };
   // A crashed renderer or a closed DevTools socket would otherwise leave every
   // outstanding command pending forever and hang the whole acceptance run, so
   // pending commands are failed loudly instead of waiting on a dead session.
@@ -273,6 +293,9 @@ async function browser(t, executable) {
     const message = JSON.parse(data);
     if (message.method === 'Runtime.exceptionThrown') exceptions.push(message.params.exceptionDetails);
     if (message.method === 'Network.requestWillBeSent') requests.push(message.params.request);
+    for (const handler of listeners.get(message.method) ?? []) {
+      Promise.resolve().then(() => handler(message.params)).catch(() => undefined);
+    }
     if (!pending.has(message.id)) return;
     const [resolve, reject] = pending.get(message.id);
     pending.delete(message.id);
@@ -318,7 +341,7 @@ async function browser(t, executable) {
     await terminateProcessTree(process);
     await removeProfile(profile);
   };
-  return { tab, exceptions, requests };
+  return { tab, exceptions, requests, on };
 }
 
 test('browser executable resolution honors the explicit path and fails loudly when absent', async (t) => {
@@ -1574,6 +1597,349 @@ test('browser: shared rounded selects keep labels, change events, keyboard, disa
   await pressKey('Escape', 'Escape', 27);
   assert.equal(await expanded('#session-select'), false);
   await run('Emulation.clearDeviceMetricsOverride');
+
+  assert.deepEqual(exceptions, []);
+});
+
+test('browser: composer attachments, model profiles, permissions and 320px toolbar', {
+  timeout: 240_000,
+}, async (t) => {
+  assert.equal(typeof WebSocket, 'function', 'Browser acceptance requires Node.js 22+');
+  const executable = browserExecutable();
+  const { origin } = await offlineServer(t);
+  const { tab, exceptions, requests, on } = await browser(t, executable);
+  const run = await tab();
+  const evaluate = (expression) => evaluateIn(run, expression);
+  const text = (selector) => evaluate(`document.querySelector(${JSON.stringify(selector)})?.textContent ?? ''`);
+  const ready = (page) => until(() => evaluate(`document.querySelector('#page[data-page="${page}"]:not([hidden])[aria-busy="false"]') !== null`), page);
+  const navigate = async (path, page) => { await run('Page.navigate', { url: `${origin}${path}` }); await ready(page); };
+  const settled = () => until(() => evaluate('!document.querySelector("#send").disabled'), 'run settled');
+  const chipCount = () => evaluate('document.querySelectorAll("#attachment-list .attachment-chip").length');
+  const streamBodies = () => requests.filter((request) => request.url.endsWith('/api/runs/stream') &&
+    request.method === 'POST').map((request) => JSON.parse(request.postData ?? '{}'));
+  const addFile = async (name, content, type = 'text/x-python') => {
+    await evaluate(`(() => {
+      const input = document.querySelector('#attachment-input');
+      const data = new DataTransfer();
+      data.items.add(new File([${JSON.stringify(content)}], ${JSON.stringify(name)}, { type: ${JSON.stringify(type)} }));
+      input.files = data.files;
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+      return input.files.length;
+    })()`);
+    await until(async () => (await chipCount()) > 0, `${name} chip`);
+  };
+
+  await navigate('/html/index.html?mode=web#new-session', 'chat');
+  await until(() => evaluate('document.querySelector("#model-select") && !document.querySelector("#model-select").disabled'), 'model select');
+
+  const layout = await evaluate(`(() => {
+    const composer = document.querySelector('#composer');
+    const textarea = composer.querySelector('textarea');
+    const toolbar = composer.querySelector('.composer-toolbar');
+    return {
+      below: Boolean(textarea.compareDocumentPosition(toolbar) & Node.DOCUMENT_POSITION_FOLLOWING),
+      controls: [...toolbar.children].map((node) => node.id || node.tagName).filter(Boolean),
+      model: Boolean(toolbar.querySelector('#model-select')),
+      permission: Boolean(toolbar.querySelector('#permission-select')),
+      permissions: [...document.querySelector('#permission-select').options].map((option) => option.value),
+    };
+  })()`);
+  assert.equal(layout.below, true);
+  assert.ok(layout.controls.includes('attach') && layout.controls.includes('send') &&
+    layout.model && layout.permission, JSON.stringify(layout));
+  assert.deepEqual(layout.permissions, ['read_only', 'workspace_write', 'full_access']);
+  assert.match(await text('#permission-note'), /区外路径始终拒绝/);
+
+  const enter = (options) => evaluate(`(() => {
+    const input = document.querySelector('#message');
+    const event = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true, ...${JSON.stringify(options)} });
+    input.dispatchEvent(event);
+    return event.defaultPrevented;
+  })()`);
+  assert.equal(await enter({}), true);
+  assert.equal(await enter({ shiftKey: true }), false);
+  assert.equal(await enter({ isComposing: true }), false);
+  await until(() => evaluate('!document.querySelector("#send").disabled'), 'empty submit settles');
+
+  await addFile('note.py', "print('from attachment')\n");
+  assert.match(await text('#attachment-list'), /note\.py/);
+  assert.match(await text('#attachment-list'), /待发送/);
+  assert.match(await text('#attachment-list'), /\d+ B/);
+  await evaluate('document.querySelector("#attachment-list .icon-button").click()');
+  await until(async () => (await chipCount()) === 0, 'attachment removed');
+  assert.equal(await evaluate('document.querySelector("#attachment-list").hidden'), true);
+
+  await evaluate(`(() => {
+    const input = document.querySelector('#attachment-input');
+    const data = new DataTransfer();
+    data.items.add(new File(['binary'], 'photo.png', { type: 'image/png' }));
+    input.files = data.files;
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+  })()`);
+  await until(() => text('#error').then((value) => value.includes('不支持该类型')), 'media rejection');
+  assert.equal(await chipCount(), 0);
+
+  // A picked file is read asynchronously.  Until that read lands, Enter and
+  // requestSubmit must start no round: a round started now would freeze an
+  // attachment snapshot without the file and then clear the chip the user just
+  // saw.  The read is held open here, then released, and the same draft is
+  // submitted with the original file content in the request body.
+  await evaluate(`(() => {
+    window.__nativeFileText = File.prototype.text;
+    window.__pendingFileReads = [];
+    File.prototype.text = function () {
+      const file = this;
+      return new Promise((resolve, reject) => {
+        window.__pendingFileReads.push({
+          name: file.name,
+          release: () => Promise.resolve(window.__nativeFileText.call(file)).then(resolve, reject),
+        });
+      });
+    };
+    document.querySelector('#message').value = 'read race';
+    const picker = document.querySelector('#attachment-input');
+    const data = new DataTransfer();
+    data.items.add(new File([${JSON.stringify("print('read race')\n")}], 'race.py', { type: 'text/x-python' }));
+    picker.files = data.files;
+    picker.dispatchEvent(new Event('change', { bubbles: true }));
+    return true;
+  })()`);
+  await until(() => evaluate('window.__pendingFileReads.length === 1'), 'pending attachment read');
+  assert.equal(await chipCount(), 0, 'a picked file is listed only after its text is read');
+  assert.equal(await evaluate('document.querySelector("#send").disabled'), true,
+    'send is disabled while the picked file is still being read');
+  assert.equal(await evaluate('document.querySelector("#attach").disabled'), true,
+    'adding more files is paused while the batch is read');
+  assert.match(await text('#attachment-hint'), /正在读取附件/);
+  assert.match(await text('#send'), /正在读取附件/);
+  const beforeRace = streamBodies().length;
+  assert.equal(await enter({}), true, 'Enter still routes through the composer');
+  await evaluate('document.querySelector("#composer").requestSubmit()');
+  await sleep(200);
+  assert.equal(streamBodies().length, beforeRace, 'no round starts while a pick is read');
+  assert.equal(await evaluate('document.querySelector("#message").value'), 'read race',
+    'the blocked submit keeps the draft');
+  assert.match(await text('#error'), /附件正在读取/);
+
+  await evaluate('window.__pendingFileReads[0].release()');
+  await until(async () => (await chipCount()) === 1, 'read attachment chip');
+  await until(() => evaluate('!document.querySelector("#send").disabled'), 'composer ready after read');
+  assert.match(await text('#attachment-list'), /race\.py/);
+  assert.match(await text('#attachment-list'), /待发送/);
+  await evaluate('File.prototype.text = window.__nativeFileText');
+  assert.equal(await evaluate('document.querySelector("#message").value'), 'read race',
+    'the draft survived the blocked submit');
+
+  await evaluate('document.querySelector("#composer").requestSubmit()');
+  await until(() => text('#chat-stream').then((value) => value.includes('附件：race.py')), 'race attachment in turn');
+  await until(() => text('#chat-stream').then((value) => value.includes('Offline demonstration finished')),
+    'race attachment answer');
+  await settled();
+  assert.equal(await chipCount(), 0, 'a successful round consumes the read attachment');
+  assert.equal(await evaluate('document.querySelector("#message").value'), '');
+  const raceRound = streamBodies().filter((body) => body.prompt === 'read race');
+  assert.equal(raceRound.length, 1, 'the held read produces exactly one explicit round');
+  assert.deepEqual(raceRound[0].attachments,
+    [{ name: 'race.py', media_type: 'text/x-python', content: "print('read race')\n" }]);
+
+  await addFile('note.py', "print('from attachment')\n");
+
+  // A valid failure terminal frame: intercept only this round's stream request
+  // and fulfill it with the same SSE shape a failed Web run returns.  A failed
+  // round stays visible while the draft and the explicit attachment snapshot
+  // stay available for the next explicit submit.
+  const failedFrame = {
+    type: 'result',
+    result: { run_id: 'failed-run', success: false, response: '', tokens: 1,
+      tool_calls: 0, iterations: 1, error: 'run_failed' },
+    events: [{ seq: 1, run_id: 'failed-run', kind: 'user_query' },
+      { seq: 2, run_id: 'failed-run', kind: 'agent_end', success: false }],
+    session_id: 'failed-session', run_status: 'failed', status: 'failed',
+    model: { profile_id: 'default', label: '默认模型配置', model: 'fake-default-model' },
+    permission: 'read_only',
+    attachments: [{ name: 'note.py', media_type: 'text/x-python', size: 24 }],
+  };
+  const failureBody = Buffer.from(`data: ${JSON.stringify(failedFrame)}\n\n`).toString('base64');
+  const stopFailing = on('Fetch.requestPaused', (params) => run('Fetch.fulfillRequest', {
+    requestId: params.requestId, responseCode: 200,
+    responseHeaders: [{ name: 'Content-Type', value: 'text/event-stream' }], body: failureBody,
+  }));
+  await run('Fetch.enable', { patterns: [{ urlPattern: '*/api/runs/stream*', requestStage: 'Request' }] });
+  await evaluate(`document.querySelector('#message').value = 'keep the draft';
+    document.querySelector('#composer').requestSubmit()`);
+  await until(() => text('#chat-stream').then((value) => value.includes('Agent 未能完成本轮。')), 'failed turn');
+  await settled();
+  assert.equal(await evaluate('document.querySelector("#message").value'), 'keep the draft',
+    'a failed round keeps the editable draft');
+  assert.equal(await chipCount(), 1, 'a failed round keeps its attachment');
+  assert.match(await text('#attachment-list'), /note\.py/);
+  assert.match(await text('#attachment-list'), /待发送/);
+  const failedRound = await evaluate(`(() => {
+    const store = JSON.parse(sessionStorage.getItem('toy-harness.web.sessions.v3') ?? '{}');
+    const turn = (store.web ?? []).flatMap((session) => session.turns ?? [])
+      .find((item) => item.prompt === 'keep the draft') ?? null;
+    return turn && { status: turn.status, events: turn.events?.length ?? 0, error: turn.response };
+  })()`);
+  assert.deepEqual(failedRound,
+    { status: 'failed', events: 2, error: 'Agent 未能完成本轮。' });
+  await run('Fetch.disable');
+  stopFailing();
+
+  // The same explicit attachment snapshot is submitted again after the failure,
+  // and only a successful round consumes the draft and the attachment.
+  await evaluate('document.querySelector(\"#composer\").requestSubmit()');
+  await settled();
+  await until(() => text('#chat-stream').then((value) => value.includes('附件：note.py')), 'attachment in turn');
+  await until(() => text('#chat-stream').then((value) => value.includes('Offline demonstration finished')), 'attachment round answer');
+  assert.equal(await chipCount(), 0);
+  assert.equal(await evaluate('document.querySelector("#message").value'), '');
+  const retried = requests.filter((request) => request.url.endsWith('/api/runs/stream') &&
+    request.method === 'POST')
+    .map((request) => JSON.parse(request.postData ?? '{}'))
+    .filter((body) => body.prompt === 'keep the draft');
+  assert.equal(retried.length, 2, 'the failed round and the retry are two explicit submissions');
+  assert.deepEqual(retried[1].attachments,
+    [{ name: 'note.py', media_type: 'text/x-python', content: "print('from attachment')\n" }]);
+  assert.deepEqual(exceptions, []);
+});
+
+
+test('browser: model profile add/edit/select and permission choice with narrow toolbar', {
+  timeout: 240_000,
+}, async (t) => {
+  assert.equal(typeof WebSocket, 'function', 'Browser acceptance requires Node.js 22+');
+  const executable = browserExecutable();
+  // The temporary managed settings file is seeded with a pre-existing user
+  // profile whose label starts with the name this case creates: a run must never
+  // delete (or edit) a profile it did not create itself.
+  const seeded = { id: 'p-browserfake0', label: 'Browser Fake existing',
+    model: 'fake-existing-model', provider: 'openai-compatible' };
+  const { origin } = await offlineServer(t, { profiles: [seeded] });
+  const { tab, exceptions } = await browser(t, executable);
+  const run = await tab();
+  const evaluate = (expression) => evaluateIn(run, expression);
+  const text = (selector) => evaluate(`document.querySelector(${JSON.stringify(selector)})?.textContent ?? ''`);
+  const ready = (page) => until(() => evaluate(`document.querySelector('#page[data-page="${page}"]:not([hidden])[aria-busy="false"]') !== null`), page);
+  const navigate = async (path, page) => { await run('Page.navigate', { url: `${origin}${path}` }); await ready(page); };
+  const settled = () => until(() => evaluate('!document.querySelector("#send").disabled'), 'run settled');
+  const evaluateAsync = async (expression) => {
+    const { result, exceptionDetails } = await run('Runtime.evaluate',
+      { expression, returnByValue: true, awaitPromise: true });
+    assert.ok(!exceptionDetails, exceptionDetails?.exception?.description);
+    return result.value;
+  };
+  const serverProfiles = () => evaluateAsync(`(async () => (await (await fetch('/api/model-profiles')).json()).profiles)()`);
+
+  await navigate('/html/settings.html?mode=web', 'settings');
+  await until(() => evaluate('document.querySelectorAll("#profile-list .profile-item").length >= 2'), 'default and seeded profiles');
+  const before = await serverProfiles();
+  assert.ok(before.some((profile) => profile.id === seeded.id &&
+    profile.model === 'fake-existing-model'), JSON.stringify(before));
+  assert.match(await text('#profile-list'), /默认/);
+  const profileFields = await evaluate(`(() => {
+    const form = document.querySelector('#profile-form');
+    return { provider: Boolean(form.elements.provider), baseUrl: Boolean(form.elements.base_url),
+      apiKey: Boolean(form.elements.api_key) };
+  })()`);
+  assert.deepEqual(profileFields, { provider: true, baseUrl: false, apiKey: false });
+
+  await evaluate('document.querySelector("#profile-add").click()');
+  await evaluate(`document.querySelector('#profile-label').value = 'Browser Fake';
+    document.querySelector('#profile-model').value = 'fake-browser-model';
+    document.querySelector('#profile-form').requestSubmit()`);
+  await until(() => evaluate('document.querySelectorAll("#profile-list .profile-item").length >= 3'), 'added profile');
+  await until(() => text('#profile-list').then((value) => value.includes('fake-browser-model')), 'new model text');
+  assert.match(await text('#profile-list'), /Browser Fake existing/);
+  const created = (await serverProfiles()).find((profile) => !profile.default &&
+    profile.label === 'Browser Fake' && profile.model === 'fake-browser-model');
+  assert.ok(created?.id?.startsWith('p-'), JSON.stringify(created));
+  await evaluate(`(() => {
+    const row = document.querySelector('#profile-list [data-profile-id="${created.id}"]');
+    row.querySelector('[data-action="edit"]').click();
+  })()`);
+  await until(() => evaluate('!document.querySelector("#profile-form").hidden'), 'edit form');
+  assert.equal(await evaluate('document.querySelector("#profile-model").value'), 'fake-browser-model');
+  await evaluate(`document.querySelector('#profile-model').value = 'fake-edited-model';
+    document.querySelector('#profile-form').requestSubmit()`);
+  await until(() => text('#profile-list').then((value) => value.includes('fake-edited-model')), 'edited profile');
+  const afterEdit = await serverProfiles();
+  assert.ok(afterEdit.some((profile) => profile.id === seeded.id &&
+    profile.model === 'fake-existing-model'), 'the seeded profile is untouched');
+  // PROFILE_TEST_CONTINUES
+  await navigate('/html/index.html?mode=web#new-session', 'chat');
+  await until(() => evaluate(`[...document.querySelectorAll("#model-select option")]
+    .some((option) => option.value === ${JSON.stringify(created.id)})`), 'profile option');
+  await evaluate(`(() => {
+    const select = document.querySelector('#model-select');
+    select.value = ${JSON.stringify(created.id)};
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+  })()`);
+  assert.match(await text('#chat-model'), /Browser Fake/);
+  assert.match(await text('#chat-model'), /fake-edited-model/);
+
+  await evaluate(`(() => {
+    const select = document.querySelector('#permission-select');
+    select.value = 'full_access';
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+  })()`);
+  const note = await text('#permission-note');
+  assert.match(note, /完全权限/);
+  assert.match(note, /不会打开 execute_command/);
+  assert.match(note, /区外路径始终拒绝/);
+  await evaluate(`document.querySelector('#message').value = 'selected model and permission';
+    document.querySelector('#composer').requestSubmit()`);
+  await settled();
+  await until(() => text('#chat-stream').then((value) => value.includes('模型：Browser Fake')), 'turn model label');
+  assert.match(await text('#chat-stream'), /权限：完全权限/);
+
+  await run('Emulation.setDeviceMetricsOverride', { width: 320, height: 820, deviceScaleFactor: 1, mobile: false });
+  await navigate('/html/index.html?mode=web#new-session', 'chat');
+  await evaluate(`(() => {
+    const input = document.querySelector('#attachment-input');
+    const data = new DataTransfer();
+    data.items.add(new File(['narrow content'], 'narrow-name-that-should-truncate.txt', { type: 'text/plain' }));
+    input.files = data.files;
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+  })()`);
+  await until(() => evaluate('document.querySelectorAll("#attachment-list .attachment-chip").length === 1'), 'narrow chip');
+  const narrow = await evaluate(`(() => {
+    const toolbar = document.querySelector('.composer-toolbar');
+    const rects = [...toolbar.children].filter((node) => node.checkVisibility()).map((node) => {
+      const rect = node.getBoundingClientRect();
+      return { left: rect.left, right: rect.right };
+    });
+    const chip = document.querySelector('.attachment-chip').getBoundingClientRect();
+    return {
+      fits: document.documentElement.scrollWidth <= innerWidth,
+      toolbarScroll: toolbar.scrollWidth <= toolbar.clientWidth,
+      controlsInside: rects.every((rect) => rect.left >= -0.5 && rect.right <= innerWidth + 0.5),
+      chipInside: chip.left >= -0.5 && chip.right <= innerWidth + 0.5,
+      attachVisible: document.querySelector('#attach').checkVisibility(),
+      sendVisible: document.querySelector('#send').checkVisibility(),
+    };
+  })()`);
+  assert.equal(narrow.fits, true);
+  assert.equal(narrow.toolbarScroll, true, JSON.stringify(narrow));
+  assert.equal(narrow.controlsInside, true, JSON.stringify(narrow));
+  assert.equal(narrow.chipInside, true, JSON.stringify(narrow));
+  assert.equal(narrow.attachVisible, true);
+  assert.equal(narrow.sendVisible, true);
+  await run('Emulation.clearDeviceMetricsOverride');
+
+  // Remove only the stable profile id this case created.  The pre-existing
+  // seeded profile with a matching label prefix must still be there.
+  const remaining = await evaluateAsync(`(async () => {
+    const createdId = ${JSON.stringify(created.id)};
+    const response = await fetch('/api/model-profiles/' + encodeURIComponent(createdId),
+      { method: 'DELETE' });
+    const data = await (await fetch('/api/model-profiles')).json();
+    return { status: response.status, profiles: data.profiles };
+  })()`);
+  assert.equal(remaining.status, 200);
+  assert.ok(!remaining.profiles.some((profile) => profile.id === created.id),
+    'the profile created by this run is removed');
+  assert.ok(remaining.profiles.some((profile) => profile.id === seeded.id &&
+    profile.model === 'fake-existing-model'), 'the pre-existing user profile survives');
 
   assert.deepEqual(exceptions, []);
 });

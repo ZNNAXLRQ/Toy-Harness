@@ -137,6 +137,7 @@ class SubagentService:
         arguments: dict[str, Any],
         tools,
         on_event: Callable[[str, dict[str, Any]], None] | None = None,
+        provider_factory: Callable[[], Any] | None = None,
     ) -> ToolResult:
         prompt = arguments.get("prompt")
         if not isinstance(prompt, str) or not prompt.strip() or len(prompt.strip()) > MAX_PROMPT_CHARS:
@@ -174,6 +175,7 @@ class SubagentService:
                 tools,
                 on_event=relay,
                 approval_gate=self._approval_gate(session_id),
+                provider_factory=provider_factory,
             )
         except SubagentError as error:
             return _error(f"Subagent could not start: {error}")

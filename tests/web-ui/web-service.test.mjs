@@ -167,4 +167,54 @@ test('Web adapter reads the process-local subagent run and its detail', async ()
       session_resume: false, approval_queue: true, approval_resume: true, audit: true, subagents: true },
   }));
   assert.equal(await runtime.getRuntime(), 'offline');
+
+test('Web adapter sends the stable profile id, permission and explicit attachments', async () => {
+  const seen = [];
+  const service = createWebService(async (path, options) => {
+    seen.push({ path, body: JSON.parse(options.body) });
+    if (path === '/api/runs/stream') {
+      return new Response('data: {"type":"result","result":{"run_id":"run-2","success":true,"response":"ok"},"events":[]}\n\n');
+    }
+    return Response.json({ result: { run_id: 'run-2', success: true, response: 'ok' }, events: [] });
+  });
+  const attachments = [{ name: 'notes.py', media_type: 'text/x-python', content: 'print(1)' }];
+  await service.runStream('go', {}, undefined,
+    { sessionId: 's1', profileId: 'p-1', permission: 'workspace_write', attachments });
+  await service.run('go', undefined,
+    { profileId: 'p-1', permission: 'full_access', attachments });
+  assert.deepEqual(seen[0], { path: '/api/runs/stream', body: {
+    prompt: 'go', session_id: 's1', profile_id: 'p-1', permission: 'workspace_write', attachments } });
+  assert.deepEqual(seen[1].body, { prompt: 'go', profile_id: 'p-1', permission: 'full_access', attachments });
+});
+
+test('Web adapter maps attachment rejection codes before consuming the stream', async () => {
+  const service = createWebService(async () => Response.json(
+    { error: 'unsupported_attachment_type' }, { status: 422 }));
+  await assert.rejects(service.runStream('go', {}, undefined,
+    { attachments: [{ name: 'a.png', media_type: 'image/png', content: 'x' }] }),
+  /当前 Provider 不支持该附件类型/);
+});
+
+test('Web adapter reads, edits and deletes server-managed model profiles', async () => {
+  const requests = [];
+  const service = createWebService(async (path, options) => {
+    const method = options.method ?? 'GET';
+    requests.push({ path, method });
+    if (path === '/api/model-profiles' && method === 'GET') {
+      return Response.json({ profiles: [{ id: 'default', label: '默认', model: 'm', default: true }] });
+    }
+    if (method === 'DELETE') return Response.json({ id: 'p-1', deleted: true });
+    return Response.json({ profile: { id: 'p-1', label: 'A', model: 'm2', default: false } });
+  });
+  const profiles = await service.listModelProfiles();
+  assert.equal(profiles.profiles[0].id, 'default');
+  const created = await service.createModelProfile({ label: 'A', model: 'm2' });
+  const updated = await service.updateModelProfile('p-1', { label: 'A', model: 'm3' });
+  const deleted = await service.deleteModelProfile('p-1');
+  assert.equal(created.id, 'p-1');
+  assert.equal(updated.id, 'p-1');
+  assert.equal(deleted.deleted, true);
+  assert.deepEqual(requests.map((row) => row.method), ['GET', 'POST', 'PUT', 'DELETE']);
+});
+
 });

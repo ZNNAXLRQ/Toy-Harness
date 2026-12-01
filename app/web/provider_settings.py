@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import threading
@@ -9,15 +10,24 @@ from io import StringIO
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from urllib.parse import urlsplit
+from uuid import uuid4
 
 from dotenv import dotenv_values
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 ENV_FILE = PROJECT_ROOT / ".env"
-MANAGED_KEYS = ("PROVIDER", "MODEL", "BASE_URL", "OPENAI_API_KEY")
+PROFILES_KEY = "MODEL_PROFILES"
+MANAGED_KEYS = ("PROVIDER", "MODEL", "BASE_URL", "OPENAI_API_KEY", PROFILES_KEY)
 DEFAULT_MODEL = "deepseek-flash"
 DEFAULT_PROVIDER = "openai-compatible"
+DEFAULT_PROFILE_ID = "default"
+DEFAULT_PROFILE_LABEL = "默认模型配置"
 MAX_VALUE = 2048
+MAX_PROFILES = 12
+MAX_PROFILE_LABEL = 80
+MAX_PROFILE_JSON = 32768
+PROVIDERS = ("openai-compatible", "custom-gateway")
+_PROFILE_ID = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
 _LOCK = threading.RLock()
 class ProviderSettingsError(ValueError):
     pass
@@ -117,7 +127,7 @@ def effective_config(path: Path = ENV_FILE) -> dict:
             "model": model or DEFAULT_MODEL, "provider": provider or DEFAULT_PROVIDER}
 
 
-def _settings_from_values(file_values: dict[str, str]) -> dict:
+def _settings_from_values(file_values: dict[str, str], *, offline: bool = False) -> dict:
     base_url, base_overridden = _env_value("BASE_URL", file_values)
     model, model_overridden = _env_value("MODEL", file_values)
     provider, provider_overridden = _env_value("PROVIDER", file_values)
@@ -126,6 +136,8 @@ def _settings_from_values(file_values: dict[str, str]) -> dict:
     # value unusable for a connection, credentials embedded in an URL must not
     # reach the browser; the API layer maps this stable error to a generic 422.
     public_base_url = _validate_url(base_url) if base_url else ""
+    profiles = [default_profile(file_values, offline=offline),
+                *stored_profiles(file_values, offline=offline)]
     return {
         "provider": provider or DEFAULT_PROVIDER,
         "model": model or DEFAULT_MODEL,
@@ -136,8 +148,134 @@ def _settings_from_values(file_values: dict[str, str]) -> dict:
         "env_file": ".env",
         "available_providers": [{"id": "openai-compatible", "label": "OpenAI-compatible"},
                                 {"id": "custom-gateway", "label": "自定义兼容网关"}],
-        "available_models": [DEFAULT_MODEL],
+        "available_models": sorted({profile["model"] for profile in profiles}),
+        "profiles": profiles,
+        "default_profile_id": DEFAULT_PROFILE_ID,
         "override_conflict": base_overridden != key_overridden,
+    }
+
+
+def _profile_value(name: str, value: object, *, limit: int) -> str:
+    if not isinstance(value, str):
+        raise ProviderSettingsError(f"invalid_profile_{name}")
+    value = value.strip()
+    if not value or len(value) > limit:
+        raise ProviderSettingsError(f"invalid_profile_{name}")
+    if any(ord(char) < 0x20 or ord(char) == 0x7F for char in value):
+        raise ProviderSettingsError(f"invalid_profile_{name}")
+    return value
+
+
+def _decode_profiles(raw: object) -> list[dict]:
+    """Decode the server-managed extra profiles without trusting their shape."""
+
+    if raw is None or raw == "":
+        return []
+    if not isinstance(raw, str) or len(raw) > MAX_PROFILE_JSON:
+        raise ProviderSettingsError("invalid_model_profiles")
+    try:
+        value = json.loads(raw)
+    except (TypeError, ValueError) as exc:
+        raise ProviderSettingsError("invalid_model_profiles") from exc
+    if not isinstance(value, list) or len(value) > MAX_PROFILES:
+        raise ProviderSettingsError("invalid_model_profiles")
+    profiles = []
+    for item in value:
+        if not isinstance(item, dict):
+            raise ProviderSettingsError("invalid_model_profiles")
+        identifier = item.get("id")
+        if (not isinstance(identifier, str) or not _PROFILE_ID.fullmatch(identifier)
+                or identifier == DEFAULT_PROFILE_ID):
+            raise ProviderSettingsError("invalid_model_profiles")
+        provider = item.get("provider") or DEFAULT_PROVIDER
+        if provider not in PROVIDERS:
+            raise ProviderSettingsError("invalid_model_profiles")
+        profiles.append({
+            "id": identifier,
+            "label": _profile_value("label", item.get("label"), limit=MAX_PROFILE_LABEL),
+            "model": _profile_value("model", item.get("model"), limit=MAX_VALUE),
+            "provider": provider,
+        })
+    if len({profile["id"] for profile in profiles}) != len(profiles):
+        raise ProviderSettingsError("invalid_model_profiles")
+    return profiles
+
+
+def _public_profile(profile: dict, base_url: str, *, default: bool) -> dict:
+    return {
+        "id": profile["id"],
+        "label": profile["label"],
+        "provider": profile["provider"],
+        "model": profile["model"],
+        # The endpoint and credential stay server-side.  A profile can never
+        # point a request at another host or carry its own key.
+        "base_url": base_url,
+        "default": default,
+        "editable": True,
+    }
+
+
+def default_profile(file_values: dict[str, str], *, offline: bool = False) -> dict:
+    """The single legacy configuration stays the default, selectable profile."""
+
+    provider, _ = _env_value("PROVIDER", file_values)
+    model, _ = _env_value("MODEL", file_values)
+    base_url, _ = _env_value("BASE_URL", file_values)
+    return {
+        "id": DEFAULT_PROFILE_ID,
+        "label": DEFAULT_PROFILE_LABEL,
+        "provider": provider or DEFAULT_PROVIDER,
+        "model": model or DEFAULT_MODEL,
+        # Offline mode never connects, so a legacy endpoint is neither needed
+        # nor echoed; a malformed value must not break the offline page.
+        "base_url": "" if offline or not base_url else _validate_url(base_url),
+        "default": True,
+        "editable": True,
+    }
+
+
+def stored_profiles(file_values: dict[str, str], *, offline: bool = False) -> list[dict]:
+    default = default_profile(file_values, offline=offline)
+    return [_public_profile(profile, default["base_url"], default=False)
+            for profile in _decode_profiles(file_values.get(PROFILES_KEY))]
+
+
+def read_profiles(path: Path = ENV_FILE, *, offline: bool = False) -> dict:
+    _, file_values = _parse(path)
+    default = default_profile(file_values, offline=offline)
+    return {
+        "profiles": [default, *stored_profiles(file_values, offline=offline)],
+        "default_profile_id": DEFAULT_PROFILE_ID,
+        "offline": bool(offline),
+        "base_url_managed": True,
+        "available_providers": [{"id": "openai-compatible", "label": "OpenAI-compatible"},
+                                {"id": "custom-gateway", "label": "自定义兼容网关"}],
+    }
+
+
+def resolve_profile(path: Path = ENV_FILE, profile_id: str | None = None,
+                    *, offline: bool = False) -> dict:
+    """Resolve a stable profile id to the snapshot locked into one run.
+
+    The request only ever sends the id.  Endpoint and credential stay in the
+    server-managed configuration, so a model selection cannot redirect a run.
+    """
+
+    _, file_values = _parse(path)
+    default = default_profile(file_values, offline=offline)
+    if profile_id in (None, "", DEFAULT_PROFILE_ID):
+        profile = default
+    else:
+        profile = next((item for item in stored_profiles(file_values, offline=offline)
+                        if item["id"] == profile_id), None)
+        if profile is None:
+            raise ProviderSettingsError("unknown_model_profile")
+    return {
+        "id": profile["id"],
+        "label": profile["label"],
+        "provider": profile["provider"],
+        "model": profile["model"],
+        "base_url": profile["base_url"],
     }
 
 
@@ -176,7 +314,7 @@ def write_settings(payload: dict, path: Path = ENV_FILE) -> dict:
         supplied_key = ""
     supplied_key = _value("api_key", supplied_key)
     with _LOCK:
-        lines, old = _parse(path)
+        _, old = _parse(path)
         old_url = old.get("BASE_URL", "").strip().rstrip("/")
         old_key = old.get("OPENAI_API_KEY", "")
         same_connection = old_url == base_url and old.get("PROVIDER", DEFAULT_PROVIDER) == provider
@@ -187,10 +325,20 @@ def write_settings(payload: dict, path: Path = ENV_FILE) -> dict:
         else:
             key = supplied_key
         updates = {"PROVIDER": provider, "MODEL": model, "BASE_URL": base_url, "OPENAI_API_KEY": key}
-        # Validate the effective configuration before replacing the file. An
-        # invalid explicit process override must not mutate the file first.
+        return _replace_values(path, updates)
+
+
+def _replace_values(path: Path, updates: dict[str, str], *, offline: bool = False) -> dict:
+    """Atomically replace managed assignments, preserving everything else.
+
+    The effective snapshot is validated before the file is touched, so an
+    invalid explicit process override cannot leave a half-written ``.env``.
+    """
+
+    with _LOCK:
+        lines, old = _parse(path)
         prospective = {**old, **updates}
-        snapshot = _settings_from_values(prospective)
+        snapshot = _settings_from_values(prospective, offline=offline)
         seen: set[str] = set()
         output: list[str] = []
         for line in lines:
@@ -215,3 +363,75 @@ def write_settings(payload: dict, path: Path = ENV_FILE) -> dict:
         finally:
             temporary.unlink(missing_ok=True)
     return snapshot
+
+
+def _profile_payload(payload: dict) -> dict:
+    if not isinstance(payload, dict):
+        raise ProviderSettingsError("invalid_request")
+    provider = payload.get("provider") or DEFAULT_PROVIDER
+    if provider not in PROVIDERS:
+        raise ProviderSettingsError("unsupported_provider")
+    return {
+        "label": _profile_value("label", payload.get("label"), limit=MAX_PROFILE_LABEL),
+        "model": _profile_value("model", payload.get("model"), limit=MAX_VALUE),
+        "provider": provider,
+    }
+
+
+def _write_profiles(path: Path, profiles: list[dict], *, offline: bool = False) -> None:
+    raw = json.dumps(profiles, ensure_ascii=False, separators=(",", ":")) if profiles else ""
+    if len(raw) > MAX_PROFILE_JSON:
+        raise ProviderSettingsError("too_many_profiles")
+    _replace_values(path, {PROFILES_KEY: raw}, offline=offline)
+
+
+def add_profile(payload: dict, path: Path = ENV_FILE, *, offline: bool = False) -> dict:
+    values = _profile_payload(payload)
+    with _LOCK:
+        _, file_values = _parse(path)
+        profiles = _decode_profiles(file_values.get(PROFILES_KEY))
+        if len(profiles) >= MAX_PROFILES:
+            raise ProviderSettingsError("too_many_profiles")
+        identifier = f"p-{uuid4().hex[:12]}"
+        profiles.append({"id": identifier, **values})
+        _write_profiles(path, profiles, offline=offline)
+        return _public_profile(profiles[-1],
+                               default_profile(file_values, offline=offline)["base_url"],
+                               default=False)
+
+
+def update_profile(profile_id: str, payload: dict, path: Path = ENV_FILE,
+                   *, offline: bool = False) -> dict:
+    values = _profile_payload(payload)
+    with _LOCK:
+        if not isinstance(profile_id, str) or not profile_id:
+            raise ProviderSettingsError("unknown_model_profile")
+        if profile_id == DEFAULT_PROFILE_ID:
+            # Edit the legacy single configuration in place; the endpoint and
+            # the server-managed key are deliberately not part of this payload.
+            _replace_values(path, {"PROVIDER": values["provider"], "MODEL": values["model"]},
+                            offline=offline)
+            _, file_values = _parse(path)
+            return default_profile(file_values, offline=offline)
+        _, file_values = _parse(path)
+        profiles = _decode_profiles(file_values.get(PROFILES_KEY))
+        for index, profile in enumerate(profiles):
+            if profile["id"] == profile_id:
+                profiles[index] = {"id": profile_id, **values}
+                _write_profiles(path, profiles, offline=offline)
+                return _public_profile(profiles[index],
+                                       default_profile(file_values, offline=offline)["base_url"],
+                                       default=False)
+
+
+def delete_profile(profile_id: str, path: Path = ENV_FILE, *, offline: bool = False) -> dict:
+    if profile_id == DEFAULT_PROFILE_ID:
+        raise ProviderSettingsError("default_profile_not_removable")
+    with _LOCK:
+        _, file_values = _parse(path)
+        profiles = _decode_profiles(file_values.get(PROFILES_KEY))
+        remaining = [profile for profile in profiles if profile["id"] != profile_id]
+        if len(remaining) == len(profiles):
+            raise ProviderSettingsError("unknown_model_profile")
+        _write_profiles(path, remaining, offline=offline)
+    return {"id": profile_id, "deleted": True}

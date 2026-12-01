@@ -1,5 +1,16 @@
 const errors = new Map([
   ['invalid_request', '请求无效。请输入 1–8192 个字符。'],
+  ['invalid_attachments', '附件无效。'],
+  ['too_many_attachments', '附件数量超过上限（最多 5 个）。'],
+  ['attachment_too_large', '单个附件超过 32 KB。'],
+  ['attachments_too_large', '附件总大小超过 128 KB。'],
+  ['invalid_attachment', '附件格式无效。'],
+  ['invalid_attachment_name', '附件名不能包含路径分隔符或控制字符。'],
+  ['invalid_attachment_content', '附件内容不是可发送的文本。'],
+  ['empty_attachment_content', '附件内容为空。'],
+  ['unsupported_attachment_type', '当前 Provider 不支持该附件类型（仅文本/代码）；文件未发送。'],
+  ['unknown_model_profile', '找不到所选的模型配置，请重新选择。'],
+  ['invalid_model_profile', '模型配置无效，请检查名称与模型标识。'],
   ['provider_unavailable', '服务端模型未能初始化，请检查服务端配置。'],
   ['tool_denied', '工具被服务端拒绝，本轮已结束。'],
   ['run_failed', 'Agent 未能完成本轮。'],
@@ -51,6 +62,17 @@ export function createWebService(fetcher = globalThis.fetch.bind(globalThis)) {
     return { data, error };
   }
 
+  async function runtimeInfo() {
+    const { data } = await request('/api/runtime');
+    const caps = data.capabilities;
+    if (!['offline', 'configured'].includes(data.provider_mode) || caps?.single_turn !== true ||
+        caps.tool_policy !== 'read_only' || caps.event_delivery !== 'with_result' ||
+        caps.session_resume !== false || caps.subagents !== true) {
+      throw new Error('此页面不支持 Web 服务返回的运行能力。');
+    }
+    return data;
+  }
+
   return {
     async getProviderSettings() {
       const { data } = await request('/api/provider-settings');
@@ -61,15 +83,36 @@ export function createWebService(fetcher = globalThis.fetch.bind(globalThis)) {
       const { data } = await request('/api/provider-settings', { method: 'PUT', body: payload });
       return data;
     },
+    async getRuntimeInfo() {
+      return runtimeInfo();
+    },
     async getRuntime() {
-      const { data } = await request('/api/runtime');
-      const caps = data.capabilities;
-      if (!['offline', 'configured'].includes(data.provider_mode) || caps?.single_turn !== true ||
-          caps.tool_policy !== 'read_only' || caps.event_delivery !== 'with_result' ||
-          caps.session_resume !== false || caps.subagents !== true) {
-        throw new Error('此页面不支持 Web 服务返回的运行能力。');
-      }
-      return data.provider_mode;
+      return (await runtimeInfo()).provider_mode;
+    },
+    async listModelProfiles() {
+      const { data } = await request('/api/model-profiles');
+      const profiles = data?.profiles;
+      if (!Array.isArray(profiles) || !profiles.every((profile) =>
+        typeof profile?.id === 'string' && typeof profile.model === 'string' &&
+        typeof profile.label === 'string' && typeof profile.default === 'boolean')) throw invalid();
+      return data;
+    },
+    async createModelProfile(payload) {
+      const { data } = await request('/api/model-profiles', { method: 'POST', body: payload });
+      if (typeof data?.profile?.id !== 'string') throw invalid();
+      return data.profile;
+    },
+    async updateModelProfile(profileId, payload) {
+      const { data } = await request(`/api/model-profiles/${encodeURIComponent(profileId)}`,
+        { method: 'PUT', body: payload });
+      if (typeof data?.profile?.id !== 'string') throw invalid();
+      return data.profile;
+    },
+    async deleteModelProfile(profileId) {
+      const { data } = await request(`/api/model-profiles/${encodeURIComponent(profileId)}`,
+        { method: 'DELETE' });
+      if (data?.id !== profileId || data?.deleted !== true) throw invalid();
+      return data;
     },
     async listTools() {
       const { data } = await request('/api/tools');
@@ -93,12 +136,15 @@ export function createWebService(fetcher = globalThis.fetch.bind(globalThis)) {
     },
     async run(prompt, tools, options = {}) {
       const body = { prompt, ...(tools === undefined ? {} : { tools }),
-        ...(options.sessionId === undefined ? {} : { session_id: options.sessionId }) };
+        ...(options.sessionId === undefined ? {} : { session_id: options.sessionId }),
+        ...(options.profileId === undefined ? {} : { profile_id: options.profileId }),
+        ...(options.permission === undefined ? {} : { permission: options.permission }),
+        ...(options.attachments === undefined ? {} : { attachments: options.attachments }) };
       const { data, error } = await request('/api/runs', { method: 'POST', body });
       const { result, events } = data;
       if (!validResult(result, events, error)) throw invalid();
       return { result, events, error, session_id: data.session_id, run_status: data.run_status,
-        pending_approval: data.pending_approval };
+        pending_approval: data.pending_approval, model: data.model, permission: data.permission };
     },
     async runStream(prompt, handlers = {}, tools, options = {}) {
       let response;
@@ -106,8 +152,16 @@ export function createWebService(fetcher = globalThis.fetch.bind(globalThis)) {
         method: 'POST', mode: 'same-origin', redirect: 'error', cache: 'no-store',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ prompt, ...(tools === undefined ? {} : { tools }),
-          ...(options.sessionId === undefined ? {} : { session_id: options.sessionId }) }),
+          ...(options.sessionId === undefined ? {} : { session_id: options.sessionId }),
+          ...(options.profileId === undefined ? {} : { profile_id: options.profileId }),
+          ...(options.permission === undefined ? {} : { permission: options.permission }),
+          ...(options.attachments === undefined ? {} : { attachments: options.attachments }) }),
       }); } catch { throw new Error('无法连接同源 Web 服务；请确认服务仍在运行。'); }
+      if (!response.ok) {
+        const data = await response.json().catch(() => null);
+        const code = data?.error;
+        throw new Error(errors.get(code) ?? `Web 请求失败。（HTTP ${response.status}）`);
+      }
       const { consumeRunStream } = await import('./run-stream.js');
       await consumeRunStream(response, handlers);
     },
