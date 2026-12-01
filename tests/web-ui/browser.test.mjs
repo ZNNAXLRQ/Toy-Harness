@@ -680,6 +680,71 @@ test('browser: detail history switches sessions, first-prompt titles persist and
   assert.match(await text('#session-summary'), /Triage flaky tests/);
   assert.match(await text('#session-summary'), /首条消息自动概括/);
 
+  // A tab upgraded from a build that named every session 「新会话」 already holds
+  // a transcript.  The detail page adopts the title of the earliest non-empty
+  // user message, keeps a typed legacy name, never rewrites the saved
+  // timestamps, and a later round never renames it from its second prompt.
+  const legacyStamp = 1_700_000_000_000;
+  const legacyDefaultId = 'web-legacy-default';
+  const legacyManualId = 'web-legacy-manual';
+  await evaluate(`(() => {
+    const store = JSON.parse(sessionStorage.getItem('toy-harness.web.sessions.v3'));
+    store.web.unshift(
+      { id: ${json(legacyDefaultId)}, title: '新会话', created_at: ${legacyStamp}, updated_at: ${legacyStamp},
+        turns: [
+          { id: 'turn-legacy-1', prompt: 'Review release checklist', response: 'old answer',
+            status: 'completed', events: [] },
+          { id: 'turn-legacy-2', prompt: 'Second prompt', response: 'another answer',
+            status: 'completed', events: [] },
+        ] },
+      { id: ${json(legacyManualId)}, title: 'Legacy manual name', created_at: ${legacyStamp},
+        updated_at: ${legacyStamp}, turns: [
+          { id: 'turn-legacy-3', prompt: 'Unrelated first prompt', response: 'done',
+            status: 'completed', events: [] },
+        ] },
+    );
+    sessionStorage.setItem('toy-harness.web.sessions.v3', JSON.stringify(store));
+  })()`);
+  await navigate(`/html/sessions.html?mode=web&session=${encodeURIComponent(legacyDefaultId)}`, 'sessions');
+  assert.match(await text('#session-summary'), /Review release checklist/);
+  assert.match(await text('#session-summary'), /首条消息自动概括/);
+  assert.doesNotMatch(await text('#session-summary'), /Second prompt/);
+  assert.equal(await evaluate('document.querySelector("#session-name").value'), 'Review release checklist');
+  assert.match(await text('#session-history'), /Review release checklist/);
+  await run('Page.reload');
+  await ready('sessions');
+  assert.match(await text('#session-summary'), /Review release checklist/);
+  assert.match(await text('#session-summary'), /首条消息自动概括/);
+  data = await store();
+  let legacy = data.web.find((session) => session.id === legacyDefaultId);
+  assert.equal(legacy.created_at, legacyStamp);
+  assert.equal(legacy.updated_at, legacyStamp, 'deriving a title must not count as session activity');
+
+  // A legacy typed name still wins; the transcript must not replace it.
+  await navigate(`/html/sessions.html?mode=web&session=${encodeURIComponent(legacyManualId)}`, 'sessions');
+  assert.match(await text('#session-summary'), /Legacy manual name/);
+  assert.match(await text('#session-summary'), /手动重命名/);
+  assert.doesNotMatch(await text('#session-summary'), /Unrelated first prompt/);
+  await run('Page.reload');
+  await ready('sessions');
+  assert.match(await text('#session-summary'), /Legacy manual name/);
+  data = await store();
+  legacy = data.web.find((session) => session.id === legacyManualId);
+  assert.equal(legacy.title, 'Legacy manual name');
+  assert.equal(legacy.updated_at, legacyStamp);
+
+  // Sending the next message keeps the first-message title instead of adopting
+  // the newer prompt, in the UI and in the history written back to storage.
+  await navigate(`/html/index.html?mode=web&session=${encodeURIComponent(legacyDefaultId)}`, 'chat');
+  assert.match(await text('#chat-session'), /Review release checklist/);
+  await send('Third message after upgrade');
+  assert.match(await text('#chat-session'), /Review release checklist/);
+  data = await store();
+  legacy = data.web.find((session) => session.id === legacyDefaultId);
+  assert.equal(legacy.title, 'Review release checklist');
+  assert.equal(legacy.title_source, 'auto');
+  assert.equal(legacy.turns.length, 3);
+
   // Browser workspace preferences: default plus per-session override, displayed
   // with the override -> default priority and never claimed to be effective.
   const defaultPath = 'D:\\projects\\default';

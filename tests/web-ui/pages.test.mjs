@@ -164,6 +164,50 @@ test('first-prompt summary is deterministic, single-line and bounded', async () 
   assert.equal(summarizePrompt('same input'), summarizePrompt('same input'));
 });
 
+test('upgraded tabs derive the first-message title without touching saved timestamps', async () => {
+  const { loadSessionHistory } = await import(new URL('../../static/js/session-history.js', import.meta.url));
+  const saved = globalThis.sessionStorage;
+  const stamp = 1_700_000_000_000;
+  const record = (id, title, prompts, extra = {}) => ({
+    id, title, created_at: stamp, updated_at: stamp, ...extra,
+    turns: prompts.map((prompt, index) => ({ id: `${id}-turn-${index}`, prompt, response: 'done',
+      status: 'completed', events: [] })),
+  });
+  const rows = [
+    record('legacy-default', '新会话', ['   ', 'Review release checklist', 'Second prompt']),
+    record('legacy-manual', 'Legacy manual name', ['Unrelated first prompt']),
+    record('untouched', '新会话', []),
+    record('explicit-default', '新会话', ['Explicit default title'], { title_source: 'default' }),
+    record('already-auto', 'Existing summary', ['Later prompt'], { title_source: 'auto' }),
+  ];
+  let writes = 0;
+  globalThis.sessionStorage = {
+    getItem: (key) => (key === 'toy-harness.web.sessions.v3' ? JSON.stringify({ web: rows }) : null),
+    setItem: () => { writes += 1; },
+  };
+  try {
+    const [defaulted, manual, untouched, explicit, auto] = loadSessionHistory();
+    assert.equal(defaulted.title, 'Review release checklist');
+    assert.equal(defaulted.title_source, 'auto');
+    assert.equal(defaulted.turns.length, 3);
+    assert.equal(defaulted.updated_at, stamp);
+    assert.equal(defaulted.created_at, stamp);
+    assert.equal(manual.title, 'Legacy manual name');
+    assert.equal(manual.title_source, 'manual');
+    assert.equal(manual.updated_at, stamp);
+    assert.equal(untouched.title, '新会话');
+    assert.equal(untouched.title_source, 'default');
+    assert.equal(explicit.title, 'Explicit default title');
+    assert.equal(explicit.title_source, 'auto');
+    assert.equal(auto.title, 'Existing summary');
+    assert.equal(auto.title_source, 'auto');
+    assert.equal(writes, 0, 'loading history stays a read; the migration is derived again on every load');
+  } finally {
+    if (saved === undefined) delete globalThis.sessionStorage;
+    else globalThis.sessionStorage = saved;
+  }
+});
+
 test('stage acceptance can start the Python suite from a fresh worktree', () => {
   assert.ok(existsSync(ensureProjectEnvironment()), 'expected the locked .venv Python interpreter');
 });

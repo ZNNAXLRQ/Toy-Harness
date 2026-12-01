@@ -82,6 +82,19 @@ function normalizeSessions(value) {
       session.title_source = typeof session.title === 'string' && session.title.trim() && session.title !== '新会话'
         ? 'manual' : 'default';
     }
+    // A tab upgraded from a build without first-prompt titles already holds a
+    // transcript under the plain default name.  Adopt the title the first
+    // non-empty user message would have produced, in history order, so the
+    // detail card and the history column agree with the naming rule.  This is a
+    // display migration: `created_at`/`updated_at` stay as saved, later rounds
+    // never become the title, and a manual or already summarized name is kept.
+    if (session.title_source === 'default' && session.turns.length > 0) {
+      const summary = session.turns.reduce((found, turn) => found || summarizePrompt(turn?.prompt), '');
+      if (summary) {
+        session.title = summary;
+        session.title_source = 'auto';
+      }
+    }
     return session;
   });
 }
