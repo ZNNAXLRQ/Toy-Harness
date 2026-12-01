@@ -885,6 +885,73 @@ def test_subagent_rejects_tools_outside_the_parent_enabled_scope(tmp_path, monke
     assert len(parent.requests) == 1
 
 
+def test_subagent_unauthorized_write_is_denied_before_an_approval_is_queued(tmp_path, monkeypatch):
+    """A tool outside the delegated subset fails closed before any approval row."""
+
+    executions = tracked_writes(monkeypatch)
+    providers = []
+
+    def write_attempt_factory():
+        provider = FakeProvider([
+            ModelResponse(
+                tool_calls=[tool_call("write_file", {"file_path": "x.txt", "content": "sample"},
+                                      "sub-write")],
+                finish_reason="tool_calls", tokens=3,
+            ),
+            ModelResponse(content="must not be requested"),
+        ])
+        providers.append(provider)
+        return provider
+
+    # 1) Parent enabled write_file, but delegated only read_file to the subagent.
+    with client_for(tmp_path, lambda: delegation_provider(final="scope write handled",
+                                                          tools=["read_file"],
+                                                          call_id="delegate-scope-1"),
+                    subagent_factory=write_attempt_factory) as client:
+        body = client.post("/api/runs", json={
+            "prompt": "delegate a read-only task", "session_id": "scope-write-session",
+            "tools": ["read_file", "write_file", DELEGATE_TOOL],
+        }).json()
+        assert body["result"]["success"] is True
+        assert body["result"]["response"] == "scope write handled"
+        rows = body["subagents"]
+        assert len(rows) == 1 and rows[0]["status"] == "failed"
+        assert rows[0]["summary"] == "subagent tool denied"
+        assert rows[0]["tools"] == [{"name": "write_file", "status": "denied"}]
+        assert rows[0]["allowed_tools"] == ["read_file"]
+        assert rows[0]["approval_id"] is None and rows[0]["approval_status"] is None
+        kinds = [event["kind"] for event in body["events"]]
+        assert "subagent_waiting_approval" not in kinds
+        # The subagent stopped at the unauthorized call instead of asking the model again.
+        assert len(providers[0].requests) == 1
+        assert client.get("/api/approvals?session_id=scope-write-session").json()["approvals"] == []
+        assert client.get("/api/approvals?pending=1").json()["approvals"] == []
+        assert not (tmp_path / "x.txt").exists() and executions == []
+
+    # 2) Parent never enabled write_file in this turn: the child cannot use it either.
+    with client_for(tmp_path, lambda: delegation_provider(final="disabled write handled",
+                                                          call_id="delegate-scope-2"),
+                    subagent_factory=write_attempt_factory) as client:
+        body = client.post("/api/runs", json={
+            "prompt": "delegate without write access", "session_id": "disabled-write-session",
+            "tools": ["read_file", DELEGATE_TOOL],
+        }).json()
+        assert body["result"]["success"] is True
+        assert body["result"]["response"] == "disabled write handled"
+        rows = body["subagents"]
+        assert len(rows) == 1 and rows[0]["status"] == "failed"
+        assert rows[0]["summary"] == "subagent tool denied"
+        assert rows[0]["tools"] == [{"name": "write_file", "status": "denied"}]
+        assert rows[0]["allowed_tools"] == ["read_file"]
+        assert rows[0]["approval_id"] is None and rows[0]["approval_status"] is None
+        kinds = [event["kind"] for event in body["events"]]
+        assert "subagent_waiting_approval" not in kinds
+        assert len(providers[1].requests) == 1
+        assert client.get("/api/approvals?session_id=disabled-write-session").json()["approvals"] == []
+        assert client.get("/api/approvals?pending=1").json()["approvals"] == []
+        assert not (tmp_path / "x.txt").exists() and executions == []
+
+
 def test_subagent_workspace_escape_and_recursion_are_contained(tmp_path):
     outside = tmp_path.parent / f"outside-{tmp_path.name}.txt"
     outside.write_text("outside secret", encoding="utf-8")

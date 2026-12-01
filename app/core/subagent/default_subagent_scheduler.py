@@ -449,6 +449,11 @@ class ProcessSubagentScheduler:
     def _dispatch(self, task: SubagentTask, tools: ScopedTools, run_id: str, call,
                   arguments: dict[str, Any], context: SubagentContext,
                   on_event, approval_gate) -> ToolResult:
+        # 越权工具必须在解析目标、进入审批队列之前就被拒绝：审批只服务于
+        # 「已授权工具」的写操作，绝不能成为越权调用的入口。``ScopedTools.execute``
+        # 仍保留派发前的同名校验，防止授权与派发之间的状态漂移。
+        if call.name not in tools.allowed:
+            return ToolResult("denied", _TOOL_DENIED, False)
         try:
             tools.target(call.name, arguments)
         except (OSError, TypeError, ValueError):
