@@ -182,6 +182,27 @@ async function terminateProcessTree(child) {
   await Promise.race([exited, sleep(10_000)]);
 }
 
+// Node's `rm` retries a locked path with exponential backoff, so a Chromium
+// profile still holding a memory-mapped spellcheck dictionary burns ~100s and
+// then fails a case whose assertions already passed.  Retry on a short fixed
+// cadence instead, and treat a still-locked temp tree as reclaimable by the OS
+// rather than a test failure.
+const PROFILE_CLEANUP_TIMEOUT_MS = 15_000;
+const PROFILE_CLEANUP_RETRY_MS = 200;
+
+async function removeProfile(dir, { timeoutMs = PROFILE_CLEANUP_TIMEOUT_MS } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    try {
+      await rm(dir, { recursive: true, force: true });
+      return true;
+    } catch {
+      if (Date.now() >= deadline) return false;
+      await sleep(PROFILE_CLEANUP_RETRY_MS);
+    }
+  }
+}
+
 async function browser(t, executable) {
   const profile = await mkdtemp(join(tmpdir(), 'toy-harness-browser-'));
   const logPath = join(profile, 'chrome-stderr.log');
@@ -192,9 +213,14 @@ async function browser(t, executable) {
   await log.close();
   let launchError;
   process.once('error', (error) => { launchError = error; });
+  let shutdown;
+  // Shutdown runs in this hook before the socket is closed below, so the
+  // graceful `Browser.close` still has a live DevTools session to use.  A
+  // failed launch never defines it, and then the hard kill is the cleanup.
   t.after(async () => {
+    if (shutdown) { await shutdown(); return; }
     await terminateProcessTree(process);
-    await rm(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    await removeProfile(profile);
   });
   let started;
   try {
@@ -284,6 +310,13 @@ async function browser(t, executable) {
     await run('Runtime.enable');
     await run('Network.enable');
     return run;
+  };
+  shutdown = async () => {
+    // Chrome flushes and unmaps its profile (including spellcheck dictionaries)
+    // only on a clean shutdown; the kill below covers a wedged renderer.
+    await Promise.race([command('Browser.close').catch(() => undefined), sleep(5_000)]);
+    await terminateProcessTree(process);
+    await removeProfile(profile);
   };
   return { tab, exceptions, requests };
 }
