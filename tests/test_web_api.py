@@ -1,8 +1,9 @@
 import json
 import time
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from functools import wraps
-from threading import Barrier, Event, Lock
+from threading import Barrier, Event, Lock, Thread
 
 import httpx
 import pytest
@@ -784,8 +785,12 @@ def delegate_call(prompt="review the workspace", tools=None, call_id="delegate-1
 
 def delegation_provider(*, final="parent summary", prompt="review the workspace",
                         tools=None, call_id="delegate-1"):
+    # The third response is used only when a background result arrives while the
+    # second (final) answer is being generated: the engine then spends one
+    # remaining iteration on a final answer that includes the merged result.
     return FakeProvider([
         ModelResponse(tool_calls=[delegate_call(prompt, tools, call_id)], finish_reason="tool_calls"),
+        ModelResponse(content=final),
         ModelResponse(content=final),
     ])
 
@@ -1063,6 +1068,7 @@ def test_two_independent_subagents_overlap_and_the_parent_turn_continues(tmp_pat
         ModelResponse(tool_calls=[delegate_call("branch b", call_id="delegate-b")],
                       finish_reason="tool_calls"),
         ModelResponse(content="both branches handled"),
+        ModelResponse(content="both branches handled"),
     ])
     with client_for(tmp_path, lambda: parent, subagent_factory=subagent_factory) as client:
         body = client.post("/api/runs", json={
@@ -1071,8 +1077,10 @@ def test_two_independent_subagents_overlap_and_the_parent_turn_continues(tmp_pat
         }).json()
         assert body["result"]["success"] is True
         assert body["result"]["response"] == "both branches handled"
-        # The parent continued after the first delegate: two delegate calls plus the answer.
-        assert len(parent.requests) == 3
+        # The parent continued after the first delegate: two delegate calls plus
+        # the answer (a fourth request is allowed when a branch finishes while
+        # that answer is generated and the engine merges it once more).
+        assert len(parent.requests) in {3, 4}
         assert len(providers) == 2
         rows = body["subagents"]
         assert [row["status"] for row in rows] == ["success", "success"]
@@ -1149,6 +1157,7 @@ def test_subagent_same_target_read_and_write_are_serialized(tmp_path, monkeypatc
                       finish_reason="tool_calls"),
         ModelResponse(tool_calls=[delegate_call("write shared", call_id="delegate-write")],
                       finish_reason="tool_calls"),
+        ModelResponse(content="serialized parent answer"),
         ModelResponse(content="serialized parent answer"),
     ])
 
@@ -1323,6 +1332,7 @@ def test_cancelled_background_subagent_reaches_a_terminal_state(tmp_path):
         ModelResponse(tool_calls=[delegate_call("long branch", call_id="delegate-cancel")],
                       finish_reason="tool_calls"),
         ModelResponse(content="cancel handled"),
+        ModelResponse(content="cancel handled"),
     ])
     app = create_app(tmp_path, offline=True, fake_provider_factory=lambda: parent,
                      fake_subagent_factory=BlockingProvider)
@@ -1354,3 +1364,428 @@ def test_cancelled_background_subagent_reaches_a_terminal_state(tmp_path):
         assert result["status"] == "cancelled"
         assert result["tokens"] == 4
 
+
+def test_subagent_approval_timeout_expires_the_pending_record(tmp_path, monkeypatch):
+    """A timed-out approval is terminal: it leaves the queue and late decides 409."""
+
+    from app.web import subagents as subagent_module
+
+    monkeypatch.setattr(
+        subagent_module,
+        "WEB_DELEGATION_POLICY",
+        replace(subagent_module.WEB_DELEGATION_POLICY, approval_timeout_seconds=0.2),
+    )
+    executions = tracked_writes(monkeypatch)
+
+    def subagent_factory():
+        return FakeProvider([
+            ModelResponse(tool_calls=[tool_call(
+                "write_file", {"file_path": "timeout.txt", "content": "late"}, "sub-timeout")],
+                finish_reason="tool_calls", tokens=3),
+            ModelResponse(content="must not be requested", tokens=1),
+        ])
+
+    parent = delegation_provider(final="timeout handled", tools=["write_file"],
+                                 call_id="delegate-timeout")
+    with client_for(tmp_path, lambda: parent, subagent_factory=subagent_factory) as client:
+        body = client.post("/api/runs", json={
+            "prompt": "delegate a slow write", "session_id": "subagent-timeout",
+            "tools": ["write_file", DELEGATE_TOOL],
+        }).json()
+        row = body["subagents"][0]
+        run_id, approval_id = row["id"], row["approval_id"]
+        assert row["status"] == "waiting_approval" and approval_id
+
+        finished = wait_until(
+            lambda: (lambda item: item if item["status"] != "waiting_approval" else None)(
+                client.get(f"/api/subagents/{run_id}").json()["subagent"]),
+            message="expired subagent run",
+        )
+        assert finished["status"] == "failed"
+        assert finished["approval_status"] == "expired"
+        assert client.get("/api/approvals?pending=1").json()["approvals"] == []
+        stored = client.get("/api/approvals?session_id=subagent-timeout").json()["approvals"]
+        assert [(item["id"], item["status"]) for item in stored] == [(approval_id, "expired")]
+        audits = client.get("/api/audit?session_id=subagent-timeout").json()["audits"]
+        assert any(item["action"] == "approval_expired" for item in audits)
+        assert executions == [] and not (tmp_path / "timeout.txt").exists()
+
+        late = client.post(f"/api/approvals/{approval_id}", json={"decision": "approved"})
+        assert late.status_code == 409
+        assert executions == [] and not (tmp_path / "timeout.txt").exists()
+
+
+def test_approval_gate_timeout_is_a_terminal_transition():
+    """The background gate leaves no pending row behind when its deadline passes."""
+
+    from app.core.loop.approval_store import ApprovalConflict, ProcessApprovalStore
+    from app.core.subagent import DelegationPolicy
+    from app.web.subagents import SubagentService
+
+    store = ProcessApprovalStore()
+    service = SubagentService(lambda: pytest.fail("no provider is needed for the gate"),
+                              approvals=store,
+                              policy=DelegationPolicy(approval_timeout_seconds=0.02))
+    gate = service._approval_gate("gate-session")
+    seen = {}
+
+    decision = gate(run_id="timeout-run", call_id="timeout-call", tool_name="write_file",
+                    arguments={"file_path": "x.txt"}, description="write x.txt",
+                    on_waiting=lambda approval_id, status: seen.update(id=approval_id))
+    assert decision["approved"] is False and decision["status"] == "expired"
+    assert seen["id"] and store.get(seen["id"]).status == "expired"
+    assert store.list_pending() == []
+    with pytest.raises(ApprovalConflict):
+        store.decide(seen["id"], "approved", actor="reviewer")
+
+
+def test_cancelled_gate_closes_the_pending_record_before_a_late_decision():
+    """Cancelling a run atomically ends its pending approval (gate-level repro)."""
+
+    from app.core.loop.approval_store import ApprovalConflict, ProcessApprovalStore
+    from app.core.subagent import DelegationPolicy
+    from app.web.subagents import SubagentService
+
+    store = ProcessApprovalStore()
+    service = SubagentService(lambda: pytest.fail("no provider is needed for the gate"),
+                              approvals=store,
+                              policy=DelegationPolicy(approval_timeout_seconds=60))
+    service.store.save_run("cancel-gate-run", "gate-session", status="running")
+    gate = service._approval_gate("gate-session")
+    waiting, outcome, seen = Event(), {}, {}
+
+    def wait_for_gate():
+        outcome["decision"] = gate(
+            run_id="cancel-gate-run", call_id="cancel-gate-call", tool_name="write_file",
+            arguments={"file_path": "late.txt"}, description="write late.txt",
+            on_waiting=lambda approval_id, status: (seen.update(id=approval_id), waiting.set()),
+        )
+
+    worker = Thread(target=wait_for_gate, daemon=True)
+    worker.start()
+    try:
+        assert waiting.wait(timeout=5), "gate never queued its approval"
+        approval_id = seen["id"]
+        assert store.get(approval_id).status == "pending"
+
+        cancelled = service.cancel("cancel-gate-run")
+        worker.join(timeout=5)
+        assert not worker.is_alive()
+    finally:
+        worker.join(timeout=5)
+
+    assert cancelled.status == "cancelled"
+    assert outcome["decision"]["approved"] is False
+    assert outcome["decision"]["status"] == "cancelled"
+    assert store.get(approval_id).status == "cancelled"
+    assert store.list_pending() == []
+    with pytest.raises(ApprovalConflict):
+        store.decide(approval_id, "approved", actor="late-reviewer")
+    assert store.list_pending() == []
+
+
+def test_cancelled_subagent_approval_cannot_be_approved_later(tmp_path, monkeypatch):
+    """Cancellation atomically closes the pending row; a late approve never dispatches."""
+
+    executions = tracked_writes(monkeypatch)
+
+    def subagent_factory():
+        return FakeProvider([
+            ModelResponse(tool_calls=[tool_call(
+                "write_file", {"file_path": "cancel.txt", "content": "late"}, "sub-cancel-approval")],
+                finish_reason="tool_calls", tokens=2),
+            ModelResponse(content="must not be requested", tokens=1),
+        ])
+
+    parent = delegation_provider(final="cancel approval handled", tools=["write_file"],
+                                 call_id="delegate-cancel-approval")
+    with client_for(tmp_path, lambda: parent, subagent_factory=subagent_factory) as client:
+        body = client.post("/api/runs", json={
+            "prompt": "delegate a cancellable write", "session_id": "subagent-cancel-approval",
+            "tools": ["write_file", DELEGATE_TOOL],
+        }).json()
+        row = body["subagents"][0]
+        run_id, approval_id = row["id"], row["approval_id"]
+        assert row["status"] == "waiting_approval" and approval_id
+
+        cancelled = client.post(f"/api/subagents/{run_id}/cancel", json={})
+        assert cancelled.status_code == 200
+        finished = wait_until(
+            lambda: (lambda item: item if item["status"] == "cancelled" else None)(
+                client.get(f"/api/subagents/{run_id}").json()["subagent"]),
+            message="cancelled subagent approval",
+        )
+        assert finished["approval_status"] == "cancelled"
+        assert client.get("/api/approvals?pending=1").json()["approvals"] == []
+        stored = client.get("/api/approvals?session_id=subagent-cancel-approval").json()["approvals"]
+        assert [(item["id"], item["status"]) for item in stored] == [(approval_id, "cancelled")]
+        audits = client.get("/api/audit?session_id=subagent-cancel-approval").json()["audits"]
+        assert any(item["action"] == "approval_cancelled" for item in audits)
+        assert executions == [] and not (tmp_path / "cancel.txt").exists()
+
+        late = client.post(f"/api/approvals/{approval_id}", json={"decision": "approved"})
+        assert late.status_code == 409
+        assert client.get("/api/approvals?pending=1").json()["approvals"] == []
+        assert executions == [] and not (tmp_path / "cancel.txt").exists()
+
+
+def test_recursive_directory_read_fences_subpath_write_until_released(tmp_path, monkeypatch):
+    """A recursive list holds the subtree: a subpath write waits, then runs exactly once."""
+
+    (tmp_path / "tree").mkdir()
+    (tmp_path / "tree" / "seed.txt").write_text("seed", encoding="utf-8")
+    state = {"listing": Event(), "release": Event(), "write": Event(),
+             "write_after_release": None}
+    executions = []
+    original_list = BuiltinTools.list_files
+    original_write = BuiltinTools.write_file
+
+    def blocked_list(self, directory):
+        state["listing"].set()
+        state["release"].wait(timeout=10)
+        return original_list(self, directory)
+
+    def tracked_write(self, file_path, content):
+        state["write_after_release"] = state["release"].is_set()
+        executions.append((file_path, content))
+        state["write"].set()
+        return original_write(self, file_path, content)
+
+    monkeypatch.setattr(BuiltinTools, "list_files", blocked_list)
+    monkeypatch.setattr(BuiltinTools, "write_file", tracked_write)
+
+    def subagent_factory():
+        return FakeProvider([
+            ModelResponse(tool_calls=[tool_call(
+                "write_file", {"file_path": "new/file.txt", "content": "after listing"},
+                "sub-tree-write")], finish_reason="tool_calls", tokens=3),
+            ModelResponse(content="write complete", tokens=2),
+        ])
+
+    parent = FakeProvider([
+        ModelResponse(tool_calls=[delegate_call("write under a listed tree", ["write_file"],
+                                               "delegate-tree")], finish_reason="tool_calls"),
+        ModelResponse(tool_calls=[tool_call("list_files", {"directory": "."}, "parent-list")],
+                      finish_reason="tool_calls"),
+        ModelResponse(content="tree handled"),
+        ModelResponse(content="tree handled"),
+    ])
+    app = create_app(tmp_path, offline=True, fake_provider_factory=lambda: parent,
+                     fake_subagent_factory=subagent_factory)
+    executor = ThreadPoolExecutor(max_workers=1)
+    try:
+        with TestClient(app, base_url="http://127.0.0.1:8080") as control, \
+                TestClient(app, base_url="http://127.0.0.1:8080") as worker:
+            future = executor.submit(lambda: worker.post("/api/runs", json={
+                "prompt": "list the tree while a subagent writes below it",
+                "session_id": "subtree-fence",
+                "tools": ["list_files", "write_file", DELEGATE_TOOL],
+            }))
+            assert state["listing"].wait(timeout=10), "recursive listing never started"
+            pending = wait_until(
+                lambda: control.get("/api/approvals?pending=1").json()["approvals"],
+                message="subagent write approval",
+            )
+            approval = next(row for row in pending if row["tool_name"] == "write_file")
+            approved = control.post(f"/api/approvals/{approval['id']}",
+                                    json={"decision": "approved"})
+            assert approved.status_code == 200
+            # Wait until the subagent actually consumed the approval and entered
+            # dispatch; the write itself must still be behind the subtree claim.
+            wait_until(
+                lambda: control.get(f"/api/subagents/{approval['run_id']}")
+                .json()["subagent"]["status"] == "running",
+                message="approved subagent dispatch",
+            )
+            assert state["write"].wait(timeout=0.5) is False
+            assert executions == []
+            state["release"].set()
+            body = future.result(timeout=20).json()
+    finally:
+        state["release"].set()
+        executor.shutdown(wait=True)
+
+    assert body["result"]["success"] is True
+    assert state["write"].is_set() is True and state["write_after_release"] is True
+    assert executions == [("new/file.txt", "after listing")]
+    assert (tmp_path / "new" / "file.txt").read_text(encoding="utf-8") == "after listing"
+    rows = body["subagents"]
+    assert len(rows) == 1 and rows[0]["status"] == "success"
+
+
+def test_workspace_claims_subtree_fence_disjoint_paths_and_bounded_wait(tmp_path):
+    """Recursive reads cover their subtree; peers stay parallel and waits stay bounded."""
+
+    from app.core.subagent.workspace_claims import WorkspaceClaims
+
+    claims = WorkspaceClaims()
+    root = tmp_path / "tree"
+    inside = root / "new" / "file.txt"
+    # ``tree2`` shares the ``tree`` prefix but is a different path component.
+    sibling = tmp_path / "tree2" / "file.txt"
+
+    with claims.claim(root, subtree=True, timeout=1):
+        # Nested same-thread access (ScopedTools then the parent tool view) must
+        # never self-block; disjoint paths stay available in the meantime.
+        with claims.claim(inside, timeout=0.2):
+            pass
+        with claims.claim(sibling, subtree=True, timeout=0.2):
+            pass
+        assert claims.active_claims() == 1
+
+        results = []
+        elapsed = []
+
+        def attempt_descendant():
+            started = time.monotonic()
+            try:
+                with claims.claim(inside, timeout=0.2):
+                    results.append("claimed")
+            except TimeoutError:
+                results.append("timeout")
+            finally:
+                elapsed.append(time.monotonic() - started)
+
+        worker = Thread(target=attempt_descendant)
+        worker.start()
+        worker.join(timeout=5)
+        assert results == ["timeout"], "a subpath write must wait for the recursive read"
+        assert elapsed and elapsed[0] < 2.0, "the wait must be bounded, not infinite"
+
+    # Releasing the recursive read admits the descendant write exactly once.
+    with claims.claim(inside, timeout=0.2):
+        pass
+    assert claims.active_claims() == 0
+
+    # The reverse direction is fenced too: a recursive read cannot start while a
+    # descendant target is being read or written by another thread.
+    nested = tmp_path / "tree3" / "nested" / "x.txt"
+    reverse = []
+
+    def attempt_tree():
+        try:
+            with claims.claim(tmp_path / "tree3", subtree=True, timeout=0.1):
+                reverse.append("claimed")
+        except TimeoutError:
+            reverse.append("timeout")
+
+    with claims.claim(nested, timeout=0.2):
+        worker = Thread(target=attempt_tree)
+        worker.start()
+        worker.join(timeout=5)
+    assert reverse == ["timeout"], "a recursive read must wait for an active descendant"
+
+
+def test_subagent_result_finishing_during_parent_answer_joins_once(tmp_path):
+    """A result that lands while the parent composes its answer still shapes the reply."""
+
+    parent_second_request = Event()
+    child_finished = Event()
+    started = []
+
+    class ChildProvider:
+        def complete(self, messages, tools):
+            # Finish only after the parent started generating its first answer,
+            # so this result cannot be merged before that model request.
+            assert parent_second_request.wait(timeout=10)
+            child_finished.set()
+            return ModelResponse(content="CHILD_RESULT_MARKER", tokens=4)
+
+    class ParentProvider:
+        def __init__(self):
+            self.requests = []
+
+        def complete(self, messages, tools):
+            self.requests.append(list(messages))
+            if len(self.requests) == 1:
+                return ModelResponse(tool_calls=[delegate_call("produce the marker",
+                                                               call_id="delegate-late")],
+                                     finish_reason="tool_calls")
+            if len(self.requests) == 2:
+                parent_second_request.set()
+                assert child_finished.wait(timeout=10)
+                return ModelResponse(content="early answer", tokens=2)
+            return ModelResponse(content="final answer: CHILD_RESULT_MARKER", tokens=3)
+
+    def subagent_factory():
+        started.append(True)
+        return ChildProvider()
+
+    parent = ParentProvider()
+    with client_for(tmp_path, lambda: parent, subagent_factory=subagent_factory) as client:
+        body = client.post("/api/runs", json={
+            "prompt": "delegate a result that lands late", "session_id": "late-merge",
+            "tools": ["read_file", DELEGATE_TOOL],
+        }).json()
+        assert body["result"]["success"] is True
+        assert body["result"]["response"] == "final answer: CHILD_RESULT_MARKER"
+        assert len(parent.requests) == 3
+        assert "CHILD_RESULT_MARKER" in json.dumps(parent.requests[2], ensure_ascii=False)
+        rows = body["subagents"]
+        assert len(rows) == 1 and rows[0]["status"] == "success"
+        assert rows[0]["summary"] == "CHILD_RESULT_MARKER"
+        assert len(started) == 1
+        kinds = [event["kind"] for event in body["events"]]
+        assert kinds.count("subagent_started") == 1
+        assert kinds.count("subagent_finished") == 1
+        assert kinds.count("agent_end") == 1
+
+
+def test_subagent_result_landing_during_the_closing_join_is_merged(tmp_path):
+    """The parent never waits for the child; the closing join still merges it."""
+
+    started = []
+    child_started = Event()
+
+    class ChildProvider:
+        def complete(self, messages, tools):
+            # Still running when the parent's immediate answer arrives, so the
+            # only way the result can reach the answer is the closing join.
+            child_started.set()
+            time.sleep(0.2)
+            return ModelResponse(content="LATE_CHILD_MARKER", tokens=4)
+
+    class ParentProvider:
+        def __init__(self):
+            self.requests = []
+
+        def complete(self, messages, tools):
+            self.requests.append(list(messages))
+            if len(self.requests) == 1:
+                return ModelResponse(tool_calls=[delegate_call("slow branch",
+                                                               call_id="delegate-slow")],
+                                     finish_reason="tool_calls")
+            if len(self.requests) == 2:
+                # The child has started and is still sleeping: answer right away
+                # so the closing join is the only way its result can be merged.
+                assert child_started.wait(timeout=10)
+                return ModelResponse(content="premature answer", tokens=2)
+            return ModelResponse(content="final answer: LATE_CHILD_MARKER", tokens=3)
+
+    def subagent_factory():
+        started.append(True)
+        return ChildProvider()
+
+    parent = ParentProvider()
+    with client_for(tmp_path, lambda: parent, subagent_factory=subagent_factory) as client:
+        body = client.post("/api/runs", json={
+            "prompt": "delegate a slow branch", "session_id": "late-join",
+            "tools": ["read_file", DELEGATE_TOOL],
+        }).json()
+        assert body["result"]["success"] is True
+        assert body["result"]["response"] == "final answer: LATE_CHILD_MARKER"
+        assert len(parent.requests) == 3
+        assert "LATE_CHILD_MARKER" in json.dumps(parent.requests[2], ensure_ascii=False)
+        rows = body["subagents"]
+        assert len(rows) == 1 and rows[0]["status"] == "success"
+        assert rows[0]["summary"] == "LATE_CHILD_MARKER"
+        assert len(started) == 1
+        kinds = [event["kind"] for event in body["events"]]
+        assert kinds.count("subagent_started") == 1
+        assert kinds.count("subagent_finished") == 1
+        assert kinds.count("agent_end") == 1
+        # Re-reading the process-local records never re-dispatches the subagent.
+        run = client.get(f"/api/runs/{body['result']['run_id']}").json()
+        assert run["result"]["response"] == "final answer: LATE_CHILD_MARKER"
+        assert [row["summary"] for row in run["subagents"]] == ["LATE_CHILD_MARKER"]
+        assert len(started) == 1

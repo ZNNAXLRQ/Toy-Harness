@@ -191,6 +191,12 @@ class ReadOnlyTools:
         except (OSError, TypeError, ValueError):
             return None
 
+    @staticmethod
+    def _claim_is_recursive(name):
+        """``list_files`` walks the whole subtree below its directory target."""
+
+        return name == "list_files"
+
     def execute(self, call_id, name, arguments):
         if name not in self.enabled:
             return ToolResult("denied", "Tool is not available in this Web request.", False)
@@ -206,7 +212,8 @@ class ReadOnlyTools:
                 if call_id not in self.approved:
                     return ToolResult("denied", "Operation requires approval before dispatch.", False)
         target = self._path_target(name, arguments)
-        guard = (self.claims.claim(target) if target is not None else nullcontext())
+        guard = (self.claims.claim(target, subtree=self._claim_is_recursive(name))
+                 if target is not None else nullcontext())
         try:
             with guard:
                 result = self.registry.execute(call_id, name, arguments)
@@ -285,6 +292,15 @@ def offline_provider(selected=None):
         content="Offline delegation finished. This is the parent turn summary." if delegating
         else "Offline demonstration finished. This is a scripted response."
     ))
+    if delegating:
+        # The parent joins the finished subagent at its answer boundary; a real
+        # provider would simply be asked again with that result in context.  Keep
+        # the scripted demo on the same path (same summary prefix) instead of
+        # exhausting the script and failing the turn.
+        responses.append(ModelResponse(
+            content="Offline delegation finished. This is the parent turn summary. "
+                    "Subagent: Offline subagent review complete."
+        ))
     return FakeProvider(responses)
 
 

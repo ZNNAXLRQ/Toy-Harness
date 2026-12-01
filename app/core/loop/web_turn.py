@@ -105,6 +105,11 @@ class WebTurnEngine:
         self.consumed_approval_ids: set[str] = set()
         self._emit_lock = RLock()
         self._joined_subagents = False
+        # Monotonic count of background observations appended to ``messages``.
+        # The closing branch compares it with the count taken just before the
+        # model request, so a result that landed while the answer was generated
+        # is never silently dropped (and nothing is re-asked without one).
+        self._merged_results = 0
 
     # --- public entry points ------------------------------------------
     def start(self, prompt: str) -> TurnOutcome:
@@ -175,6 +180,7 @@ class WebTurnEngine:
             for iteration in range(self.iteration + 1, self.max_iterations + 1):
                 self.iteration = iteration
                 self._merge_subagent_results()
+                observed = self._merged_results
                 response = self.provider.complete(self.messages, self.tools.schemas)
                 self.tokens += response.tokens
                 serial_calls = [call.to_message() for call in response.tool_calls]
@@ -184,6 +190,17 @@ class WebTurnEngine:
                     return self._finish(False, response.content or "", "Incomplete model response")
                 if not response.tool_calls:
                     self.messages.append({"role": "assistant", "content": response.content or ""})
+                    # A background run may finish while the parent model is
+                    # composing its answer.  Join once (bounded, waiting-approval
+                    # runs excluded); when that added results the model saw no
+                    # part of, spend one remaining iteration on a final answer
+                    # that includes them.
+                    self._join_subagents()
+                    if self._merged_results > observed and iteration < self.max_iterations:
+                        # The next round may delegate again: allow the closing
+                        # branch (and ``_finish``) to join those new runs too.
+                        self._joined_subagents = False
+                        continue
                     return self._finish(True, response.content or "")
                 ids = [call.id for call in response.tool_calls]
                 if any(not identifier or identifier in self.used_ids for identifier in ids) or len(set(ids)) != len(ids):
@@ -282,40 +299,46 @@ class WebTurnEngine:
             self.messages.append({"role": "tool", "content": result.to_content(), "tool_call_id": call.id})
 
     # --- subagent result merging --------------------------------------
-    def _merge_subagent_results(self) -> None:
+    def _merge_subagent_results(self) -> int:
         """Append newly finished background results to the model input.
 
         Results are merged once per run: a refresh just re-reads the process-local
-        records, so it can never re-dispatch a subagent.
+        records, so it can never re-dispatch a subagent.  Returns how many new
+        observations the model has not seen yet.
         """
 
         if self.subagents is None:
-            return
+            return 0
         try:
             observations = self.subagents.take_finished(self.run_id)
         except Exception:  # noqa: BLE001 - 汇合失败不能拖垮父轮
-            return
+            return 0
         for observation in observations:
             self.messages.append({
                 "role": "system",
                 "content": "Background subagent result: " + observation,
             })
+        self._merged_results += len(observations)
+        return len(observations)
 
-    def _join_subagents(self) -> None:
+    def _join_subagents(self) -> int:
         """Bounded wait for background runs before the parent turn finalizes.
 
         ``waiting_approval`` runs are suspended and intentionally not joined: the
         parent must return so the approval can be decided from the Web queue.
+        Each observation is merged once (``take_finished`` pops it), and the flag
+        only suppresses a second wait inside the same closing step, so a re-asked
+        answer can still join runs started by that later model request.
         """
 
         if self.subagents is None or self._joined_subagents:
-            return
+            return 0
         self._joined_subagents = True
         try:
             self.subagents.wait_for_parent(self.run_id)
         except Exception:  # noqa: BLE001 - 汇合失败不能拖垮父轮
-            return
-        self._merge_subagent_results()
+            return 0
+        return self._merge_subagent_results()
 
     def trace_events(self) -> list[dict]:
         """Snapshot the event trace; a background subagent may emit concurrently."""

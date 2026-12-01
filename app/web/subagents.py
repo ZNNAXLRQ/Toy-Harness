@@ -7,11 +7,15 @@
   ``delegate_task`` 本身不会进入子代理，``execute_command`` / ``run_python`` 不在
   Web 的开放范围内；
 - ``write_file`` 可以委派，但复用父轮的审批队列：一次批准只派发一次，拒绝不派发；
+  取消或审批超时把待审批记录原子地转为 ``cancelled`` / ``expired`` 并写审计，之后
+  迟到的决定返回 409，写入不会派发；
 - 运行记录保存在当前 Web 进程（``ProcessSubagentRunStore``），刷新可查，
   服务重启后清空，不写 SQLite，也没有跨进程恢复；
 - 查询返回的是脱敏后的只读投影，不含子代理 transcript、工具参数或工具输出；
 - ``delegate_task`` 立即返回，子代理在后台线程执行；父轮在后续模型请求前汇合已完成
-  的结果，并在收尾时做有界等待（``waiting_approval`` 不会阻塞父轮返回）。
+  的结果，并在收尾时做有界等待（``waiting_approval`` 不会阻塞父轮返回）；若结果恰好
+  在父模型生成答案期间完成，收尾汇合后会再用剩余迭代预算请求一次父模型，使最终回答
+  包含该结果，且已派发的调用不会重复。
 """
 
 import json
@@ -23,7 +27,15 @@ from uuid import uuid4
 from app.common.api.subagent_scheduler import SubagentResult, SubagentTask
 from app.common.exception import NotFoundError, SubagentError
 from app.common.model.runtime import ToolResult
-from app.core.loop.approval_store import APPROVED, DENIED, ProcessApprovalStore
+from app.core.loop.approval_store import (
+    APPROVED,
+    CANCELLED,
+    DENIED,
+    EXPIRED,
+    ApprovalConflict,
+    ApprovalNotFound,
+    ProcessApprovalStore,
+)
 from app.core.subagent import (
     DELEGATABLE_TOOLS,
     ProcessSubagentRun,
@@ -110,6 +122,9 @@ class SubagentService:
         )
         self._lock = RLock()
         self._finished: dict[str, list[str]] = {}
+        # Approvals currently being waited on, per subagent run.  Cancelling a
+        # run closes them atomically so a late human decision cannot win.
+        self._pending_approvals: dict[str, set[str]] = {}
 
     # --- delegation ----------------------------------------------------
 
@@ -203,7 +218,28 @@ class SubagentService:
 
     # --- approvals -----------------------------------------------------
 
+    def _close_pending(self, run_id: str, status: str, reason: str) -> None:
+        """Atomically close every approval this run is still waiting on."""
+
+        with self._lock:
+            approval_ids = list(self._pending_approvals.get(run_id, ()))
+        for approval_id in approval_ids:
+            try:
+                self.approvals.close(approval_id, status=status, actor="system", reason=reason)
+            except (ApprovalConflict, ApprovalNotFound):
+                # A human decision or another close already won; never retry.
+                continue
+
     def _approval_gate(self, session_id: str):
+        def settle(approval_id: str, status: str, reason: str):
+            """Move a pending row to a terminal non-decision state (atomic)."""
+
+            try:
+                return self.approvals.close(approval_id, status=status,
+                                            actor="system", reason=reason)
+            except (ApprovalConflict, ApprovalNotFound):
+                return self.approvals.get(approval_id)
+
         def gate(*, run_id: str, call_id: str, tool_name: str, arguments: dict[str, Any],
                  description: str, on_waiting: Callable[[str, str], None]) -> dict[str, Any]:
             approval = self.approvals.request(
@@ -214,21 +250,54 @@ class SubagentService:
                 arguments=json.dumps(arguments, ensure_ascii=False),
                 description=description,
             )
-            on_waiting(approval.id, "pending")
-            deadline = time.monotonic() + self.policy.approval_timeout_seconds
-            while time.monotonic() < deadline:
-                if self.scheduler.is_cancelled(run_id):
-                    return {"approved": False, "approval_id": approval.id, "status": "cancelled",
-                            "message": "Subagent cancelled while waiting for approval."}
-                row = self.approvals.get(approval.id)
-                if row is not None and row.status == APPROVED:
+            with self._lock:
+                self._pending_approvals.setdefault(run_id, set()).add(approval.id)
+            try:
+                on_waiting(approval.id, "pending")
+                deadline = time.monotonic() + self.policy.approval_timeout_seconds
+                while time.monotonic() < deadline:
+                    if self.scheduler.is_cancelled(run_id):
+                        # Cancellation always wins: close the queue entry so a
+                        # late approve/deny cannot dispatch anything.
+                        settle(approval.id, CANCELLED, "subagent run was cancelled")
+                        return {"approved": False, "approval_id": approval.id,
+                                "status": CANCELLED,
+                                "message": "Subagent cancelled while waiting for approval."}
+                    row = self.approvals.get(approval.id)
+                    if row is None:
+                        return {"approved": False, "approval_id": approval.id, "status": DENIED,
+                                "message": "Approval record disappeared; nothing was dispatched."}
+                    if row.status == APPROVED:
+                        return {"approved": True, "approval_id": approval.id, "status": APPROVED}
+                    if row.status == DENIED:
+                        return {"approved": False, "approval_id": approval.id, "status": DENIED,
+                                "message": "Subagent operation denied by the approver."}
+                    if row.status in {EXPIRED, CANCELLED}:
+                        return {"approved": False, "approval_id": approval.id,
+                                "status": row.status,
+                                "message": "Subagent approval is no longer pending; "
+                                           "nothing was dispatched."}
+                    time.sleep(0.01)
+                closed = settle(approval.id, EXPIRED, "subagent approval timed out")
+                if closed is not None and closed.status == APPROVED:
+                    # The approver won the race by a few milliseconds; that
+                    # decision is already terminal and may dispatch exactly once.
                     return {"approved": True, "approval_id": approval.id, "status": APPROVED}
-                if row is not None and row.status == DENIED:
+                if closed is not None and closed.status == DENIED:
                     return {"approved": False, "approval_id": approval.id, "status": DENIED,
                             "message": "Subagent operation denied by the approver."}
-                time.sleep(0.01)
-            return {"approved": False, "approval_id": approval.id, "status": "timeout",
-                    "message": "Subagent approval timed out; nothing was dispatched."}
+                # A concurrent cancellation may have closed the row first; report
+                # the actual terminal state instead of a stale ``expired``.
+                return {"approved": False, "approval_id": approval.id,
+                        "status": closed.status if closed is not None else EXPIRED,
+                        "message": "Subagent approval timed out; nothing was dispatched."}
+            finally:
+                with self._lock:
+                    ids = self._pending_approvals.get(run_id)
+                    if ids is not None:
+                        ids.discard(approval.id)
+                        if not ids:
+                            self._pending_approvals.pop(run_id, None)
         return gate
 
     # --- queries -------------------------------------------------------
@@ -248,7 +317,14 @@ class SubagentService:
         return self.scheduler.running(session_id)
 
     def cancel(self, run_id: str) -> ProcessSubagentRun:
-        self.scheduler.cancel(run_id)
+        # Set the cancellation flag first so the worker stops at the next
+        # checkpoint, then atomically close any approval it is still waiting on.
+        # The close runs in ``finally``: even a refused or unknown cancellation
+        # must not leave a pending row that a late human decision could approve.
+        try:
+            self.scheduler.cancel(run_id)
+        finally:
+            self._close_pending(run_id, CANCELLED, "subagent run was cancelled")
         row = self.store.load_run(run_id)
         if row is None:
             raise NotFoundError(f"subagent run {run_id} not found")

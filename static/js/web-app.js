@@ -1005,7 +1005,7 @@ const subagentStatusLabels = {
 };
 const subagentApprovalLabels = {
   pending: '等待审批', approved: '已批准', denied: '已拒绝', timeout: '审批超时',
-  cancelled: '已取消',
+  expired: '已过期', cancelled: '已取消',
 };
 const approvalLabel = (status) => subagentApprovalLabels[status] ?? (status || '无');
 

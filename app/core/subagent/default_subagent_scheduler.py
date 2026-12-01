@@ -150,7 +150,10 @@ class ScopedTools:
             target = self.target(name, arguments)
         except (OSError, TypeError, ValueError):
             return ToolResult("denied", _TARGET_DENIED, False)
-        guard = (self._claims.claim(target, timeout=self._claim_timeout)
+        # A recursive directory listing declares its whole subtree; the inner
+        # parent-view claim is re-entrant on the same thread.
+        guard = (self._claims.claim(target, subtree=name == "list_files",
+                                    timeout=self._claim_timeout)
                  if self._claims is not None and target is not None else nullcontext())
         try:
             with guard:
@@ -276,22 +279,41 @@ class ProcessSubagentScheduler:
 
         ``waiting_approval`` is a suspended state: the parent must not block on a human
         decision, so those runs are deliberately excluded.
+
+        A worker writes its terminal row just before it publishes
+        ``subagent_finished`` (the event the Web layer turns into a mergeable
+        observation).  Waiting only for the store status could therefore return in
+        that tiny window and lose a result the parent should have seen.  The wait
+        consequently tracks each worker's exit event as well, which is set after
+        the finished event was published.
         """
 
         deadline = time.monotonic() + max(0.0, float(timeout))
         while True:
             rows = self.run_store.list_for_parent(parent_run_id)
-            running = [row for row in rows if row.status == SubagentRunStatus.RUNNING.value]
-            if not running:
+            unfinished: list[threading.Event | None] = []
+            for row in rows:
+                if row.status in {SubagentRunStatus.WAITING_APPROVAL.value,
+                                  SubagentRunStatus.UNKNOWN.value}:
+                    continue
+                with self._lock:
+                    done = self._done.get(row.id)
+                if done is not None:
+                    if not done.is_set():
+                        unfinished.append(done)
+                elif row.status == SubagentRunStatus.RUNNING.value:
+                    # A running row without a worker in this process: poll the store.
+                    unfinished.append(None)
+            if not unfinished:
                 return rows
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return rows
-            for row in running:
-                with self._lock:
-                    done = self._done.get(row.id)
-                if done is not None:
-                    done.wait(min(remaining, 0.05))
+            waitable = [done for done in unfinished if done is not None]
+            if waitable:
+                waitable[0].wait(min(remaining, 0.05))
+            else:
+                time.sleep(min(remaining, 0.05))
 
     def running(self, session_id: str) -> Sequence[SubagentRunView]:
         return [row for row in self.run_store.list_runs(session_id)

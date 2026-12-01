@@ -1,0 +1,117 @@
+.s.s.s.s.s.s.s.s.s.s.s.s.s.s.s.s.s.s.s.s.s.s.s.s.s.s.s.s.s.s.s.s.s.s.s.s [ 24%]
+.s.s.s.s.s.s.s.s.s.s.s.s.s.s.s.s.s.s.s.s.s.s.s..................... [ 47%]
+..................................................s. [ 64%]
+................................................................... [ 87%]
+.....................F..............                                     [100%]
+================================== FAILURES ===================================
+_______ test_subagent_result_landing_during_the_closing_join_is_merged ________
+
+tmp_path = WindowsPath('C:/Users/ZNNAXLRQ/AppData/Local/Temp/pytest-of-ZNNAXLRQ/pytest-77/test_subagent_result_landing_d0')
+
+    def test_subagent_result_landing_during_the_closing_join_is_merged(tmp_path):
+        """The parent never waits for the child; the closing join still merges it."""
+    
+        started = []
+        child_started = Event()
+    
+        class ChildProvider:
+            def complete(self, messages, tools):
+                # Still running when the parent's immediate answer arrives, so the
+                # only way the result can reach the answer is the closing join.
+                child_started.set()
+                time.sleep(0.2)
+                return ModelResponse(content="LATE_CHILD_MARKER", tokens=4)
+    
+        class ParentProvider:
+            def __init__(self):
+                self.requests = []
+    
+            def complete(self, messages, tools):
+                self.requests.append(list(messages))
+                if len(self.requests) == 1:
+                    assert child_started.wait(timeout=10)
+                    return ModelResponse(tool_calls=[delegate_call("slow branch",
+                                                                   call_id="delegate-slow")],
+                                         finish_reason="tool_calls")
+                if len(self.requests) == 2:
+                    # Answer immediately: the child is deliberately still running.
+                    return ModelResponse(content="premature answer", tokens=2)
+                return ModelResponse(content="final answer: LATE_CHILD_MARKER", tokens=3)
+    
+        def subagent_factory():
+            started.append(True)
+            return ChildProvider()
+    
+        parent = ParentProvider()
+        with client_for(tmp_path, lambda: parent, subagent_factory=subagent_factory) as client:
+            body = client.post("/api/runs", json={
+                "prompt": "delegate a slow branch", "session_id": "late-join",
+                "tools": ["read_file", DELEGATE_TOOL],
+            }).json()
+>           assert body["result"]["success"] is True
+E           assert False is True
+
+tests\test_web_api.py:1774: AssertionError
+=========================== short test summary info ===========================
+SKIPPED [1] tests\contracts\test_state_store_contract.py:71: SQLite StateStore 尚未交付（C）；交付后在 tests/contracts/conftest.py 的 _sqlite_store() 里构造实现，本套用例即可复用
+SKIPPED [1] tests\contracts\test_state_store_contract.py:83: SQLite StateStore 尚未交付（C）；交付后在 tests/contracts/conftest.py 的 _sqlite_store() 里构造实现，本套用例即可复用
+SKIPPED [1] tests\contracts\test_state_store_contract.py:92: SQLite StateStore 尚未交付（C）；交付后在 tests/contracts/conftest.py 的 _sqlite_store() 里构造实现，本套用例即可复用
+SKIPPED [1] tests\contracts\test_state_store_contract.py:105: SQLite StateStore 尚未交付（C）；交付后在 tests/contracts/conftest.py 的 _sqlite_store() 里构造实现，本套用例即可复用
+SKIPPED [1] tests\contracts\test_state_store_contract.py:115: SQLite StateStore 尚未交付（C）；交付后在 tests/contracts/conftest.py 的 _sqlite_store() 里构造实现，本套用例即可复用
+SKIPPED [1] tests\contracts\test_state_store_contract.py:125: SQLite StateStore 尚未交付（C）；交付后在 tests/contracts/conftest.py 的 _sqlite_store() 里构造实现，本套用例即可复用
+SKIPPED [1] tests\contracts\test_state_store_contract.py:136: SQLite StateStore 尚未交付（C）；交付后在 tests/contracts/conftest.py 的 _sqlite_store() 里构造实现，本套用例即可复用
+SKIPPED [1] tests\contracts\test_state_store_contract.py:150: SQLite StateStore 尚未交付（C）；交付后在 tests/contracts/conftest.py 的 _sqlite_store() 里构造实现，本套用例即可复用
+SKIPPED [1] tests\contracts\test_state_store_contract.py:159: SQLite StateStore 尚未交付（C）；交付后在 tests/contracts/conftest.py 的 _sqlite_store() 里构造实现，本套用例即可复用
+SKIPPED [1] tests\contracts\test_state_store_contract.py:172: SQLite StateStore 尚未交付（C）；交付后在 tests/contracts/conftest.py 的 _sqlite_store() 里构造实现，本套用例即可复用
+SKIPPED [1] tests\contracts\test_state_store_contract.py:182: SQLite StateStore 尚未交付（C）；交付后在 tests/contracts/conftest.py 的 _sqlite_store() 里构造实现，本套用例即可复用
+SKIPPED [1] tests\contracts\test_state_store_contract.py:194: SQLite StateStore 尚未交付（C）；交付后在 tests/contracts/conftest.py 的 _sqlite_store() 里构造实现，本套用例即可复用
+SKIPPED [1] tests\contracts\test_state_store_contract.py:212: SQLite StateStore 尚未交付（C）；交付后在 tests/contracts/conftest.py 的 _sqlite_store() 里构造实现，本套用例即可复用
+SKIPPED [1] tests\contracts\test_state_store_contract.py:231: SQLite StateStore 尚未交付（C）；交付后在 tests/contracts/conftest.py 的 _sqlite_store() 里构造实现，本套用例即可复用
+SKIPPED [1] tests\contracts\test_state_store_contract.py:241: SQLite StateStore 尚未交付（C）；交付后在 tests/contracts/conftest.py 的 _sqlite_store() 里构造实现，本套用例即可复用
+SKIPPED [1] tests\contracts\test_state_store_contract.py:259: SQLite StateStore 尚未交付（C）；交付后在 tests/contracts/conftest.py 的 _sqlite_store() 里构造实现，本套用例即可复用
+SKIPPED [1] tests\contracts\test_state_store_contract.py:270: SQLite StateStore 尚未交付（C）；交付后在 tests/contracts/conftest.py 的 _sqlite_store() 里构造实现，本套用例即可复用
+SKIPPED [1] tests\contracts\test_state_store_contract.py:284: SQLite StateStore 尚未交付（C）；交付后在 tests/contracts/conftest.py 的 _sqlite_store() 里构造实现，本套用例即可复用
+SKIPPED [1] tests\contracts\test_state_store_contract.py:296: SQLite StateStore 尚未交付（C）；交付后在 tests/contracts/conftest.py 的 _sqlite_store() 里构造实现，本套用例即可复用
+SKIPPED [1] tests\contracts\test_state_store_contract.py:311: SQLite StateStore 尚未交付（C）；交付后在 tests/contracts/conftest.py 的 _sqlite_store() 里构造实现，本套用例即可复用
+SKIPPED [1] tests\contracts\test_state_store_contract.py:325: SQLite StateStore 尚未交付（C）；交付后在 tests/contracts/conftest.py 的 _sqlite_store() 里构造实现，本套用例即可复用
+SKIPPED [1] tests\contracts\test_state_store_contract.py:333: SQLite StateStore 尚未交付（C）；交付后在 tests/contracts/conftest.py 的 _sqlite_store() 里构造实现，本套用例即可复用
+SKIPPED [1] tests\contracts\test_state_store_contract.py:342: SQLite StateStore 尚未交付（C）；交付后在 tests/contracts/conftest.py 的 _sqlite_store() 里构造实现，本套用例即可复用
+SKIPPED [1] tests\contracts\test_state_store_contract.py:356: SQLite StateStore 尚未交付（C）；交付后在 tests/contracts/conftest.py 的 _sqlite_store() 里构造实现，本套用例即可复用
+SKIPPED [1] tests\contracts\test_state_store_contract.py:367: SQLite StateStore 尚未交付（C）；交付后在 tests/contracts/conftest.py 的 _sqlite_store() 里构造实现，本套用例即可复用
+SKIPPED [1] tests\contracts\test_state_store_contract.py:375: SQLite StateStore 尚未交付（C）；交付后在 tests/contracts/conftest.py 的 _sqlite_store() 里构造实现，本套用例即可复用
+SKIPPED [1] tests\contracts\test_state_store_contract.py:383: SQLite StateStore 尚未交付（C）；交付后在 tests/contracts/conftest.py 的 _sqlite_store() 里构造实现，本套用例即可复用
+SKIPPED [1] tests\contracts\test_state_store_contract.py:395: SQLite StateStore 尚未交付（C）；交付后在 tests/contracts/conftest.py 的 _sqlite_store() 里构造实现，本套用例即可复用
+SKIPPED [1] tests\contracts\test_state_store_contract.py:402: SQLite StateStore 尚未交付（C）；交付后在 tests/contracts/conftest.py 的 _sqlite_store() 里构造实现，本套用例即可复用
+SKIPPED [1] tests\contracts\test_state_store_contract.py:409: SQLite StateStore 尚未交付（C）；交付后在 tests/contracts/conftest.py 的 _sqlite_store() 里构造实现，本套用例即可复用
+SKIPPED [1] tests\contracts\test_state_store_contract.py:419: SQLite StateStore 尚未交付（C）；交付后在 tests/contracts/conftest.py 的 _sqlite_store() 里构造实现，本套用例即可复用
+SKIPPED [1] tests\contracts\test_state_store_contract.py:433: SQLite StateStore 尚未交付（C）；交付后在 tests/contracts/conftest.py 的 _sqlite_store() 里构造实现，本套用例即可复用
+SKIPPED [1] tests\contracts\test_state_store_contract.py:454: SQLite StateStore 尚未交付（C）；交付后在 tests/contracts/conftest.py 的 _sqlite_store() 里构造实现，本套用例即可复用
+SKIPPED [1] tests\contracts\test_state_store_contract.py:476: SQLite StateStore 尚未交付（C）；交付后在 tests/contracts/conftest.py 的 _sqlite_store() 里构造实现，本套用例即可复用
+SKIPPED [1] tests\contracts\test_state_store_contract.py:488: SQLite StateStore 尚未交付（C）；交付后在 tests/contracts/conftest.py 的 _sqlite_store() 里构造实现，本套用例即可复用
+SKIPPED [1] tests\contracts\test_state_store_contract.py:502: SQLite StateStore 尚未交付（C）；交付后在 tests/contracts/conftest.py 的 _sqlite_store() 里构造实现，本套用例即可复用
+SKIPPED [1] tests\contracts\test_state_store_contract.py:516: SQLite StateStore 尚未交付（C）；交付后在 tests/contracts/conftest.py 的 _sqlite_store() 里构造实现，本套用例即可复用
+SKIPPED [1] tests\contracts\test_state_store_contract.py:527: SQLite StateStore 尚未交付（C）；交付后在 tests/contracts/conftest.py 的 _sqlite_store() 里构造实现，本套用例即可复用
+SKIPPED [1] tests\contracts\test_state_store_contract.py:541: SQLite StateStore 尚未交付（C）；交付后在 tests/contracts/conftest.py 的 _sqlite_store() 里构造实现，本套用例即可复用
+SKIPPED [1] tests\contracts\test_state_store_contract.py:551: SQLite StateStore 尚未交付（C）；交付后在 tests/contracts/conftest.py 的 _sqlite_store() 里构造实现，本套用例即可复用
+SKIPPED [1] tests\contracts\test_state_store_contract.py:569: SQLite StateStore 尚未交付（C）；交付后在 tests/contracts/conftest.py 的 _sqlite_store() 里构造实现，本套用例即可复用
+SKIPPED [1] tests\contracts\test_state_store_contract.py:579: SQLite StateStore 尚未交付（C）；交付后在 tests/contracts/conftest.py 的 _sqlite_store() 里构造实现，本套用例即可复用
+SKIPPED [1] tests\contracts\test_state_store_contract.py:587: SQLite StateStore 尚未交付（C）；交付后在 tests/contracts/conftest.py 的 _sqlite_store() 里构造实现，本套用例即可复用
+SKIPPED [1] tests\contracts\test_state_store_contract.py:596: SQLite StateStore 尚未交付（C）；交付后在 tests/contracts/conftest.py 的 _sqlite_store() 里构造实现，本套用例即可复用
+SKIPPED [1] tests\contracts\test_state_store_contract.py:611: SQLite StateStore 尚未交付（C）；交付后在 tests/contracts/conftest.py 的 _sqlite_store() 里构造实现，本套用例即可复用
+SKIPPED [1] tests\contracts\test_state_store_contract.py:621: SQLite StateStore 尚未交付（C）；交付后在 tests/contracts/conftest.py 的 _sqlite_store() 里构造实现，本套用例即可复用
+SKIPPED [1] tests\contracts\test_state_store_contract.py:632: SQLite StateStore 尚未交付（C）；交付后在 tests/contracts/conftest.py 的 _sqlite_store() 里构造实现，本套用例即可复用
+SKIPPED [1] tests\contracts\test_state_store_contract.py:647: SQLite StateStore 尚未交付（C）；交付后在 tests/contracts/conftest.py 的 _sqlite_store() 里构造实现，本套用例即可复用
+SKIPPED [1] tests\contracts\test_state_store_contract.py:655: SQLite StateStore 尚未交付（C）；交付后在 tests/contracts/conftest.py 的 _sqlite_store() 里构造实现，本套用例即可复用
+SKIPPED [1] tests\contracts\test_state_store_contract.py:668: SQLite StateStore 尚未交付（C）；交付后在 tests/contracts/conftest.py 的 _sqlite_store() 里构造实现，本套用例即可复用
+SKIPPED [1] tests\contracts\test_state_store_contract.py:684: SQLite StateStore 尚未交付（C）；交付后在 tests/contracts/conftest.py 的 _sqlite_store() 里构造实现，本套用例即可复用
+SKIPPED [1] tests\contracts\test_state_store_contract.py:698: SQLite StateStore 尚未交付（C）；交付后在 tests/contracts/conftest.py 的 _sqlite_store() 里构造实现，本套用例即可复用
+SKIPPED [1] tests\contracts\test_state_store_contract.py:711: SQLite StateStore 尚未交付（C）；交付后在 tests/contracts/conftest.py 的 _sqlite_store() 里构造实现，本套用例即可复用
+SKIPPED [1] tests\contracts\test_state_store_contract.py:724: SQLite StateStore 尚未交付（C）；交付后在 tests/contracts/conftest.py 的 _sqlite_store() 里构造实现，本套用例即可复用
+SKIPPED [1] tests\contracts\test_state_store_contract.py:734: SQLite StateStore 尚未交付（C）；交付后在 tests/contracts/conftest.py 的 _sqlite_store() 里构造实现，本套用例即可复用
+SKIPPED [1] tests\contracts\test_state_store_contract.py:743: SQLite StateStore 尚未交付（C）；交付后在 tests/contracts/conftest.py 的 _sqlite_store() 里构造实现，本套用例即可复用
+SKIPPED [1] tests\contracts\test_state_store_contract.py:754: SQLite StateStore 尚未交付（C）；交付后在 tests/contracts/conftest.py 的 _sqlite_store() 里构造实现，本套用例即可复用
+SKIPPED [1] tests\contracts\test_state_store_contract.py:764: SQLite StateStore 尚未交付（C）；交付后在 tests/contracts/conftest.py 的 _sqlite_store() 里构造实现，本套用例即可复用
+SKIPPED [1] tests\contracts\test_state_store_contract.py:769: SQLite StateStore 尚未交付（C）；交付后在 tests/contracts/conftest.py 的 _sqlite_store() 里构造实现，本套用例即可复用
+SKIPPED [1] tests\test_tools.py:91: Symlink creation unavailable: [WinError 1314] 客户端没有所需的特权。: 'C:\\Users\\ZNNAXLRQ\\AppData\\Local\\Temp\\harness tools ps8nf1oo\\target.txt' -> 'C:\\Users\\ZNNAXLRQ\\AppData\\Local\\Temp\\harness tools ps8nf1oo\\link.txt'
+FAILED tests/test_web_api.py::test_subagent_result_landing_during_the_closing_join_is_merged
+1 failed, 233 passed, 60 skipped, 30 subtests passed in 23.61s
