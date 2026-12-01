@@ -655,17 +655,24 @@ async function initChat(runtimeInfo) {
         report(error);
       }
       turn.events = rows; session.updated_at = Date.now(); saveSessionHistory(sessions);
-      // The server accepted this round, so the explicit attachment snapshot and
-      // the draft are consumed together.  Approval resume reuses this snapshot.
-      input.value = '';
-      attachments = [];
-      renderAttachments();
+      // Only a completed round or an approval pause consumes the explicit
+      // attachment snapshot and the draft.  A failed terminal frame keeps both,
+      // with the attachments back in the ready state, so the user can correct
+      // and submit the same round again; the failed turn keeps its error/events.
+      if (result.success || waiting) {
+        input.value = '';
+        attachments = [];
+        renderAttachments();
+      } else {
+        attachments = attachments.map((item) => ({ ...item, status: 'ready' }));
+        renderAttachments();
+      }
       currentOperations = projectTurnOperations(owner, turn, { turnId: turn.id });
       renderOperations(currentOperations);
       eventNote(waiting ? '本轮已暂停，等待审批。' : '本轮事件已归入对应操作。');
       if (ownerId === currentSessionId) renderHistory();
       announced(result.success ? '已收到本轮答复和事件。'
-        : waiting ? '本轮已暂停，等待审批。' : '本轮失败，已显示服务端返回的事件。');
+        : waiting ? '本轮已暂停，等待审批。' : '本轮失败；草稿和附件已保留。');
     } catch (cause) {
       // A rejected or interrupted request keeps the draft and the unsent
       // attachments so the user can correct and send again.

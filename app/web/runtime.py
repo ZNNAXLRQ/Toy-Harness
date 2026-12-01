@@ -183,6 +183,27 @@ def attachment_view(attachments: list[dict]) -> list[dict]:
 
 
 
+def client_from_config(config):
+    """Build one SDK client from an already-resolved server-side config.
+
+    The Web layer keeps the endpoint and credential out of every request and
+    public projection.  This helper is also the seam tests replace to prove a
+    locked run connection without touching the network.
+    """
+    from openai import OpenAI
+
+    client = OpenAI(
+        api_key=config["api_key"],
+        base_url=normalize_base_url(config["base_url"], append_default=False),
+        timeout=60.0,
+        max_retries=0,
+    )
+    client._harness_model = config.get("model")
+    client._harness_api_key = config["api_key"]
+    client._harness_base_url = config["base_url"]
+    return client
+
+
 def create_web_client(env_file=None):
     """Build a per-turn Web client from the settings snapshot.
 
@@ -190,20 +211,10 @@ def create_web_client(env_file=None):
     settings page may therefore be applied on the next Web turn without
     changing the process-wide CLI/redaction configuration.
     """
-    from openai import OpenAI
     from app.web.provider_settings import effective_config
 
     config = effective_config(env_file or Path(__file__).resolve().parents[2] / ".env")
-    client = OpenAI(
-        api_key=config["api_key"],
-        base_url=normalize_base_url(config["base_url"], append_default=False),
-        timeout=60.0,
-        max_retries=0,
-    )
-    client._harness_model = config["model"]
-    client._harness_api_key = config["api_key"]
-    client._harness_base_url = config["base_url"]
-    return client
+    return client_from_config(config)
 
 
 # Compatibility seam for existing Web tests/integrations.  This is an alias to
@@ -224,6 +235,32 @@ class _ClosableProvider:
     def close(self):
         self._client.close()
         self._client = None
+
+
+@dataclass(frozen=True)
+class _ConnectionSnapshot:
+    """The server-side connection locked for one Web run.
+
+    The endpoint, credential and actual model are captured from the parent
+    client once, when the run starts.  The parent turn, its approval resume and
+    every subagent it delegates to reuse this snapshot, so editing the managed
+    settings mid-run cannot move a live turn to another endpoint, key or model.
+    The snapshot lives only in this process; it is never added to a public
+    model, event, run or session projection.
+    """
+
+    base_url: str
+    api_key: str
+    model: str
+
+    def private_values(self):
+        return tuple(value for value in (self.api_key, self.base_url) if value)
+
+    def build_client(self):
+        """Create an independent client for a subagent from the same values."""
+
+        return client_from_config({"api_key": self.api_key, "base_url": self.base_url,
+                                   "model": self.model})
 
 
 def public_text(text, private_values=()):
@@ -628,6 +665,27 @@ class Runtime:
             tools.private_values = private_values
             yield provider, private_values
 
+    def _open_connection(self, profile):
+        """Create the parent client and snapshot its effective connection once."""
+
+        try:
+            client = (create_client() if self.provider_env_file is None
+                      else create_client(self.provider_env_file))
+        except Exception:
+            raise ProviderUnavailable from None
+        return client, self._connection_snapshot(client, profile)
+
+    @staticmethod
+    def _connection_snapshot(client, profile):
+        """Lock the endpoint, credential and actual model of one run."""
+
+        base_url = (getattr(client, "_harness_base_url", None)
+                    or str(getattr(client, "base_url", "") or "")).rstrip("/")
+        api_key = (getattr(client, "_harness_api_key", None)
+                   or getattr(client, "api_key", None) or "")
+        model = profile["model"] or getattr(client, "_harness_model", None) or "deepseek-flash"
+        return _ConnectionSnapshot(base_url=base_url, api_key=api_key, model=model)
+
     def _build_provider(self, tools, profile=None):
         """Create the per-run provider without changing process-wide settings."""
 
@@ -641,21 +699,19 @@ class Runtime:
                 provider.model = profile["model"]
             except Exception:  # noqa: BLE001 - a read-only fake may refuse attributes
                 pass
-            return provider, (), None
-        try:
-            client = (create_client() if self.provider_env_file is None
-                      else create_client(self.provider_env_file))
-        except Exception:
-            raise ProviderUnavailable from None
-        private_values = tuple(value for value in (getattr(client, "_harness_api_key", None),
-                                                  getattr(client, "_harness_base_url", None)) if value)
+            return provider, (), None, None
+        client, connection = self._open_connection(profile)
+        private_values = connection.private_values()
         tools.private_values = private_values
-        model = profile["model"] or getattr(client, "_harness_model", None) or "deepseek-flash"
-        provider = OpenAIProvider(client, model)
-        return provider, private_values, client
+        return OpenAIProvider(client, connection.model), private_values, client, connection
 
-    def _build_subagent_provider(self, profile=None):
-        """Create an isolated provider for one subagent run (fresh script/connection)."""
+    def _build_subagent_provider(self, profile=None, connection=None):
+        """Create an isolated provider for one subagent run (fresh script/connection).
+
+        A delegated subagent reuses the parent run's locked connection snapshot
+        rather than reading the managed settings again: only a new Web turn
+        resolves a new endpoint, credential or model.
+        """
 
         profile = profile or self.profile_for(None)
         if self.offline:
@@ -666,14 +722,21 @@ class Runtime:
             except Exception:  # noqa: BLE001 - scripted providers may be read-only
                 pass
             return provider
+        if connection is None:
+            # No locked parent run (a standalone scheduler fallback): build the
+            # one client this provider owns and close it with the provider.
+            try:
+                client = (create_client() if self.provider_env_file is None
+                          else create_client(self.provider_env_file))
+            except Exception:
+                raise ProviderUnavailable from None
+            model = profile["model"] or getattr(client, "_harness_model", None) or "deepseek-flash"
+            return _ClosableProvider(OpenAIProvider(client, model), client)
         try:
-            client = (create_client() if self.provider_env_file is None
-                      else create_client(self.provider_env_file))
+            client = connection.build_client()
         except Exception:
             raise ProviderUnavailable from None
-        model = profile["model"] or getattr(client, "_harness_model", None) or "deepseek-flash"
-        provider = OpenAIProvider(client, model)
-        return _ClosableProvider(provider, client)
+        return _ClosableProvider(OpenAIProvider(client, connection.model), client)
 
     def profile_for(self, profile_id):
         path = self.provider_env_file or ENV_FILE
@@ -883,7 +946,7 @@ class Runtime:
                 active = self._runs.get(active_id)
                 if active is not None and active.status in {"running", "waiting_approval"}:
                     raise RunConflict("session already has an active turn")
-            provider, private_values, client = self._build_provider(tools, profile)
+            provider, private_values, client, connection = self._build_provider(tools, profile)
             engine = WebTurnEngine(
                 run_id=run_id,
                 session_id=session_id,
@@ -898,6 +961,9 @@ class Runtime:
             run = WebRun(run_id, session_id, prompt, tools, engine, provider, client,
                          private_values, "running", now, now, outcome=None, on_event=on_event,
                          permission=permission, profile=profile, attachments=snapshot)
+            # The parent client, its approval resume and every subagent it starts
+            # share this run's locked connection snapshot; editing the managed
+            # settings only affects the next Web turn.
             tools.delegator = lambda call_id, arguments: self.subagents.delegate(
                 session_id=run.session_id,
                 parent_run_id=run.id,
@@ -905,7 +971,7 @@ class Runtime:
                 arguments=arguments,
                 tools=tools,
                 on_event=lambda kind, payload: engine.emit(kind, **payload),
-                provider_factory=lambda: self._build_subagent_provider(profile),
+                provider_factory=lambda: self._build_subagent_provider(profile, connection),
             )
             self._runs[run_id] = run
             self._active[session_id] = run_id

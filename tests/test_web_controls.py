@@ -255,6 +255,95 @@ def test_fake_provider_accepts_any_offline_model_name_without_network(tmp_path, 
     assert providers[0].model == "fake-offline"
 
 
+# --- per-run connection lock -------------------------------------------
+
+def test_parent_resume_and_subagent_reuse_the_locked_connection(tmp_path, monkeypatch):
+    for name in ("PROVIDER", "MODEL", "BASE_URL", "OPENAI_API_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    env = tmp_path / ".env"
+    env.write_text('MODEL="locked-model"\nBASE_URL="https://old.invalid/v1"\n'
+                   'OPENAI_API_KEY="old-secret"\n', encoding="utf-8")
+    built = []  # each SDK client's resolved server-side config
+    calls = []  # (client index, request body)
+
+    def reply(content=None, tool_calls=None):
+        message = {"role": "assistant", "content": content}
+        if tool_calls:
+            message["tool_calls"] = tool_calls
+        return {"choices": [{"finish_reason": "tool_calls" if tool_calls else "stop",
+                             "message": message}],
+                "usage": {"total_tokens": 1}}
+
+    def tool(call_id, name, arguments):
+        return {"id": call_id, "type": "function",
+                "function": {"name": name, "arguments": json.dumps(arguments)}}
+
+    parent_script = [
+        reply(tool_calls=[tool("write-1", "write_file",
+                               {"file_path": "created.txt", "content": "x"})]),
+        reply(tool_calls=[tool("delegate-1", DELEGATE_TOOL,
+                               {"prompt": "check it", "tools": ["list_files"]})]),
+        reply(content="parent done"),
+    ]
+    subagent_script = [reply(content="sub done")]
+
+    def build_client(config):
+        index = len(built)
+        built.append(dict(config))
+        script = parent_script if index == 0 else subagent_script
+        seen = []
+
+        def complete(request):
+            calls.append((index, json.loads(request.content)))
+            seen.append(0)
+            return httpx.Response(200, json=script[min(len(seen) - 1, len(script) - 1)])
+
+        return OpenAI(api_key=config["api_key"], base_url=config["base_url"], max_retries=0,
+                      http_client=httpx.Client(transport=httpx.MockTransport(complete)))
+
+    monkeypatch.setattr(runtime, "client_from_config", build_client)
+    with client_for(tmp_path, offline=False, env_file=env) as client:
+        started = client.post("/api/runs", json={
+            "prompt": "start", "tools": ["read_file", "list_files", "write_file", DELEGATE_TOOL],
+            "session_id": "locked-connection", "permission": "read_only",
+        })
+        body = started.json()
+        assert started.status_code == 200 and body["run_status"] == "waiting_approval"
+        first_connection = built[0]
+
+        # The settings page applies to the next turn only: this run keeps the
+        # endpoint, credential and model it locked when it started.
+        env.write_text('MODEL="new-model"\nBASE_URL="https://new.invalid/v1"\n'
+                       'OPENAI_API_KEY="new-secret"\n', encoding="utf-8")
+
+        approval = body["pending_approval"]
+        assert client.post(f"/api/approvals/{approval['id']}",
+                           json={"decision": "approved"}).status_code == 200
+        resumed = client.post(f"/api/runs/{body['result']['run_id']}/resume",
+                              json={"approval_id": approval["id"]})
+        finished = resumed.json()
+        assert resumed.status_code == 200 and finished["result"]["success"] is True
+        assert finished["model"]["model"] == "locked-model"
+        assert finished["subagents"][0]["status"] == "success"
+
+        fresh = client.post("/api/runs", json={"prompt": "new turn"})
+        assert fresh.status_code == 200 and fresh.json()["model"]["model"] == "new-model"
+        public = json.dumps([body, finished, fresh.json()])
+
+    locked = {"api_key": "old-secret", "base_url": "https://old.invalid/v1",
+              "model": "locked-model"}
+    assert {key: first_connection[key] for key in locked} == locked
+    assert built[1] == locked, "the subagent must reuse the parent run's connection"
+    assert {key: built[2][key] for key in locked} == {
+        "api_key": "new-secret", "base_url": "https://new.invalid/v1", "model": "new-model"}
+    # Every request of the locked parent turn went through its original client,
+    # including the resume and the delegated subagent after the file changed.
+    assert sum(1 for index, _ in calls if index == 0) >= 3
+    assert sum(1 for index, _ in calls if index == 1) >= 1
+    assert "old-secret" not in public and "new-secret" not in public
+    assert "old.invalid" not in public and "new.invalid" not in public
+
+
 # --- attachments -------------------------------------------------------
 
 def test_text_attachment_is_sent_as_user_data_and_not_written(tmp_path):

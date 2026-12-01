@@ -93,7 +93,7 @@ async function evaluateIn(run, expression) {
   return result.value;
 }
 
-async function offlineServer(t) {
+async function offlineServer(t, { profiles = [] } = {}) {
   ensureProjectEnvironment();
   const reservation = createServer().listen(0, '127.0.0.1');
   await once(reservation, 'listening');
@@ -104,10 +104,20 @@ async function offlineServer(t) {
   const logPath = join(temp, 'server.log');
   await mkdir(workspace);
   await writeFile(join(workspace, 'hello.txt'), 'hello Web UI');
+  // Every test process gets its own managed model settings file.  The browser
+  // cases therefore never read or write the checkout's real .env, and a model
+  // profile created by a run is removed with this temporary directory.
+  const providerEnvFile = join(temp, 'provider.env');
+  const envLines = [`MODEL=${JSON.stringify('fake-default-model')}`];
+  if (profiles.length) {
+    envLines.push(`MODEL_PROFILES=${JSON.stringify(JSON.stringify(profiles))}`);
+  }
+  await writeFile(providerEnvFile, `${envLines.join('\n')}\n`, 'utf8');
   const { command, args: commandArgs } = pythonLauncher();
   const log = await open(logPath, 'w');
   const server = spawn(command, [...commandArgs, 'app.web', '--workspace', workspace,
-    '--offline', '--port', String(port)], { cwd: repo, stdio: ['ignore', log.fd, log.fd] });
+    '--offline', '--port', String(port), '--provider-env-file', providerEnvFile],
+  { cwd: repo, stdio: ['ignore', log.fd, log.fd] });
   let launchError;
   server.once('error', (error) => { launchError = error; });
   await log.close();
@@ -259,6 +269,16 @@ async function browser(t, executable) {
   const pending = new Map();
   const exceptions = [];
   const requests = [];
+  const listeners = new Map();
+  // Session-scoped CDP events (for example Fetch.requestPaused) are delivered
+  // through an explicit listener so a case can intercept one request without
+  // changing the application under test.
+  const on = (method, handler) => {
+    const handlers = listeners.get(method) ?? new Set();
+    handlers.add(handler);
+    listeners.set(method, handlers);
+    return () => handlers.delete(handler);
+  };
   // A crashed renderer or a closed DevTools socket would otherwise leave every
   // outstanding command pending forever and hang the whole acceptance run, so
   // pending commands are failed loudly instead of waiting on a dead session.
@@ -273,6 +293,9 @@ async function browser(t, executable) {
     const message = JSON.parse(data);
     if (message.method === 'Runtime.exceptionThrown') exceptions.push(message.params.exceptionDetails);
     if (message.method === 'Network.requestWillBeSent') requests.push(message.params.request);
+    for (const handler of listeners.get(message.method) ?? []) {
+      Promise.resolve().then(() => handler(message.params)).catch(() => undefined);
+    }
     if (!pending.has(message.id)) return;
     const [resolve, reject] = pending.get(message.id);
     pending.delete(message.id);
@@ -318,7 +341,7 @@ async function browser(t, executable) {
     await terminateProcessTree(process);
     await removeProfile(profile);
   };
-  return { tab, exceptions, requests };
+  return { tab, exceptions, requests, on };
 }
 
 test('browser executable resolution honors the explicit path and fails loudly when absent', async (t) => {
@@ -1576,6 +1599,7 @@ test('browser: shared rounded selects keep labels, change events, keyboard, disa
   await run('Emulation.clearDeviceMetricsOverride');
 
   assert.deepEqual(exceptions, []);
+});
 
 test('browser: composer attachments, model profiles, permissions and 320px toolbar', {
   timeout: 240_000,
@@ -1583,7 +1607,7 @@ test('browser: composer attachments, model profiles, permissions and 320px toolb
   assert.equal(typeof WebSocket, 'function', 'Browser acceptance requires Node.js 22+');
   const executable = browserExecutable();
   const { origin } = await offlineServer(t);
-  const { tab, exceptions } = await browser(t, executable);
+  const { tab, exceptions, requests, on } = await browser(t, executable);
   const run = await tab();
   const evaluate = (expression) => evaluateIn(run, expression);
   const text = (selector) => evaluate(`document.querySelector(${JSON.stringify(selector)})?.textContent ?? ''`);
@@ -1654,14 +1678,64 @@ test('browser: composer attachments, model profiles, permissions and 320px toolb
   assert.equal(await chipCount(), 0);
 
   await addFile('note.py', "print('from attachment')\n");
-  await evaluate(`document.querySelector('#message').value = 'use the attachment';
+
+  // A valid failure terminal frame: intercept only this round's stream request
+  // and fulfill it with the same SSE shape a failed Web run returns.  A failed
+  // round stays visible while the draft and the explicit attachment snapshot
+  // stay available for the next explicit submit.
+  const failedFrame = {
+    type: 'result',
+    result: { run_id: 'failed-run', success: false, response: '', tokens: 1,
+      tool_calls: 0, iterations: 1, error: 'run_failed' },
+    events: [{ seq: 1, run_id: 'failed-run', kind: 'user_query' },
+      { seq: 2, run_id: 'failed-run', kind: 'agent_end', success: false }],
+    session_id: 'failed-session', run_status: 'failed', status: 'failed',
+    model: { profile_id: 'default', label: '默认模型配置', model: 'fake-default-model' },
+    permission: 'read_only',
+    attachments: [{ name: 'note.py', media_type: 'text/x-python', size: 24 }],
+  };
+  const failureBody = Buffer.from(`data: ${JSON.stringify(failedFrame)}\n\n`).toString('base64');
+  const stopFailing = on('Fetch.requestPaused', (params) => run('Fetch.fulfillRequest', {
+    requestId: params.requestId, responseCode: 200,
+    responseHeaders: [{ name: 'Content-Type', value: 'text/event-stream' }], body: failureBody,
+  }));
+  await run('Fetch.enable', { patterns: [{ urlPattern: '*/api/runs/stream*', requestStage: 'Request' }] });
+  await evaluate(`document.querySelector('#message').value = 'keep the draft';
     document.querySelector('#composer').requestSubmit()`);
+  await until(() => text('#chat-stream').then((value) => value.includes('Agent 未能完成本轮。')), 'failed turn');
+  await settled();
+  assert.equal(await evaluate('document.querySelector("#message").value'), 'keep the draft',
+    'a failed round keeps the editable draft');
+  assert.equal(await chipCount(), 1, 'a failed round keeps its attachment');
+  assert.match(await text('#attachment-list'), /note\.py/);
+  assert.match(await text('#attachment-list'), /待发送/);
+  const failedRound = await evaluate(`(() => {
+    const store = JSON.parse(sessionStorage.getItem('toy-harness.web.sessions.v3') ?? '{}');
+    const turn = (store.web ?? []).flatMap((session) => session.turns ?? [])
+      .find((item) => item.prompt === 'keep the draft') ?? null;
+    return turn && { status: turn.status, events: turn.events?.length ?? 0, error: turn.response };
+  })()`);
+  assert.deepEqual(failedRound,
+    { status: 'failed', events: 2, error: 'Agent 未能完成本轮。' });
+  await run('Fetch.disable');
+  stopFailing();
+
+  // The same explicit attachment snapshot is submitted again after the failure,
+  // and only a successful round consumes the draft and the attachment.
+  await evaluate('document.querySelector(\"#composer\").requestSubmit()');
   await settled();
   await until(() => text('#chat-stream').then((value) => value.includes('附件：note.py')), 'attachment in turn');
   await until(() => text('#chat-stream').then((value) => value.includes('Offline demonstration finished')), 'attachment round answer');
   assert.equal(await chipCount(), 0);
-});
-
+  assert.equal(await evaluate('document.querySelector("#message").value'), '');
+  const retried = requests.filter((request) => request.url.endsWith('/api/runs/stream') &&
+    request.method === 'POST')
+    .map((request) => JSON.parse(request.postData ?? '{}'))
+    .filter((body) => body.prompt === 'keep the draft');
+  assert.equal(retried.length, 2, 'the failed round and the retry are two explicit submissions');
+  assert.deepEqual(retried[1].attachments,
+    [{ name: 'note.py', media_type: 'text/x-python', content: "print('from attachment')\n" }]);
+  assert.deepEqual(exceptions, []);
 });
 
 
@@ -1670,7 +1744,12 @@ test('browser: model profile add/edit/select and permission choice with narrow t
 }, async (t) => {
   assert.equal(typeof WebSocket, 'function', 'Browser acceptance requires Node.js 22+');
   const executable = browserExecutable();
-  const { origin } = await offlineServer(t);
+  // The temporary managed settings file is seeded with a pre-existing user
+  // profile whose label starts with the name this case creates: a run must never
+  // delete (or edit) a profile it did not create itself.
+  const seeded = { id: 'p-browserfake0', label: 'Browser Fake existing',
+    model: 'fake-existing-model', provider: 'openai-compatible' };
+  const { origin } = await offlineServer(t, { profiles: [seeded] });
   const { tab, exceptions } = await browser(t, executable);
   const run = await tab();
   const evaluate = (expression) => evaluateIn(run, expression);
@@ -1684,25 +1763,13 @@ test('browser: model profile add/edit/select and permission choice with narrow t
     assert.ok(!exceptionDetails, exceptionDetails?.exception?.description);
     return result.value;
   };
+  const serverProfiles = () => evaluateAsync(`(async () => (await (await fetch('/api/model-profiles')).json()).profiles)()`);
 
   await navigate('/html/settings.html?mode=web', 'settings');
-  await until(() => evaluate('document.querySelectorAll("#profile-list .profile-item").length >= 1'), 'default profile');
-  // A previous acceptance run may have persisted a profile in this checkout's
-  // managed .env; remove its own leftovers so the add/edit assertions are
-  // deterministic and the test leaves no server-managed residue behind.
-  const removed = await evaluateAsync(`(async () => {
-    const data = await (await fetch('/api/model-profiles')).json();
-    const stale = data.profiles.filter((profile) => !profile.default && profile.label.startsWith('Browser Fake'));
-    for (const profile of stale) {
-      await fetch('/api/model-profiles/' + encodeURIComponent(profile.id), { method: 'DELETE' });
-    }
-    return stale.length;
-  })()`);
-  if (removed) {
-    await run('Page.reload');
-    await ready('settings');
-    await until(() => evaluate('document.querySelectorAll("#profile-list .profile-item").length >= 1'), 'profiles after cleanup');
-  }
+  await until(() => evaluate('document.querySelectorAll("#profile-list .profile-item").length >= 2'), 'default and seeded profiles');
+  const before = await serverProfiles();
+  assert.ok(before.some((profile) => profile.id === seeded.id &&
+    profile.model === 'fake-existing-model'), JSON.stringify(before));
   assert.match(await text('#profile-list'), /默认/);
   const profileFields = await evaluate(`(() => {
     const form = document.querySelector('#profile-form');
@@ -1715,12 +1782,14 @@ test('browser: model profile add/edit/select and permission choice with narrow t
   await evaluate(`document.querySelector('#profile-label').value = 'Browser Fake';
     document.querySelector('#profile-model').value = 'fake-browser-model';
     document.querySelector('#profile-form').requestSubmit()`);
-  await until(() => evaluate('document.querySelectorAll("#profile-list .profile-item").length >= 2'), 'added profile');
+  await until(() => evaluate('document.querySelectorAll("#profile-list .profile-item").length >= 3'), 'added profile');
   await until(() => text('#profile-list').then((value) => value.includes('fake-browser-model')), 'new model text');
-  assert.match(await text('#profile-list'), /Browser Fake/);
+  assert.match(await text('#profile-list'), /Browser Fake existing/);
+  const created = (await serverProfiles()).find((profile) => !profile.default &&
+    profile.label === 'Browser Fake' && profile.model === 'fake-browser-model');
+  assert.ok(created?.id?.startsWith('p-'), JSON.stringify(created));
   await evaluate(`(() => {
-    const row = [...document.querySelectorAll('#profile-list .profile-item')]
-      .find((item) => item.textContent.includes('Browser Fake'));
+    const row = document.querySelector('#profile-list [data-profile-id="${created.id}"]');
     row.querySelector('[data-action="edit"]').click();
   })()`);
   await until(() => evaluate('!document.querySelector("#profile-form").hidden'), 'edit form');
@@ -1728,13 +1797,16 @@ test('browser: model profile add/edit/select and permission choice with narrow t
   await evaluate(`document.querySelector('#profile-model').value = 'fake-edited-model';
     document.querySelector('#profile-form').requestSubmit()`);
   await until(() => text('#profile-list').then((value) => value.includes('fake-edited-model')), 'edited profile');
+  const afterEdit = await serverProfiles();
+  assert.ok(afterEdit.some((profile) => profile.id === seeded.id &&
+    profile.model === 'fake-existing-model'), 'the seeded profile is untouched');
   // PROFILE_TEST_CONTINUES
   await navigate('/html/index.html?mode=web#new-session', 'chat');
-  await until(() => evaluate('[...document.querySelectorAll("#model-select option")].some((option) => option.textContent.includes("Browser Fake"))'), 'profile option');
+  await until(() => evaluate(`[...document.querySelectorAll("#model-select option")]
+    .some((option) => option.value === ${JSON.stringify(created.id)})`), 'profile option');
   await evaluate(`(() => {
     const select = document.querySelector('#model-select');
-    const option = [...select.options].find((item) => item.textContent.includes('Browser Fake'));
-    select.value = option.value;
+    select.value = ${JSON.stringify(created.id)};
     select.dispatchEvent(new Event('change', { bubbles: true }));
   })()`);
   assert.match(await text('#chat-model'), /Browser Fake/);
@@ -1789,15 +1861,20 @@ test('browser: model profile add/edit/select and permission choice with narrow t
   assert.equal(narrow.sendVisible, true);
   await run('Emulation.clearDeviceMetricsOverride');
 
-  // Leave no server-managed profile behind for the next acceptance run.
-  await navigate('/html/settings.html?mode=web', 'settings');
-  await until(() => evaluate('[...document.querySelectorAll("#profile-list .profile-item")].some((item) => item.textContent.includes("Browser Fake"))'), 'cleanup row');
-  await evaluate(`(() => {
-    const row = [...document.querySelectorAll('#profile-list .profile-item')]
-      .find((item) => item.textContent.includes('Browser Fake'));
-    row.querySelector('[data-action="delete"]').click();
+  // Remove only the stable profile id this case created.  The pre-existing
+  // seeded profile with a matching label prefix must still be there.
+  const remaining = await evaluateAsync(`(async () => {
+    const createdId = ${JSON.stringify(created.id)};
+    const response = await fetch('/api/model-profiles/' + encodeURIComponent(createdId),
+      { method: 'DELETE' });
+    const data = await (await fetch('/api/model-profiles')).json();
+    return { status: response.status, profiles: data.profiles };
   })()`);
-  await until(() => text('#profile-list').then((value) => !value.includes('Browser Fake')), 'profile removed');
+  assert.equal(remaining.status, 200);
+  assert.ok(!remaining.profiles.some((profile) => profile.id === created.id),
+    'the profile created by this run is removed');
+  assert.ok(remaining.profiles.some((profile) => profile.id === seeded.id &&
+    profile.model === 'fake-existing-model'), 'the pre-existing user profile survives');
 
   assert.deepEqual(exceptions, []);
 });
