@@ -1453,10 +1453,16 @@ test('browser: shared rounded selects keep labels, change events, keyboard, disa
   assert.equal(await dynamicValue(), 'alpha', 'Escape cancels letter typeahead');
   assert.equal(await dynamicChanges(), 0);
 
-  // Let the 500ms typeahead buffer expire so the next letter starts a new query.
-  await sleep(650);
+  // Closing the menu ends the typeahead session: an immediately reopened menu
+  // must search the fresh letter on its own instead of joining it to the
+  // canceled query, which would match nothing and leave the old value.
   await typeKey('b', 66);
   await until(() => expanded('#rounded-dynamic'), 'letter reopens the shared listbox');
+  assert.equal(await evaluate(`(() => {
+    const select = document.querySelector('#rounded-dynamic');
+    const active = document.getElementById(select.getAttribute('aria-activedescendant'));
+    return active?.textContent.trim() ?? null;
+  })()`), 'Beta', 'a fresh letter after Escape highlights Beta');
   await pressKey('Enter', 'Enter', 13);
   assert.equal(await dynamicValue(), 'beta');
   assert.equal(await dynamicChanges(), 1, 'Enter commits typeahead exactly once');

@@ -78,6 +78,13 @@ function close(instance, { focus = false } = {}) {
   instance.select.setAttribute('aria-expanded', 'false');
   instance.select.removeAttribute('aria-activedescendant');
   instance.open = false;
+  // A closed menu ends the current typeahead session.  Without this reset an
+  // Escape (or Tab, outside click, another select, or a commit) would leave the
+  // canceled letters buffered, so an immediately reopened menu would join a new
+  // letter to the old query instead of searching it.  Multiple letters typed
+  // while the menu stays open still accumulate.
+  instance.typed = '';
+  instance.typedAt = 0;
   if (activeInstance === instance) activeInstance = null;
   if (focus) instance.select.focus({ preventScroll: true });
 }
