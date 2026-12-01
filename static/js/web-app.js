@@ -464,19 +464,18 @@ function initTasks() {
   const search = $('operation-search');
   const scopeFilter = $('operation-scope');
   const statusFilter = $('operation-status');
-  const approvalFilter = $('operation-approval');
   const notice = $('operation-notice');
   // A queue link owns the initial view: stale filters must not hide its target.
   if (focusRequested) {
-    search.value = ''; scopeFilter.value = 'all'; statusFilter.value = ''; approvalFilter.value = '';
+    search.value = ''; scopeFilter.value = 'all'; statusFilter.value = '';
   }
-  const allRows = projectHistoryOperations(sessions).filter((row) => row.kind !== 'approval');
+  // Only ordinary operations belong here.  A call with a real approval id is
+  // routed to the approval queue by operationLink, so rendering it here too
+  // would show the same call in both queues.
+  const allRows = projectHistoryOperations(sessions).filter((row) => operationRoute(row) === 'operation');
   const statuses = [...new Set(allRows.map((row) => row.status).filter(Boolean))];
   statusFilter.replaceChildren(el('option', { value: '' }, '全部状态'),
     ...statuses.map((status) => el('option', { value: status }, operationStatusLabels[status] ?? status)));
-  approvalFilter.replaceChildren(el('option', { value: '' }, '全部审批'), el('option', { value: 'none' }, '无审批'),
-    ...['pending', 'approved', 'denied', 'expired', 'cancelled']
-      .map((status) => el('option', { value: status }, approvalLabels[status] ?? status)));
   const resolved = focusRequested ? resolveOperationTarget(allRows,
     { session_id: requestedSession, operation_id: requestedOperation, approval_id: requestedApproval, turn_id: requestedTurn }) : null;
   // An explicit operation/approval id must resolve to itself.  Falling back to
@@ -511,12 +510,14 @@ function initTasks() {
     return allRows.filter((row) => {
       if (scopeFilter.value === 'current' && row.session_id !== currentSessionId) return false;
       if (statusFilter.value && row.status !== statusFilter.value) return false;
-      if (approvalFilter.value === 'none' && row.approval_status) return false;
-      if (approvalFilter.value && approvalFilter.value !== 'none' && row.approval_status !== approvalFilter.value) return false;
-      return !term || `${row.id} ${row.label} ${row.kind} ${row.status} ${row.session_id} ${row.session_title ?? ''} ` +
+      if (!term) return true;
+      // Concatenate every searchable field first: including a per-field
+      // `includes` call inside the template would turn the predicate into a
+      // non-empty string and keep every row for any keyword.
+      const text = `${row.id} ${row.label} ${row.kind} ${row.status} ${row.session_id} ${row.session_title ?? ''} ` +
         `${row.turn_prompt ?? ''} ${row.turn_id ?? ''} ${row.progress ?? ''} ` +
-        `${(row.tool_calls ?? []).map(({ tool_name, name }) => tool_name ?? name).join(' ')}`
-        .toLowerCase().includes(term);
+        `${(row.tool_calls ?? []).map(({ tool_name, name }) => tool_name ?? name).join(' ')}`;
+      return text.toLowerCase().includes(term);
     });
   };
   const render = () => {
@@ -579,7 +580,6 @@ function initTasks() {
   search.oninput = render;
   scopeFilter.onchange = render;
   statusFilter.onchange = render;
-  approvalFilter.oninput = render;
   render();
 }
 

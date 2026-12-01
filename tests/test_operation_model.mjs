@@ -275,6 +275,18 @@ test('projects a persisted turn once and keeps session, turn and call targeting 
   assert.equal(resolveOperationTarget(rows, { session_id: 's-1', operation_id: 'call-1' }), call);
   assert.equal(resolveOperationTarget(rows, { session_id: 's-1', approval_id: 'approval-1' }), call);
   assert.equal(resolveOperationTarget(rows, { session_id: 's-2', operation_id: 'call-1' }), null);
+  // One classification keeps the two queues disjoint: a call with a real
+  // approval id is approval-only, so the ordinary queue filter drops it and a
+  // plain call is the only row left there.
+  assert.equal(operationRoute(call), 'approval');
+  const plainTurn = { id: 't-2', prompt: 'read only', status: 'completed', created_at: 20, events: [
+    { run_id: 'run-2', seq: 1, kind: 'tool_start', call_id: 'call-2', name: 'list_files', timestamp: 21 },
+    { run_id: 'run-2', seq: 2, kind: 'tool_end', call_id: 'call-2', status: 'success', timestamp: 22 },
+  ] };
+  const plain = projectTurnOperations({ id: 's-1', turns: [plainTurn] }, plainTurn)
+    .find(({ id }) => id === 'call-2');
+  assert.equal(operationRoute(plain), 'operation');
+  assert.deepEqual([call, plain].filter((row) => operationRoute(row) === 'operation').map(({ id }) => id), ['call-2']);
 });
 
 test('legacy browser turns keep deterministic ids and accept missing run ids', () => {

@@ -755,15 +755,27 @@ test('browser: refresh restores the latest round and queue deep links target ope
   assert.match(await text('#chat-stream'), /second approval round/);
   assert.match(await text('#chat-stream'), /first ordinary round/);
   assert.equal(await evaluate('document.querySelectorAll("#chat-stream [data-turn-history] [data-turn-id]").length'), 2);
+  // The live round's own link is the approval-queue entry for the real server
+  // approval; the ordinary queue must not expose a second copy of this call.
+  await until(() => evaluate(`document.querySelector('#operation-stream a.operation-link[href*="approvals.html"]') !== null`),
+    'live pending approval link');
+  const pending = await evaluate(`(() => {
+    const link = document.querySelector('#operation-stream a.operation-link[href*="approvals.html"]');
+    const row = link?.closest('[data-operation-id]');
+    return row && { id: row.dataset.operationId, approval: row.dataset.approvalId,
+      href: link.getAttribute('href') };
+  })()`);
+  assert.ok(pending?.approval, 'the live round carries the real approval id');
+  assert.match(pending.href, /approvals\.html/);
+  assert.match(pending.href, new RegExp(`approval=${encodeURIComponent(pending.approval)}`));
   assert.deepEqual(await evaluate(`[...document.querySelectorAll('#operation-history [data-operation-id]')]
     .map((node) => [node.dataset.turnId, node.dataset.operationId])`),
   archived.map(({ turn, operation }) => [turn, operation]), 'refresh rebuilds the same archived history section');
   const turnIds = await evaluate(`JSON.parse(sessionStorage.getItem('toy-harness.web.sessions.v3'))
     .web.find((session) => session.id === ${JSON.stringify(sessionId)}).turns.map((turn) => turn.id)`);
   assert.equal(turnIds.length, 2);
-  // The operation queue shows both rounds from this session, folds the approval
-  // into its call row, and routes the pending entry to the approval queue by its
-  // real approval id.
+  // The ordinary queue keeps both rounds but never repeats a call that carries
+  // a real approval id; those calls route to the approval queue instead.
   await navigate(`/html/tasks.html?mode=web&session=${encodeURIComponent(sessionId)}`, 'tasks');
   await until(() => evaluate('document.querySelectorAll("#operation-list [data-operation-id]").length > 0'), 'operation rows');
   assert.equal(await evaluate(`[...document.querySelectorAll('#operation-list [data-operation-id]')]
@@ -772,15 +784,11 @@ test('browser: refresh restores the latest round and queue deep links target ope
     .map((row) => row.dataset.turnId))].sort()`), turnIds.slice().sort(),
   'each row belongs to exactly one persisted turn and both turns are represented');
   assert.equal(await evaluate(`[...document.querySelectorAll('#operation-list [data-operation-id]')]
-    .filter((row) => row.dataset.status === 'approval').length`), 0);
-  const pending = await evaluate(`(() => {
-    const row = document.querySelector('#operation-list [data-requires-approval="true"]');
-    return row && { id: row.dataset.operationId, approval: row.dataset.approvalId,
-      href: row.querySelector('a.operation-link')?.getAttribute('href') ?? '' };
-  })()`);
-  assert.ok(pending?.approval, 'pending row carries the real approval id');
-  assert.match(pending.href, /approvals\.html/);
-  assert.match(pending.href, new RegExp(`approval=${encodeURIComponent(pending.approval)}`));
+    .filter((row) => row.dataset.approvalId !== '').length`), 0,
+  'approval calls are not repeated in the ordinary queue');
+  assert.equal(await evaluate(`[...document.querySelectorAll('#operation-list [data-operation-id]')]
+    .filter((row) => row.dataset.requiresApproval !== 'false').length`), 0,
+  'every ordinary row is a plain operation');
 
   const ordinary = await evaluate(`(() => {
     const row = [...document.querySelectorAll('#operation-list [data-operation-id]')]
@@ -789,9 +797,20 @@ test('browser: refresh restores the latest round and queue deep links target ope
   })()`);
   assert.ok(ordinary?.id, 'ordinary operation row');
   assert.match(ordinary.href, /tasks\.html/);
-  // Leave a stale filter behind; the deep link must reset it before focusing.
+  // Keyword search is exclusive: the old substring bug kept every row.
   await evaluate('document.querySelector("#operation-search").value = "will never match"; ' +
     'document.querySelector("#operation-search").dispatchEvent(new Event("input"))');
+  await until(() => evaluate('document.querySelectorAll("#operation-list [data-operation-id]").length === 0'),
+    'non-matching keyword hides every row');
+  // A round-unique keyword narrows the queue to that round only.
+  await evaluate('document.querySelector("#operation-search").value = "first ordinary round"; ' +
+    'document.querySelector("#operation-search").dispatchEvent(new Event("input"))');
+  await until(() => evaluate('document.querySelectorAll("#operation-list [data-operation-id]").length > 0'),
+    'matching keyword restores rows');
+  assert.equal(await evaluate(`[...document.querySelectorAll('#operation-list [data-operation-id]')]
+    .every((row) => row.dataset.turnId === ${JSON.stringify(firstTurnId)})`), true,
+  'a round-unique keyword keeps only the matching round');
+  // Leave the stale keyword behind; the deep link must reset it before focusing.
   await navigate(ordinary.href.replace(/^.*\/html\//, '/html/'), 'tasks');
   await until(() => evaluate(`document.activeElement?.dataset.operationId === ${JSON.stringify(ordinary.id)}`), 'ordinary operation focused');
   assert.equal(await evaluate('document.querySelector("#operation-search").value'), '');
@@ -808,10 +827,20 @@ test('browser: refresh restores the latest round and queue deep links target ope
   assert.equal(await evaluate("new URLSearchParams(location.search).get('turn')"), firstTurnId);
   assert.match(await text('#operation-notice'), new RegExp(firstTurnId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
 
-  // The pending row's link lands on the exact server approval and focuses it.
-  await navigate(`/html/tasks.html?mode=web&session=${encodeURIComponent(sessionId)}`, 'tasks');
-  await until(() => evaluate("document.querySelector('#operation-list [data-requires-approval=true] a.operation-link') !== null"), 'pending link');
-  await evaluate("document.querySelector('#operation-list [data-requires-approval=true] a.operation-link').click()");
+  // The live round's approval link lands on the exact server approval and
+  // focuses it; the ordinary queue never offers this call at all.
+  await navigate(`/html/index.html?mode=web&session=${encodeURIComponent(sessionId)}`, 'chat');
+  await until(() => evaluate(`document.querySelector('#operation-stream a.operation-link[href*="approvals.html"]') !== null`),
+    'live approval link');
+  const liveLink = await evaluate(`(() => {
+    const link = document.querySelector('#operation-stream a.operation-link[href*="approvals.html"]');
+    const row = link.closest('[data-operation-id]');
+    return { id: row.dataset.operationId, approval: row.dataset.approvalId, href: link.getAttribute('href') };
+  })()`);
+  assert.equal(liveLink.id, pending.id);
+  assert.equal(liveLink.approval, pending.approval);
+  assert.match(liveLink.href, /approvals\.html/);
+  await evaluate(`document.querySelector('#operation-stream a.operation-link[href*="approvals.html"]').click()`);
   await ready('approvals');
   await until(() => evaluate(`document.activeElement?.dataset.approvalId === ${JSON.stringify(pending.approval)}`), 'approval focused');
   assert.match(await evaluate('location.search'), new RegExp(`approval=${encodeURIComponent(pending.approval)}`));
