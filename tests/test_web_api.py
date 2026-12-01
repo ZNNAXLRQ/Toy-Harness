@@ -432,6 +432,7 @@ def test_approval_suspends_then_approved_resume_executes_once(tmp_path, monkeypa
         assert body["result"]["success"] is False and body["result"]["error"] == "approval_required"
         assert body["run_status"] == "waiting_approval" and body["session_id"] == "session-a"
         assert body["result"]["run_id"] and approval["status"] == "pending"
+        assert body["result"]["tool_calls"] == 0
         assert approval["tool_name"] == "write_file" and approval["session_id"] == "session-a"
         assert [event["kind"] for event in body["events"]] == ["user_query", "model_response", "approval_required"]
         assert not (tmp_path / "created.txt").exists() and executions == []
@@ -458,6 +459,7 @@ def test_approval_suspends_then_approved_resume_executes_once(tmp_path, monkeypa
         completed = next(response for response in responses if response.status_code == 200).json()
         assert completed["run_status"] == "completed" and completed["result"]["success"] is True
         assert completed["result"]["response"] == "continued"
+        assert completed["result"]["tool_calls"] == 1
         assert executions == [("created.txt", "approved")]
         assert (tmp_path / "created.txt").read_text(encoding="utf-8") == "approved"
         kinds = [event["kind"] for event in completed["events"]]
@@ -470,6 +472,106 @@ def test_approval_suspends_then_approved_resume_executes_once(tmp_path, monkeypa
         assert len(audits) == 1 and audits[0]["action"] == "approval_decided"
         assert audits[0]["actor"] == "reviewer" and approval["id"] in audits[0]["detail"]
         assert audits[0]["detail"].count("approval_decided") == 0
+
+
+def two_write_provider():
+    return FakeProvider([
+        ModelResponse(
+            tool_calls=[
+                tool_call("write_file", {"file_path": "first.txt", "content": "one"}, "write-1"),
+                tool_call("write_file", {"file_path": "second.txt", "content": "two"}, "write-2"),
+            ],
+            finish_reason="tool_calls",
+        ),
+        ModelResponse(content="both written"),
+    ])
+
+
+def test_two_approvals_in_one_turn_resume_independently(tmp_path, monkeypatch):
+    executions = tracked_writes(monkeypatch)
+    provider = two_write_provider()
+    with client_for(tmp_path, lambda: provider) as client:
+        body = client.post("/api/runs", json={
+            "prompt": "write two files", "tools": ["write_file"], "session_id": "two-approval",
+        }).json()
+        run_id = body["result"]["run_id"]
+        first = body["pending_approval"]
+        assert body["run_status"] == "waiting_approval"
+        assert body["result"]["tool_calls"] == 0 and first["call_id"] == "write-1"
+        assert executions == [] and not (tmp_path / "first.txt").exists()
+        assert not (tmp_path / "second.txt").exists()
+
+        assert client.post(f"/api/approvals/{first['id']}",
+                           json={"decision": "approved"}).status_code == 200
+        first_resume = client.post(f"/api/runs/{run_id}/resume", json={"approval_id": first["id"]})
+        assert first_resume.status_code == 200
+        suspended = first_resume.json()
+        second = suspended["pending_approval"]
+        # The second sensitive call suspends the same run in the same turn.
+        assert suspended["run_status"] == "waiting_approval"
+        assert suspended["result"]["run_id"] == run_id
+        assert suspended["result"]["tool_calls"] == 1
+        assert second["run_id"] == run_id and second["id"] != first["id"]
+        assert second["call_id"] == "write-2"
+        assert executions == [("first.txt", "one")]
+        assert not (tmp_path / "second.txt").exists()
+
+        # Neither the consumed nor the still-undecided approval can continue the turn.
+        assert client.post(f"/api/runs/{run_id}/resume",
+                           json={"approval_id": first["id"]}).status_code == 409
+        assert client.post(f"/api/runs/{run_id}/resume",
+                           json={"approval_id": second["id"]}).status_code == 409
+        assert executions == [("first.txt", "one")]
+
+        assert client.post(f"/api/approvals/{second['id']}",
+                           json={"decision": "approved"}).status_code == 200
+        completed = client.post(f"/api/runs/{run_id}/resume", json={"approval_id": second["id"]})
+        assert completed.status_code == 200
+        payload = completed.json()
+        assert payload["run_status"] == "completed" and payload["status"] == "completed"
+        assert payload["result"]["success"] is True
+        assert payload["result"]["tool_calls"] == 2
+        assert payload["result"]["response"] == "both written"
+        assert executions == [("first.txt", "one"), ("second.txt", "two")]
+        assert sorted(path.name for path in tmp_path.iterdir()) == ["first.txt", "second.txt"]
+        assert (tmp_path / "first.txt").read_text(encoding="utf-8") == "one"
+        assert (tmp_path / "second.txt").read_text(encoding="utf-8") == "two"
+
+        assert client.post(f"/api/runs/{run_id}/resume", json={}).status_code == 409
+        audits = client.get("/api/audit?session_id=two-approval").json()["audits"]
+        assert [row["action"] for row in audits] == ["approval_decided", "approval_decided"]
+        assert len(provider.requests) == 2
+
+
+def test_session_resume_continues_the_second_approval_in_the_same_turn(tmp_path, monkeypatch):
+    executions = tracked_writes(monkeypatch)
+    provider = two_write_provider()
+    with client_for(tmp_path, lambda: provider) as client:
+        body = client.post("/api/runs", json={
+            "prompt": "write two files", "tools": ["write_file"], "session_id": "two-step",
+        }).json()
+        first = body["pending_approval"]
+        assert client.post(f"/api/sessions/two-step/approvals/{first['id']}",
+                           json={"decision": "approved"}).status_code == 200
+        first_resume = client.post(f"/api/runs/{body['result']['run_id']}/resume",
+                                   json={"approval_id": first["id"]})
+        assert first_resume.status_code == 200
+        assert first_resume.json()["run_status"] == "waiting_approval"
+
+        pending = client.get("/api/sessions/two-step/approvals?pending=1").json()["approvals"]
+        assert [row["id"] for row in pending] == [first_resume.json()["pending_approval"]["id"]]
+        second = pending[0]
+        assert second["id"] != first["id"] and second["call_id"] == "write-2"
+
+        assert client.post(f"/api/sessions/two-step/approvals/{second['id']}",
+                           json={"decision": "approved"}).status_code == 200
+        resumed = client.post("/api/sessions/two-step/resume", json={"approval_id": second["id"]})
+        assert resumed.status_code == 200
+        payload = resumed.json()
+        assert payload["run_status"] == "completed" and payload["result"]["success"] is True
+        assert payload["result"]["tool_calls"] == 2
+        assert executions == [("first.txt", "one"), ("second.txt", "two")]
+        assert client.post("/api/sessions/two-step/resume", json={}).status_code == 409
 
 
 def test_denied_approval_does_not_execute_or_request_the_model_again(tmp_path, monkeypatch):
@@ -588,6 +690,7 @@ def test_stream_suspends_and_resumes_the_same_turn(tmp_path, monkeypatch):
         assert frames[-1]["type"] == "result"
         assert frames[-1]["run_status"] == "waiting_approval"
         assert frames[-1]["result"]["error"] == "approval_required"
+        assert frames[-1]["result"]["tool_calls"] == 0
         assert any(frame.get("event", {}).get("kind") == "approval_required" for frame in frames)
         assert not (tmp_path / "stream.txt").exists()
 
@@ -601,6 +704,7 @@ def test_stream_suspends_and_resumes_the_same_turn(tmp_path, monkeypatch):
         assert frames[-1]["type"] == "result"
         assert frames[-1]["result"]["success"] is True
         assert frames[-1]["result"]["response"] == "stream completed"
+        assert frames[-1]["result"]["tool_calls"] == 1
         assert [event["kind"] for event in frames[-1]["events"]].count("tool_start") == 1
         assert executions == [("stream.txt", "approved")]
         assert (tmp_path / "stream.txt").read_text(encoding="utf-8") == "approved"

@@ -14,7 +14,9 @@ outlive one HTTP request, so this engine exposes two entry points:
     most once, then continue the *same* message history and the same model turn.
 
 Consumption is guarded by the owning run's lock (see ``app.web.runtime``) and
-by ``consumed_approval_id`` here.  The underlying registry also requires the
+by the ``consumed_approval_ids`` set here.  A single model turn may queue more
+than one approval (one per sensitive call), so consumption is tracked per
+approval id rather than per turn.  The underlying registry also requires the
 call id to be explicitly marked approved before dispatch, so a bug in the
 suspend path cannot silently bypass the approval gate.
 """
@@ -97,7 +99,7 @@ class WebTurnEngine:
         self.used_ids: set[str] = set()
         self.status = "idle"
         self.pending: _Pending | None = None
-        self.consumed_approval_id: str | None = None
+        self.consumed_approval_ids: set[str] = set()
 
     # --- public entry points ------------------------------------------
     def start(self, prompt: str) -> TurnOutcome:
@@ -114,8 +116,6 @@ class WebTurnEngine:
     def resume(self, approval_id: str | None = None) -> TurnOutcome:
         if self.status != WAITING_APPROVAL or self.pending is None:
             raise TurnConflict("turn is not waiting for approval")
-        if self.consumed_approval_id is not None:
-            raise TurnConflict("approval was already consumed")
         pending = self.pending
         approval = self.approvals.get(pending.approval.id)
         if approval is None:
@@ -126,6 +126,10 @@ class WebTurnEngine:
             raise TurnConflict("approval does not belong to this turn")
         if approval.run_id != self.run_id:
             raise TurnConflict("approval belongs to another run")
+        # Only the *current* approval may be consumed; earlier approvals in the
+        # same turn were already dispatched by an earlier resume.
+        if approval.id in self.consumed_approval_ids:
+            raise TurnConflict("approval was already consumed")
         if approval.status == PENDING:
             raise TurnConflict("approval is not decided")
         if approval.status == DENIED:
@@ -137,7 +141,7 @@ class WebTurnEngine:
             return self._finish(False, "", "Tool approval denied")
         if approval.status != APPROVED:
             raise TurnConflict("approval has an unknown status")
-        self.consumed_approval_id = approval.id
+        self.consumed_approval_ids.add(approval.id)
         self.status = RUNNING
         self.pending = None
         self.emit("approval_decided", approval_id=approval.id, call_id=approval.call_id,
@@ -148,6 +152,7 @@ class WebTurnEngine:
             self.emit("tool_start", iteration=self.iteration, call_id=call.id,
                       name=call.name, raw_arguments=call.arguments)
             started = time.monotonic()
+            self.tool_calls += 1
             self.tools.approve_call(call.id)
             result = self.tools.execute(call.id, call.name, pending.arguments)
             self._record_result(call, pending.arguments, result, started)
