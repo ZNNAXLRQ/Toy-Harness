@@ -697,6 +697,14 @@ test('browser: refresh restores the latest round and queue deep links target ope
   await until(() => text('#chat-stream').then((value) => value.includes('Offline demonstration finished')), 'first round answer');
   const sessionId = await evaluate('document.querySelector("#session-history a").dataset.sessionId');
   assert.ok(sessionId);
+  const firstTurnId = await evaluate(`JSON.parse(sessionStorage.getItem('toy-harness.web.sessions.v3'))
+    .web.find((session) => session.id === ${JSON.stringify(sessionId)}).turns[0].id`);
+  const firstCallIds = await evaluate(`(() => {
+    const turn = JSON.parse(sessionStorage.getItem('toy-harness.web.sessions.v3'))
+      .web.find((session) => session.id === ${JSON.stringify(sessionId)}).turns[0];
+    return [...new Set(turn.events.map((event) => event.call_id).filter(Boolean))];
+  })()`);
+  assert.ok(firstTurnId && firstCallIds.length, 'the first round persisted its turn and call ids');
 
   // Enable the approval-gated tool only after the ordinary round.
   await navigate('/html/tools.html?mode=web', 'tools');
@@ -706,6 +714,10 @@ test('browser: refresh restores the latest round and queue deep links target ope
   await until(() => text('#operation-stream').then((value) => value.includes('list_files')), 'first round operations restored');
   assert.match(await text('#chat-stream'), /first ordinary round/);
   assert.equal(await evaluate('document.querySelector("#chat-stream [data-turn-history]") === null'), true, 'one round has no history region yet');
+  // The live round is never duplicated in the archived operation block.
+  assert.equal(await evaluate('document.querySelectorAll("#operation-history [data-operation-id]").length'), 0,
+    'the only round is live, not archived');
+  assert.match(await text('#operation-history'), /还没有历史操作/);
 
   await send('second approval round');
   await until(() => text('#chat-stream').then((value) => value.includes('等待审批')), 'second waiting round');
@@ -718,6 +730,23 @@ test('browser: refresh restores the latest round and queue deep links target ope
   assert.equal(chatLayout.history, 2, 'previous round has a prompt and an answer in its history region');
   assert.equal(chatLayout.current, 2, 'the waiting round keeps its prompt and status answer in the current region');
 
+  // The right card archives the previous round under the live one: its links
+  // carry the first round's session, turn and call ids only.
+  const archived = await evaluate(`[...document.querySelectorAll('#operation-history [data-operation-id]')]
+    .map((node) => ({ operation: node.dataset.operationId, session: node.dataset.sessionId,
+      turn: node.dataset.turnId, approval: node.dataset.approvalId,
+      queue: node.dataset.queue, href: node.getAttribute('href') }))`);
+  assert.ok(archived.length > 0, 'the previous round is archived under the current round');
+  assert.equal(archived.every(({ session, turn }) => session === sessionId && turn === firstTurnId), true,
+    'archived links only carry the previous round of this session');
+  assert.equal(archived.every(({ approval }) => approval === ''), true,
+    'the ordinary round archives no approval ids');
+  const firstOperation = archived.find(({ operation, queue }) => queue === 'operation' && firstCallIds.includes(operation));
+  assert.ok(firstOperation, 'a tool call from the first round keeps its own link');
+  assert.match(firstOperation.href, /tasks\.html/);
+  assert.match(firstOperation.href, new RegExp(`turn=${encodeURIComponent(firstTurnId)}`));
+  assert.match(firstOperation.href, new RegExp(`session=${encodeURIComponent(sessionId)}`));
+
   // A refresh rebuilds the latest round (including its pending approval) while
   // keeping the previous round under the independent history region.
   await run('Page.reload');
@@ -726,6 +755,9 @@ test('browser: refresh restores the latest round and queue deep links target ope
   assert.match(await text('#chat-stream'), /second approval round/);
   assert.match(await text('#chat-stream'), /first ordinary round/);
   assert.equal(await evaluate('document.querySelectorAll("#chat-stream [data-turn-history] [data-turn-id]").length'), 2);
+  assert.deepEqual(await evaluate(`[...document.querySelectorAll('#operation-history [data-operation-id]')]
+    .map((node) => [node.dataset.turnId, node.dataset.operationId])`),
+  archived.map(({ turn, operation }) => [turn, operation]), 'refresh rebuilds the same archived history section');
   const turnIds = await evaluate(`JSON.parse(sessionStorage.getItem('toy-harness.web.sessions.v3'))
     .web.find((session) => session.id === ${JSON.stringify(sessionId)}).turns.map((turn) => turn.id)`);
   assert.equal(turnIds.length, 2);
@@ -766,6 +798,16 @@ test('browser: refresh restores the latest round and queue deep links target ope
   assert.equal(await evaluate("document.querySelector('[data-focused=true]')?.dataset.operationId"), ordinary.id);
   assert.match(await text('#operation-notice'), new RegExp(ordinary.id));
 
+  // A link archived by the chat page focuses exactly that round and operation,
+  // not the newest round's first row.
+  await navigate(firstOperation.href.replace(/^.*\/html\//, '/html/'), 'tasks');
+  await until(() => evaluate(`document.activeElement?.dataset.operationId === ${JSON.stringify(firstOperation.operation)}`),
+    'archived operation focused');
+  assert.equal(await evaluate('document.querySelector("[data-focused=true]")?.dataset.turnId'), firstTurnId);
+  assert.equal(await evaluate("new URLSearchParams(location.search).get('session')"), sessionId);
+  assert.equal(await evaluate("new URLSearchParams(location.search).get('turn')"), firstTurnId);
+  assert.match(await text('#operation-notice'), new RegExp(firstTurnId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+
   // The pending row's link lands on the exact server approval and focuses it.
   await navigate(`/html/tasks.html?mode=web&session=${encodeURIComponent(sessionId)}`, 'tasks');
   await until(() => evaluate("document.querySelector('#operation-list [data-requires-approval=true] a.operation-link') !== null"), 'pending link');
@@ -794,14 +836,59 @@ test('browser: refresh restores the latest round and queue deep links target ope
   assert.match(await text('#chat-stream'), /Offline demonstration finished/);
   assert.equal(await evaluate('document.querySelectorAll("#chat-stream [data-turn-history] [data-turn-id]").length'), 2);
 
-  // A second session keeps its queue rows separate from the first session.
+  // With the writer disabled again, a third round archives the approved round;
+  // its archived link must focus the same approval in the approval queue instead
+  // of falling back to the ordinary operation queue.
   await navigate('/html/tools.html?mode=web', 'tools');
   await until(() => evaluate('document.querySelector(\'input[aria-label="write_file 工具开关"]\') !== null'), 'write toggle before disable');
   await evaluate('document.querySelector(\'input[aria-label="write_file 工具开关"]\').click()');
+  assert.equal(await evaluate(`JSON.parse(localStorage.getItem('toy-harness.web.tools.v1')).includes('write_file')`), false);
+  await navigate(`/html/index.html?mode=web&session=${encodeURIComponent(sessionId)}`, 'chat');
+  await send('third ordinary round');
+  await until(() => text('#operation-history').then((value) => value.includes('write_file')), 'approved round archived');
+  const approvalArchive = await evaluate(`(() => {
+    const link = [...document.querySelectorAll('#operation-history [data-operation-id]')]
+      .find((node) => node.dataset.approvalId === ${JSON.stringify(pending.approval)});
+    return link && { operation: link.dataset.operationId, turn: link.dataset.turnId,
+      queue: link.dataset.queue, href: link.getAttribute('href') };
+  })()`);
+  assert.ok(approvalArchive, 'the decided approval keeps its real approval id in the history area');
+  assert.equal(approvalArchive.turn, turnIds[1]);
+  assert.equal(approvalArchive.queue, 'approval');
+  assert.match(approvalArchive.href, /approvals\.html/);
+  assert.match(approvalArchive.href, new RegExp(`approval=${encodeURIComponent(pending.approval)}`));
+  assert.deepEqual(await evaluate(`[...new Set([...document.querySelectorAll('#operation-history [data-turn-id]')]
+    .map((node) => node.dataset.turnId))].sort()`), turnIds.slice().sort(),
+  'both archived rounds stay separate and the live round is not archived');
+  await navigate(approvalArchive.href.replace(/^.*\/html\//, '/html/'), 'approvals');
+  await until(() => evaluate(`document.activeElement?.dataset.approvalId === ${JSON.stringify(pending.approval)}`),
+    'archived approval focused');
+  assert.equal(await evaluate('document.querySelectorAll("#approval-list [data-approval-id]").length'), 1);
+  assert.equal(await text('#approval-notice').then((value) => value.includes(pending.approval)), true);
+
+  // The offline demo reuses the same call id in every round; each round must
+  // keep its own queue row instead of the newest overwriting the older ones.
+  const allTurnIds = await evaluate(`JSON.parse(sessionStorage.getItem('toy-harness.web.sessions.v3'))
+    .web.find((session) => session.id === ${JSON.stringify(sessionId)}).turns.map((turn) => turn.id)`);
+  assert.equal(allTurnIds.length, 3);
+  await navigate(`/html/tasks.html?mode=web&session=${encodeURIComponent(sessionId)}`, 'tasks');
+  await until(() => evaluate('document.querySelectorAll("#operation-list [data-operation-id]").length > 0'), 'three-round rows');
+  assert.deepEqual((await evaluate(`[...document.querySelectorAll('#operation-list [data-operation-id="offline-list"]')]
+    .map((row) => row.dataset.turnId)`)).sort(), allTurnIds.slice().sort(),
+  'a reused call id keeps one queue row per round');
+
+  // A second session keeps its queue rows separate from the first session.
   await navigate('/html/index.html?mode=web#new-session', 'chat');
   await send('second session ordinary round');
   const otherSessionId = await evaluate('document.querySelector("#session-history a").dataset.sessionId');
   assert.ok(otherSessionId && otherSessionId !== sessionId);
+  // The other session starts its own archive: the first session's two rounds
+  // must not leak into it.
+  await navigate(`/html/index.html?mode=web&session=${encodeURIComponent(otherSessionId)}`, 'chat');
+  assert.equal(await evaluate('document.querySelectorAll("#operation-history [data-operation-id]").length'), 0,
+    'the second session has no archived operations from the first session');
+  assert.match(await text('#operation-history'), /还没有历史操作/);
+  assert.match(await text('#operation-stream'), /Offline demonstration finished|list_files/);
   await navigate(`/html/tasks.html?mode=web&session=${encodeURIComponent(otherSessionId)}`, 'tasks');
   await until(() => evaluate('document.querySelectorAll("#operation-list [data-operation-id]").length > 0'), 'second session rows');
   await evaluate('document.querySelector("#operation-scope").value = "current"; ' +
@@ -810,6 +897,15 @@ test('browser: refresh restores the latest round and queue deep links target ope
     .every((row) => row.dataset.sessionId === ${JSON.stringify(otherSessionId)})`), true);
   assert.equal(await evaluate(`[...document.querySelectorAll('#operation-list [data-operation-id]')]
     .some((row) => row.dataset.sessionId === ${JSON.stringify(sessionId)})`), false);
+
+  // A link that names a turn but an operation the turn no longer contains is
+  // stale: it must not focus another row of that turn and pass as a match.
+  await navigate(`/html/tasks.html?mode=web&session=${encodeURIComponent(sessionId)}` +
+    `&turn=${encodeURIComponent(allTurnIds[0])}&operation=missing-call`, 'tasks');
+  assert.match(await text('#operation-notice'), /找不到该历史操作/);
+  assert.equal(await evaluate('document.querySelector("[data-focused=true]") === null'), true,
+    'a stale operation link never focuses another row of the same turn');
+  assert.equal(await evaluate('document.activeElement?.dataset.operationId ?? null'), null);
 
   // Stale queue links from another tab/process show an explicit notice instead
   // of failing the page or silently showing unrelated data.

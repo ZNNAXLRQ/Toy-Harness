@@ -136,22 +136,37 @@ export function projectHistoryOperations(sessions = []) {
   const merged = new Map();
   for (const session of Array.isArray(sessions) ? sessions : []) {
     const turns = Array.isArray(session?.turns) ? session.turns : [];
-    const seenTurns = new Map();
     turns.forEach((turn, index) => {
-      const base = turnKey(turn, index);
-      const duplicate = seenTurns.get(base) ?? 0;
-      seenTurns.set(base, duplicate + 1);
-      const turnId = duplicate ? `${base}:${duplicate}` : base;
+      // A tool call id is only unique inside its own run/turn.  The next round
+      // of the same session may reuse the id, so the dedupe tuple has to carry
+      // the stable turn identity; collapsing on session + bare call id would
+      // drop the newer round from the queue and from every deep link.
+      const turnId = turnKey(turn, index);
       for (const row of projectTurnOperations(session, turn, { index, turnId })) {
-        const key = `${asString(row.session_id)}:${asString(row.id)}`;
+        const key = `${asString(row.session_id)}:${turnId}:${asString(row.id)}`;
         const existing = merged.get(key);
         if (!existing) merged.set(key, row);
+        // Repeated snapshots of one turn (a legacy record written twice) still
+        // merge into the richer row instead of showing the operation twice.
         else if ((row.events?.length ?? 0) > (existing.events?.length ?? 0)) merged.set(key, row);
       }
     });
   }
   return [...merged.values()]
     .sort((a, b) => (b.created_at - a.created_at) || String(a.id).localeCompare(String(b.id)));
+}
+
+/**
+ * Operations of every persisted turn before the latest one.  The chat page
+ * shows these under its current round, so a round that scrolled out of the live
+ * stream stays reachable through its own operation links.
+ */
+export function projectArchivedOperations(session) {
+  const turns = Array.isArray(session?.turns) ? session.turns : [];
+  if (turns.length < 2) return [];
+  const latestIndex = turns.length - 1;
+  return projectHistoryOperations([session])
+    .filter((row) => Number.isInteger(row.turn_index) && row.turn_index < latestIndex);
 }
 
 /** Convert one snapshot into stable operation rows, newest first by default. */
@@ -366,18 +381,29 @@ export function resolveOperationTarget(operations, target) {
   }
   return matches.length === 1 ? matches[0] : null;
 }
-const pendingApproval = (operation) => operation?.status === 'pending_approval'
-  || ['pending', 'pending_approval', 'requested', 'required'].includes(String(operation?.approval_status ?? '').toLowerCase());
+const pendingApprovalStatuses = new Set(['pending', 'pending_approval', 'requested', 'required']);
+/**
+ * One classification feeds both the generated link and the queue labels.  An
+ * operation with a real approval record belongs to the approval queue even
+ * after the decision (approved, denied, expired), so replaying its history link
+ * never lands on the ordinary operation queue by mistake.
+ */
+export function operationRoute(operation) {
+  if (operationApprovalId(operation) != null) return 'approval';
+  if (operation?.status === 'pending_approval'
+    || pendingApprovalStatuses.has(String(operation?.approval_status ?? '').toLowerCase())) return 'approval';
+  return 'operation';
+}
 export function operationLink(operation, { page, hash, base = '' } = {}) {
   if (!operation?.session_id || !operation?.id) return null;
-  const targetPage = page ?? (pendingApproval(operation) ? 'approvals.html' : 'tasks.html');
+  const targetPage = page ?? (operationRoute(operation) === 'approval' ? 'approvals.html' : 'tasks.html');
   const url = new URL(`${base || '/html/'}${targetPage}`, 'http://operation.invalid/');
   url.searchParams.set('session', operation.session_id);
   url.searchParams.set('operation', operation.id);
   const approvalId = operationApprovalId(operation);
   if (approvalId) url.searchParams.set('approval', approvalId);
   if (operation.turn_id) url.searchParams.set('turn', operation.turn_id);
-  url.hash = hash ?? (pendingApproval(operation) || targetPage === 'approvals.html' ? '#review' : '#operation');
+  url.hash = hash ?? (targetPage === 'approvals.html' ? '#review' : '#operation');
   return `${url.pathname}${url.search}${url.hash}`;
 }
 export const projectOperation = (snapshot, ...args) => projectOperations(snapshot, ...args);

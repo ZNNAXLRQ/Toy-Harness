@@ -1,7 +1,7 @@
 import { mountSidebar } from './sidebar.js';
 import { code, el, kv, table } from './views.js';
 import { createWebService } from './web-service.js';
-import { operationApprovalId, operationLink, projectHistoryOperations, projectTurnOperations, resolveOperationTarget } from './operation-model.js';
+import { operationApprovalId, operationLink, operationRoute, projectArchivedOperations, projectHistoryOperations, projectTurnOperations, resolveOperationTarget } from './operation-model.js';
 import { mountProviderSettings } from './settings-provider.js';
 import { createBrowserSession, findBrowserSession, latestTurn, loadSessionHistory, renameBrowserSession, saveSessionHistory, stableTurnId, turnAnchor, turnForRun } from './session-history.js';
 import { searchBrowserSessions, searchHref, sessionTurnMatches } from './session-search.js';
@@ -240,6 +240,46 @@ function initChat() {
   let currentOperations = session ? projectTurnOperations(session, latestTurn(session)) : [];
   operationSearch.oninput = () => renderOperations(currentOperations);
   renderOperations(currentOperations);
+  // Rounds that are no longer live stay reachable: they are projected from the
+  // same persisted payload as the queues, so a history link focuses the exact
+  // session/turn/operation instead of the latest round's first row.
+  const operationHistory = $('operation-history');
+  const renderOperationHistory = () => {
+    if (!operationHistory) return;
+    const rows = session ? projectArchivedOperations(session) : [];
+    if (!rows.length) {
+      operationHistory.replaceChildren(el('p', { class: 'empty' }, session
+        ? '还没有历史操作。开始下一轮后，上一轮的操作会归档到这里。'
+        : '还没有会话操作。'));
+      return;
+    }
+    const groups = []; const byTurn = new Map();
+    for (const row of rows) {
+      let group = byTurn.get(row.turn_id);
+      if (!group) {
+        group = { turn_id: row.turn_id, prompt: row.turn_prompt, rows: [] };
+        byTurn.set(row.turn_id, group); groups.push(group);
+      }
+      group.rows.push(row);
+    }
+    operationHistory.replaceChildren(...groups.map((group) => el('section', {
+      class: 'operation-turn', 'data-turn-id': group.turn_id ?? '',
+      'data-session-id': session.id, 'aria-label': `历史轮次 ${group.turn_id ?? ''}`,
+    },
+      el('p', { class: 'meta turn-label' },
+        group.prompt ? `轮次 · ${String(group.prompt).slice(0, 60)}` : `轮次 ${group.turn_id ?? '—'}`),
+      el('div', { class: 'operation-links' }, ...group.rows.map((row) => {
+        const href = operationLink(row);
+        const queue = operationRoute(row);
+        return href ? el('a', {
+          class: 'operation-link', href, 'data-operation-id': row.id,
+          'data-session-id': row.session_id ?? '', 'data-turn-id': row.turn_id ?? '',
+          'data-approval-id': operationApprovalId(row) ?? '', 'data-queue': queue,
+        }, row.label, el('span', { class: 'meta' }, queue === 'approval' ? ' · 审批队列' : ' · 操作队列'))
+          : el('span', { class: 'meta' }, `${row.label} · 无可用链接`);
+      })))));
+  };
+  renderOperationHistory();
   const conversationSearch = $('conversation-search');
   const conversationResults = $('conversation-results');
   const turnNodes = (turn, region) => {
@@ -328,6 +368,8 @@ function initChat() {
     const ownerId = currentSessionId;
     const turn = { id: stableTurnId(), prompt, response: '', events: [], created_at: Date.now(), status: 'running' };
     session.turns.push(turn); session.updated_at = Date.now(); saveSessionHistory(sessions); renderHistory();
+    // A new round turns the previous one into archived history in both regions.
+    renderOperationHistory();
     input.value = '';
     const streamEvents = [];
     const owner = { id: ownerId, title: session.title };
@@ -410,10 +452,6 @@ const detailOf = (value) => {
   catch { return {}; }
 };
 
-const requiresApproval = (row) => row?.status === 'pending_approval'
-  || ['pending', 'pending_approval', 'requested', 'required']
-    .includes(String(row?.approval_status ?? '').toLowerCase());
-
 function initTasks() {
   heading.textContent = '操作队列';
   intro.textContent = '来自本标签页的脱敏操作历史；按会话、轮次和调用归并，需审批的操作会转到审批队列。';
@@ -441,7 +479,10 @@ function initTasks() {
       .map((status) => el('option', { value: status }, approvalLabels[status] ?? status)));
   const resolved = focusRequested ? resolveOperationTarget(allRows,
     { session_id: requestedSession, operation_id: requestedOperation, approval_id: requestedApproval, turn_id: requestedTurn }) : null;
-  const target = resolved ?? (focusRequested && requestedTurn
+  // An explicit operation/approval id must resolve to itself.  Falling back to
+  // any row of the same turn would silently focus a different operation (or the
+  // other session's reused call id) and report success for a stale link.
+  const target = resolved ?? (focusRequested && requestedTurn && !requestedOperation && !requestedApproval
     ? allRows.find((row) => row.turn_id === requestedTurn
       && (requestedSession == null || row.session_id === requestedSession)) ?? null
     : null);
@@ -484,6 +525,10 @@ function initTasks() {
     $('operation-list').replaceChildren(...(rows.length ? rows.map((row) => {
       const href = operationLink(row);
       const approvalId = operationApprovalId(row);
+      // Same classification as the generated link: an operation that has an
+      // approval record is labelled and routed as an approval, never repeated
+      // as an ordinary operation.
+      const needsApproval = operationRoute(row) === 'approval';
       const eventItems = (row.events ?? []).map((event) => el('div', {
         class: 'event', 'data-event': event.kind ?? event.type,
       }, el('strong', {}, event.kind ?? event.type),
@@ -492,7 +537,7 @@ function initTasks() {
       return el('article', {
         class: 'item stack operation-item', 'data-operation-id': row.id, 'data-session-id': row.session_id,
         'data-turn-id': row.turn_id ?? '', 'data-status': row.status,
-        'data-approval-id': approvalId ?? '', 'data-requires-approval': requiresApproval(row) ? 'true' : 'false',
+        'data-approval-id': approvalId ?? '', 'data-requires-approval': needsApproval ? 'true' : 'false',
         tabindex: '-1',
       },
         el('p', { class: 'meta' }, `会话 ${row.session_title ?? row.session_id} · 轮次 ${row.turn_id ?? '—'} · ${stamp(row.created_at)}`),
@@ -509,7 +554,7 @@ function initTasks() {
             href: searchHref({ session_id: row.session_id, anchor: turnAnchor(row.session_id, row.turn_id) }, location),
           }, '查看对话'),
           href && el('a', { class: 'button operation-link', href },
-            requiresApproval(row) ? '打开审批' : '定位操作')),
+            needsApproval ? '打开审批' : '定位操作')),
         eventItems.length > 0 && el('details', {}, el('summary', {}, '展开过程事件'), ...eventItems));
     }) : [el('p', { class: 'empty' }, focusRequested && !target
       ? '没有可定位的操作；可清除链接筛选后查看全部历史。' : '没有符合筛选条件的操作。')]));
