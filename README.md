@@ -31,7 +31,7 @@ uv run python -m app.web --workspace "C:\path\to\readable-workspace"
 
 在浏览器打开 `http://127.0.0.1:8080/`；服务会跳转到 `/html/index.html`。也可直接打开其他页面地址；Web 服务不可用时页面报错，不切换到其他运行模式。
 
- Web 模式已接入聊天、最近一次请求的事件摘要、工具目录、审批队列、审批审计、只读子代理和设置页的公开运行能力。每次发送只提交当前问题，模型不会收到前几轮；聊天记录只保留在当前页面内存中，刷新、离开页面或关标签页后不可恢复。审批状态、待办队列、`approval_decided` 审计以及子代理运行记录都保存在当前 Web 进程内，刷新页面可重新查询，服务重启后清空（不写 SQLite，也没有跨进程恢复）；会话与恢复、检查点与回滚、上下文页仍保留导航和未接入说明。设置页仅通过同源本机 API 读写固定项目 `.env` 的管理键，不显示或写入密钥到浏览器存储；显式进程变量覆盖时保存不会覆盖进程变量。
+ Web 模式已接入聊天、最近一次请求的事件摘要、工具目录、审批队列、审批审计、只读子代理和设置页的公开运行能力。每次发送只提交当前问题，模型不会收到前几轮；聊天记录只保留在当前页面内存中，刷新、离开页面或关标签页后不可恢复。审批状态、待办队列、`approval_decided` 审计以及子代理运行记录都保存在当前 Web 进程内，刷新页面可重新查询，服务重启后清空（不写 SQLite，也没有跨进程恢复）；会话详情只读取当前标签页的浏览器本地历史，检查点/回滚与上下文的旧地址会回到会话详情，不再提供永久禁用的入口。设置页仅通过同源本机 API 读写固定项目 `.env` 的管理键，不显示或写入密钥到浏览器存储；显式进程变量覆盖时保存不会覆盖进程变量。
 
 - `GET /api/runtime` 返回 Provider 模式及单轮、只读、事件随结果返回的能力，并声明 `approval_queue`、`approval_resume`、`audit`、`subagents`；`GET /api/tools` 从实际注册表返回工具 `schema` 和 `enabled`，并列出可选但默认关闭的 `delegate_task`。默认只有 `read_file`、`list_files` 可执行；显式选择 `write_file` 时它仍是审批工具，未批准前不会派发。`delegate_task` 只能在显式启用后由模型调用，子代理工具集限定为本轮已启用的服务端只读工具，不能写入、审批或继续委派。
 - `POST /api/runs` 仅接受 `application/json` 和 `{"prompt":"…"}`（去掉首尾空白后 1–8192 字符），可选 `tools`（请求级工具范围）和 `session_id`；不接受查询参数、工作区覆盖、密钥或模型端点配置。浏览器请求限同源；本机命令行客户端可不发送 `Origin`。
@@ -56,23 +56,23 @@ python -m http.server 8765 --bind 127.0.0.1 --directory static
 
 九个页面各自只直接加载同名 CSS，由页样式导入 `static/css/sidebar.css`。外部模块从同一静态服务器加载 `static/html/sidebar.html`，挂载后才初始化会话导航；该文件只是片段，不是第十个页面。请通过上述 HTTP 地址打开页面，不要直接双击 HTML 文件。
 
-侧栏按标题、新建会话、工作区、会话历史和页面跳转排列，底部设置入口用于管理本机配置。会话历史填满视口分配给侧栏的剩余高度；会话增减不会移动底部链接，超出的会话只在列表内滚动。视口太矮时，侧栏也可整体滚动，仍可用 Tab 到达各个入口。点击会话直接打开其聊天链接；跨页链接保留当前会话，浏览器前进／后退也按链接恢复会话。新建会话会打开空白对话，不会代发消息。
+侧栏按标题、新建会话、工作区、会话历史和页面跳转排列，底部设置入口用于管理本机配置。会话历史填满视口分配给侧栏的剩余高度；会话增减不会移动底部链接，超出的会话只在列表内滚动。视口太矮时，侧栏也可整体滚动，仍可用 Tab 到达各个入口。点击会话直接打开其聊天链接；在会话详情页，同一历史栏会切换到该会话的详情而不离开详情页。跨页链接保留当前会话，浏览器前进／后退也按链接恢复会话。新建会话会打开空白对话，不会代发消息。
 
-浏览器使用 `sessionStorage` 保存当前标签页的会话历史；同源页面间导航或刷新会保留进度，不同会话的数据相互隔离。首次打开聊天页不会创建空会话；只有发送非空消息时才创建会话并保存首轮内容。未发送的草稿和筛选器不跨页保存。
+浏览器使用 `sessionStorage` 保存当前标签页的会话历史；同源页面间导航或刷新会保留进度，不同会话的数据相互隔离。首次打开聊天页不会创建空会话；只有发送非空消息时才创建会话并保存首轮内容。首条非空用户消息会按 DSH 首帖时机在本机生成确定性的简短名称，不发起模型请求；手动重命名会固定名称，刷新和后续轮次都不会覆盖。工作区偏好（默认值与当前会话覆盖）只写入 `localStorage`，详情页和设置页显示「会话覆盖 → 默认工作区」的优先顺序，但实际运行目录仍由 Web 启动参数 `--workspace` 决定，偏好不会提交到运行或继续请求。未发送的草稿和筛选器不跨页保存。
 
 | 页面路径（相对于静态服务器） | 数据对应（参考 `4ad52fd`） |
 | --- | --- |
 | `/html/index.html` | `StateStore` 消息、`LLMProvider.ModelResponse`、`AgentLoop.TurnOutcome`、`EventPublisher.AgentEvent` |
 | `/html/approvals.html` | `ApprovalService.ApprovalRequest` 与决定、对应工具调用 |
-| `/html/sessions.html` | `StateStore.SessionView`、历史和 `AgentLoop` 恢复入口 |
+| `/html/sessions.html` | `StateStore.SessionView` 的浏览器本地对应：会话详情、名称与工作区浏览器偏好 |
 | `/html/checkpoints.html` | `RollbackService.Checkpoint`/`RollbackResult`、可补偿调用状态 |
 | `/html/subagents.html` | `SubagentScheduler.SubagentTask`/`SubagentResult` |
 | `/html/tools.html` | `ToolRegistry.schemas` 的函数 Schema，只读 |
 | `/html/audit.html` | `AuditService.AuditEntry`，支持按会话范围与动作筛选 |
-| `/html/context.html` | `ContextManager.PreparedContext`、`AgentsMdLoader.AgentsDocument`、`StateStore.TurnState` |
+| `/html/context.html` | `ContextManager.PreparedContext`、`AgentsMdLoader.AgentsDocument`、`StateStore.TurnState`；Web 中仅保留跳转到会话详情 |
 | `/html/settings.html` | 本机 Provider 管理键与运行环境能力；密钥仅显示存在标识 |
 
-审批页、审计页和子代理页读取当前 Web 进程的真实队列、决定与运行记录，可在刷新后继续操作；服务重启后这些进程内记录清空。检查点和上下文页仍展示 Web 能力边界。工具目录来自实际注册表并包含 `delegate_task`。设置页显示当前会话的 ID、名称和轮次，并支持修改名称。
+审批页、审计页和子代理页读取当前 Web 进程的真实队列、决定与运行记录，可在刷新后继续操作；服务重启后这些进程内记录清空。检查点和上下文页不再出现在导航中，旧地址会回到会话详情。工具目录来自实际注册表并包含 `delegate_task`。会话详情与设置页显示当前会话的 ID、名称、名称来源和轮次，并支持修改名称；两页也提供仅浏览器的工作区默认值与当前会话覆盖，界面区分已保存偏好和 Web 启动时的实际运行目录。
 
 点击侧栏设置入口进入配置页，用左右方向键或 Home / End 切换「模型配置」和「运行环境」，Tab 进入当前面板。窄窗口下侧栏导航和聊天/事件改为纵向布局。
 

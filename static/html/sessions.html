@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light">
-  <title>会话与恢复 · Toy Harness</title>
+  <title>会话详情 · Toy Harness</title>
   <link rel="icon" href="data:,">
   <link rel="stylesheet" href="../css/sessions.css">
   <script type="module" src="../js/app.js"></script>
@@ -14,7 +14,7 @@
   <div id="sidebar-slot"></div>
   <main id="main" tabindex="-1">
     <header class="masthead">
-      <div><h1 id="page-title" tabindex="-1">会话与恢复</h1><p>查看当前会话的历史、上下文、检查点和恢复状态。</p></div>
+      <div><h1 id="page-title" tabindex="-1">会话详情</h1><p>查看浏览器本地会话的名称与历史；工作区偏好仅保存在浏览器，实际运行目录仍由 Web 启动配置决定。</p></div>
       <div class="header-tools"><label class="workspace" for="session-select"><span class="sr-only">当前会话</span><select id="session-select" disabled><option>加载中…</option></select></label><span class="badge mode">Web 模式</span><span class="avatar" aria-hidden="true">U</span></div>
     </header>
     <div class="content">
@@ -24,41 +24,53 @@
       <p id="loading" class="empty">正在加载 Web 页面…</p>
       <button type="button" id="retry" hidden>重试</button>
       <div id="page" data-page="sessions" aria-busy="true" hidden>
-        <section class="card panel session-detail" aria-labelledby="sessions-title">
-          <h2 id="sessions-title">当前会话</h2>
-          <p class="meta">此页只展示 URL 中指定的会话，不会列出或自动创建其他会话。</p>
-          <div id="session-empty" class="empty" hidden>未选择会话。请从会话历史打开一个会话详情。</div>
-          <div id="session-detail-content" class="session-sections">
-            <section class="detail-card" aria-labelledby="history-title">
-              <h2 id="history-title">会话与历史</h2>
+        <div class="stack">
+          <section class="card panel session-detail" aria-labelledby="sessions-title">
+            <div class="section-head">
+              <div><h2 id="sessions-title">当前会话</h2><p class="meta">左侧会话历史可直接切换到其他会话详情；没有选择时保留空态。</p></div>
+              <a href="index.html" id="session-chat-link" class="button chat-history-link" hidden>查看聊天历史</a>
+            </div>
+            <div id="session-empty" class="empty" hidden>未选择会话。请从左侧会话历史打开一个会话详情。</div>
+            <div id="session-detail-content" class="session-sections" hidden>
               <dl id="session-summary" class="kv"></dl>
-              <div class="actions"><a href="index.html" id="session-chat-link">查看聊天历史</a><a href="#context" data-current-session>上下文</a></div>
-              <div id="recovery-action"></div>
-            </section>
-            <section id="checkpoint-rollback" class="detail-card" aria-labelledby="checkpoint-title">
-                  <div class="section-head"><div><h3 id="checkpoint-title">检查点与回滚</h3><p class="meta">只补偿检查点之后可逆的模拟写入，不删除消息历史。</p></div><span id="checkpoint-count" class="badge"></span></div>
-                  <label class="field scope-field">会话范围<select id="checkpoint-scope"><option value="current">当前会话</option><option value="all">全部会话</option></select></label>
-                  <p class="meta">创建于当前会话：<span id="checkpoint-session"></span></p>
-                  <form id="checkpoint-form" class="filters"><label class="field grow" for="checkpoint-description">检查点说明<input id="checkpoint-description" maxlength="100" placeholder="例如：变更前（可选）"></label><button type="submit" class="primary">创建检查点</button></form>
-                  <div id="checkpoint-list" class="stack"></div>
-                  <div class="stack"><h3>恢复所选检查点</h3><label class="field" for="rollback-target">目标检查点<select id="rollback-target"></select></label><button type="button" class="primary" id="rollback-review">审阅并恢复检查点</button><p id="rollback-blocked" class="notice" hidden>目标会话的轮次未结束，暂不能回滚。</p><div id="rollback-result"></div></div>
-                  <h3>当前会话的模拟便笺与调用</h3><pre id="note"></pre><div id="tool-call-list" class="stack"></div>
-            </section>
-            <section id="context" class="detail-card" aria-labelledby="context-title">
-                  <h3 id="context-title">上下文与恢复</h3><p class="meta">检查会话级稳定前缀、消息尾部和未完成轮次。</p><strong id="context-session" class="metric"></strong><dl id="turn-summary" class="kv"></dl><div id="context-recovery-action"></div><p class="metric"><strong id="context-tokens"></strong> <span class="meta">估算 Tokens</span></p><dl id="context-summary" class="kv"></dl><details><summary>稳定前缀</summary><pre id="context-prefix"></pre></details><details><summary>消息尾部</summary><pre id="context-messages"></pre></details><div class="inset"><h3>项目说明</h3><dl id="agents-summary" class="kv"></dl><details><summary>查看文档内容</summary><pre id="agents-content"></pre></details></div>
-            </section>
-          </div>
-        </section>
+              <form id="session-rename-form" class="actions">
+                <label class="field grow" for="session-name">会话名称<input id="session-name" name="name" maxlength="80" required></label>
+                <button type="submit" class="primary">保存名称</button>
+                <span id="session-rename-status" class="meta" role="status"></span>
+              </form>
+              <p class="meta">未手动重命名时，首条非空用户消息会在浏览器内生成简短名称；手动名称不会被自动概括覆盖。</p>
+            </div>
+          </section>
+          <section class="card panel" id="workspace-card" aria-labelledby="workspace-title">
+            <div class="section-head">
+              <div><h2 id="workspace-title">工作区</h2><p class="meta">保存浏览器偏好并显示「当前会话覆盖 → 默认工作区」的优先顺序。</p></div>
+              <span class="badge">仅浏览器偏好</span>
+            </div>
+            <dl id="workspace-runtime" class="kv">
+              <dt>实际运行目录</dt><dd>由 Web 启动参数（--workspace）决定；当前接口不提供路径或切换能力。</dd>
+              <dt>浏览器偏好</dt><dd>仅保存在本机浏览器，不会提交到运行或继续请求。</dd>
+            </dl>
+            <div class="workspace-prefs">
+              <form id="workspace-form" class="actions">
+                <label class="field grow" for="workspace-default">默认工作区（浏览器偏好）<input id="workspace-default" name="default" maxlength="260" placeholder="例如 D:\projects\demo"></label>
+                <label class="field grow" for="workspace-session">当前会话覆盖<input id="workspace-session" name="session" maxlength="260" placeholder="留空表示回退到默认工作区"></label>
+                <button type="submit" class="primary">保存工作区偏好</button>
+                <span id="workspace-status" class="meta" role="status"></span>
+              </form>
+              <div class="actions">
+                <button type="button" id="workspace-clear-default">清除默认工作区</button>
+                <button type="button" id="workspace-clear-session" disabled>清除会话覆盖</button>
+              </div>
+            </div>
+            <dl id="workspace-precedence" class="kv"></dl>
+            <p class="notice">当前 Web 服务只读取启动时的目录；保存的偏好不会生效，也不会改变实际运行目录。</p>
+          </section>
+        </div>
       </div>
       <noscript><p class="notice error">此 Web 页面需要启用 JavaScript。</p></noscript>
     </div>
     <footer>本机 Web · 通过同源服务运行</footer>
   </main>
-  <dialog id="dialog" aria-labelledby="dialog-title" aria-describedby="dialog-description">
-    <header class="dialog-head"><span class="dialog-mark" aria-hidden="true">!</span><div><h2 id="dialog-title"></h2><p id="dialog-description"></p></div><button type="button" id="dialog-close" class="icon-button" aria-label="关闭弹窗" autofocus>×</button></header>
-    <div id="dialog-body"></div>
-    <p id="dialog-error" class="notice error" role="alert" hidden></p>
-    <div id="dialog-actions" class="actions dialog-actions"></div>
-  </dialog>
 </body>
 </html>
+

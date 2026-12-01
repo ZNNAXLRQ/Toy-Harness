@@ -410,6 +410,10 @@ test('browser: real Web lifecycle, search navigation, current-session settings a
   assert.equal(history.web.length, 1);
   assert.equal(history.web[0].id, sessionId);
   assert.equal(history.web[0].turns[0].prompt, 'first real message');
+  // DSH-style first-prompt naming: the browser derives a short title from the
+  // first non-empty user message without a model request.
+  assert.equal(history.web[0].title, 'first real message');
+  assert.equal(history.web[0].title_source, 'auto');
 
   // In-session search filters the rendered turn anchors in place; it must never
   // append a second list of navigation links above the conversation.
@@ -426,6 +430,9 @@ test('browser: real Web lifecycle, search navigation, current-session settings a
   await setConversationQuery('');
   assert.equal(await visibleTurns(), 2);
   assert.equal(await text('#conversation-results'), '');
+  // A later round never renames the session: only the first prompt names it.
+  assert.equal(await evaluate('JSON.parse(sessionStorage.getItem("toy-harness.web.sessions.v3")).web[0].title'),
+    'first real message');
 
   // The shared sidebar keeps markup order for both paint and Tab order, and the
   // workspace search sits under the "工作区" heading, above the history list.
@@ -451,10 +458,13 @@ test('browser: real Web lifecycle, search navigation, current-session settings a
   assert.match(await text('#current-session-summary'), /2/);
   await evaluate('document.querySelector("#current-session-name").value = "renamed session"; document.querySelector("#current-session-form").requestSubmit()');
   await until(() => text('#current-session-summary').then((value) => value.includes('renamed session')), 'session renamed');
+  assert.match(await text('#current-session-summary'), /手动重命名/);
+  assert.equal(await evaluate('JSON.parse(sessionStorage.getItem("toy-harness.web.sessions.v3")).web[0].title_source'), 'manual');
   assert.equal(await evaluate('JSON.parse(sessionStorage.getItem("toy-harness.web.sessions.v3")).web[0].title'), 'renamed session');
   await run('Page.reload');
   await ready('settings');
   assert.match(await text('#current-session-summary'), /renamed session/);
+  assert.match(await text('#current-session-summary'), /手动重命名/);
 
   // Global workspace search uses the compact operation-style result capsule:
   // name, type, status and owning session in one focusable link.
@@ -501,7 +511,7 @@ test('browser: real Web lifecycle, search navigation, current-session settings a
   await ready('settings');
   assert.match(await evaluate('location.search'), new RegExp(`session=${encodeURIComponent(sessionId)}`));
   assert.match(await text('#current-session-summary'), /renamed session/);
-  assert.equal(await evaluate('JSON.parse(sessionStorage.getItem("toy-harness.web.sessions.v3")).web[0].title'), '新会话');
+  assert.equal(await evaluate('JSON.parse(sessionStorage.getItem("toy-harness.web.sessions.v3")).web[0].title'), 'second real message');
   assert.equal(await evaluate('JSON.parse(sessionStorage.getItem("toy-harness.web.sessions.v3")).web[1].title'), 'renamed session');
   assert.doesNotMatch(await text('body'), /demo|演示/i);
 
@@ -557,6 +567,195 @@ test('browser: real Web lifecycle, search navigation, current-session settings a
 
   assert.deepEqual(exceptions, []);
   assert.ok(requests.some(({ url }) => url === `${origin}/api/runtime`));
+});
+
+test('browser: detail history switches sessions, first-prompt titles persist and workspace preferences stay browser-only', {
+  timeout: 240_000,
+}, async (t) => {
+  assert.equal(typeof WebSocket, 'function', 'Browser acceptance requires Node.js 22+');
+  const { origin } = await offlineServer(t);
+  const { tab, exceptions } = await browser(t, browserExecutable());
+  const run = await tab();
+  const evaluate = (expression) => evaluateIn(run, expression);
+  const text = (selector) => evaluate(`document.querySelector(${JSON.stringify(selector)})?.textContent ?? ''`);
+  const json = (value) => JSON.stringify(value);
+  const ready = (page) => until(() => evaluate(`document.querySelector('#page[data-page="${page}"]:not([hidden])[aria-busy="false"]') !== null`), page);
+  const navigate = async (path, page) => { await run('Page.navigate', { url: `${origin}${path}` }); await ready(page); };
+  const settled = () => until(() => evaluate('!document.querySelector("#send").disabled'), 'run settled');
+  const send = async (prompt) => {
+    await evaluate(`document.querySelector('#message').value = ${json(prompt)};
+      document.querySelector('#composer').requestSubmit()`);
+    await settled();
+  };
+  const store = () => evaluate('JSON.parse(sessionStorage.getItem("toy-harness.web.sessions.v3"))');
+
+  // First prompt names the session; a later round never renames it.
+  await navigate('/html/index.html?mode=web#new-session', 'chat');
+  await send('Plan release checklist');
+  await until(() => text('#session-history').then((value) => value.includes('Plan release checklist')), 'auto title in history');
+  const firstId = await evaluate('document.querySelector("#session-history a").dataset.sessionId');
+  let data = await store();
+  assert.equal(data.web[0].title, 'Plan release checklist');
+  assert.equal(data.web[0].title_source, 'auto');
+  await send('and add a follow-up task');
+  data = await store();
+  assert.equal(data.web[0].title, 'Plan release checklist');
+  assert.equal(data.web[0].turns.length, 2);
+
+  // A second session receives its own first-prompt title.
+  await navigate('/html/index.html?mode=web#new-session', 'chat');
+  await send('Triage flaky tests');
+  await until(() => evaluate('document.querySelectorAll("#session-history a").length === 2'), 'two sessions');
+  const secondId = (await evaluate('[...document.querySelectorAll("#session-history a")].map((link) => link.dataset.sessionId)'))
+    .find((id) => id !== firstId);
+  data = await store();
+  assert.equal(data.web.find((session) => session.id === secondId).title, 'Triage flaky tests');
+  assert.equal(data.web.find((session) => session.id === secondId).title_source, 'auto');
+
+  // Without a session parameter the detail page keeps its empty state while the
+  // left history column remains the switcher.
+  await navigate('/html/sessions.html?mode=web', 'sessions');
+  assert.equal(await evaluate('document.querySelector("#session-empty").checkVisibility()'), true);
+  assert.equal(await evaluate('document.querySelector("#session-detail-content").checkVisibility()'), false);
+  assert.equal(await evaluate('document.querySelector("#session-chat-link").checkVisibility()'), false);
+  assert.equal(await evaluate('document.querySelector("#session-history").checkVisibility()'), true);
+  assert.equal(await evaluate('document.querySelectorAll("#session-history a").length'), 2);
+  assert.equal(await evaluate('document.querySelectorAll("#session-history a[aria-current]").length'), 0);
+
+  // Clicking history on the detail page stays on sessions.html and swaps detail.
+  await evaluate(`document.querySelector('#session-history a[data-session-id="${firstId}"]').click()`);
+  await until(() => evaluate(`new URL(location.href).searchParams.get('session') === ${json(firstId)}`), 'detail session url');
+  await ready('sessions');
+  assert.match(await evaluate('location.pathname'), /\/html\/sessions\.html$/);
+  assert.equal(await evaluate('document.querySelector("#session-history a[aria-current=page]").dataset.sessionId'), firstId);
+  assert.match(await text('#session-summary'), /Plan release checklist/);
+  assert.match(await text('#session-summary'), /首条消息自动概括/);
+  const chatHref = await evaluate('document.querySelector("#session-chat-link").href');
+  assert.match(chatHref, /\/html\/index\.html\?/);
+  assert.match(chatHref, new RegExp(`session=${encodeURIComponent(firstId)}`));
+  const layout = await evaluate(`(() => {
+    const head = document.querySelector('.session-detail .section-head');
+    const link = document.querySelector('#session-chat-link');
+    const title = document.querySelector('#sessions-title');
+    const headRect = head.getBoundingClientRect();
+    const linkRect = link.getBoundingClientRect();
+    return {
+      lastChild: head.lastElementChild === link,
+      rightAligned: Math.abs(headRect.right - linkRect.right) <= 1,
+      afterTitle: linkRect.left >= title.getBoundingClientRect().right,
+      contextLink: document.querySelector('a[href="#context"]') !== null,
+      checkpointCard: document.querySelector('#checkpoint-rollback') !== null,
+    };
+  })()`);
+  assert.equal(layout.lastChild, true, 'chat link closes the current-session title row');
+  assert.equal(layout.rightAligned, true, 'chat link sits at the right edge');
+  assert.equal(layout.afterTitle, true, 'chat link follows the title');
+  assert.equal(layout.contextLink, false);
+  assert.equal(layout.checkpointCard, false);
+
+  // Manual rename wins immediately, survives a reload and is never replaced by
+  // the automatic first-message summary.
+  await evaluate('document.querySelector("#session-name").value = "Manual release plan"; document.querySelector("#session-rename-form").requestSubmit()');
+  await until(() => text('#session-rename-status').then((value) => value.includes('已保存会话名称')), 'rename saved');
+  data = await store();
+  assert.equal(data.web.find((session) => session.id === firstId).title, 'Manual release plan');
+  assert.equal(data.web.find((session) => session.id === firstId).title_source, 'manual');
+  assert.match(await text('#session-history'), /Manual release plan/);
+  await run('Page.reload');
+  await ready('sessions');
+  assert.match(await text('#session-summary'), /Manual release plan/);
+  assert.match(await text('#session-summary'), /手动重命名/);
+  assert.equal(await evaluate('document.querySelector("#session-history a[aria-current=page]").dataset.sessionId'), firstId);
+
+  // Switching to the other session from the detail history swaps the card and
+  // keeps that session's own automatic title after a reload.
+  await evaluate(`document.querySelector('#session-history a[data-session-id="${secondId}"]').click()`);
+  await until(() => evaluate(`new URL(location.href).searchParams.get('session') === ${json(secondId)}`), 'second detail session');
+  await ready('sessions');
+  assert.match(await text('#session-summary'), /Triage flaky tests/);
+  assert.equal(await evaluate('document.querySelector("#session-history a[aria-current=page]").dataset.sessionId'), secondId);
+  assert.doesNotMatch(await text('#session-summary'), /Manual release plan/);
+  await run('Page.reload');
+  await ready('sessions');
+  assert.match(await text('#session-summary'), /Triage flaky tests/);
+  assert.match(await text('#session-summary'), /首条消息自动概括/);
+
+  // Browser workspace preferences: default plus per-session override, displayed
+  // with the override -> default priority and never claimed to be effective.
+  const defaultPath = 'D:\\projects\\default';
+  const overridePath = 'D:\\projects\\override';
+  await navigate(`/html/sessions.html?mode=web&session=${encodeURIComponent(firstId)}`, 'sessions');
+  assert.equal(await evaluate('document.querySelector("#workspace-session").disabled'), false);
+  await evaluate(`(() => {
+    document.querySelector('#workspace-default').value = ${json(defaultPath)};
+    document.querySelector('#workspace-session').value = ${json(overridePath)};
+    document.querySelector('#workspace-form').requestSubmit();
+  })()`);
+  await until(() => text('#workspace-precedence').then((value) => value.includes(overridePath)), 'workspace preference saved');
+  assert.match(await text('#workspace-precedence'), /当前会话覆盖 → 默认工作区/);
+  assert.match(await text('#workspace-precedence'), /否：浏览器偏好不会提交到运行请求/);
+  assert.match(await text('#workspace-runtime'), /--workspace/);
+  assert.match(await text('#workspace-runtime'), /不会提交到运行或继续请求/);
+  assert.deepEqual(await evaluate('JSON.parse(localStorage.getItem("toy-harness.web.workspace.v1"))'),
+    { default: defaultPath, sessions: { [firstId]: overridePath } });
+  assert.equal(await evaluate('sessionStorage.getItem("toy-harness.web.workspace.v1")'), null);
+
+  await evaluate('document.querySelector("#workspace-clear-session").click()');
+  await until(() => text('#workspace-precedence').then((value) => value.includes(defaultPath) &&
+    !value.includes(overridePath)), 'session override cleared');
+  assert.equal(await evaluate('document.querySelector("#workspace-session").value'), '');
+  assert.match(await text('#workspace-precedence'), /偏好来源默认工作区/);
+  await run('Page.reload');
+  await ready('sessions');
+  assert.equal(await evaluate('document.querySelector("#workspace-default").value'), defaultPath);
+  assert.match(await text('#workspace-precedence'), /偏好来源默认工作区/);
+  await evaluate('document.querySelector("#workspace-clear-default").click()');
+  await until(() => text('#workspace-precedence').then((value) => value.includes('未设置')), 'default workspace cleared');
+  assert.equal(await evaluate('document.querySelector("#workspace-clear-default").disabled'), true);
+
+  // The settings page offers the same browser-only controls beside runtime facts.
+  await navigate(`/html/settings.html?mode=web&session=${encodeURIComponent(firstId)}`, 'settings');
+  await evaluate('document.querySelector("#runtime-tab").click()');
+  await until(() => evaluate('document.querySelector("#runtime-panel").checkVisibility()'), 'runtime tab');
+  const settingsPath = 'D:\\projects\\settings';
+  await evaluate(`(() => {
+    document.querySelector('#workspace-default').value = ${json(settingsPath)};
+    document.querySelector('#workspace-form').requestSubmit();
+  })()`);
+  await until(() => evaluate(`JSON.parse(localStorage.getItem("toy-harness.web.workspace.v1")).default === ${json(settingsPath)}`),
+    'settings workspace preference saved');
+  assert.match(await text('#workspace-precedence'), /偏好来源默认工作区/);
+  assert.match(await text('#workspace-runtime'), /--workspace/);
+  assert.match(await text('#workspace-precedence'), /否：浏览器偏好不会提交到运行请求/);
+
+  // A saved preference does not rename an existing session.
+  await navigate(`/html/index.html?mode=web&session=${encodeURIComponent(firstId)}`, 'chat');
+  await send('message after saving preferences');
+  data = await store();
+  assert.equal(data.web.find((session) => session.id === firstId).title, 'Manual release plan');
+
+  // The detail page still fits a narrow viewport with the history column, the
+  // title-row chat link and the workspace card all reachable.
+  await navigate(`/html/sessions.html?mode=web&session=${encodeURIComponent(firstId)}`, 'sessions');
+  await run('Emulation.setDeviceMetricsOverride', { width: 320, height: 820, deviceScaleFactor: 1, mobile: false });
+  const narrow = await evaluate(`({
+    fits: document.documentElement.scrollWidth <= innerWidth,
+    history: document.querySelector('#session-history').checkVisibility(),
+    chatLink: document.querySelector('#session-chat-link').checkVisibility(),
+    workspace: document.querySelector('#workspace-form').checkVisibility(),
+    offenders: [...document.querySelectorAll('#page *')].filter((node) => {
+      const rect = node.getBoundingClientRect();
+      return rect.width > 0 && rect.right > innerWidth + 0.5;
+    }).slice(0, 5).map((node) => node.className || node.tagName),
+  })`);
+  assert.equal(narrow.fits, true);
+  assert.equal(narrow.history, true);
+  assert.equal(narrow.chatLink, true);
+  assert.equal(narrow.workspace, true);
+  assert.deepEqual(narrow.offenders, []);
+  await run('Emulation.clearDeviceMetricsOverride');
+
+  assert.deepEqual(exceptions, []);
 });
 
 test('browser: real approval queue survives refresh, resumes once and records denial', {
@@ -866,8 +1065,10 @@ test('browser: refresh restores the latest round and queue deep links target ope
     'document.querySelector("#operation-search").dispatchEvent(new Event("input"))');
   await until(() => evaluate('document.querySelectorAll("#operation-list [data-operation-id]").length === 0'),
     'non-matching keyword hides every row');
-  // A round-unique keyword narrows the queue to that round only.
-  await evaluate('document.querySelector("#operation-search").value = "first ordinary round"; ' +
+  // A round-unique keyword narrows the queue to that round only.  The turn id is
+  // used instead of the first prompt because that prompt is now the session's
+  // automatic title and the queue search also matches session titles.
+  await evaluate('document.querySelector("#operation-search").value = ' + JSON.stringify(firstTurnId) + '; ' +
     'document.querySelector("#operation-search").dispatchEvent(new Event("input"))');
   await until(() => evaluate('document.querySelectorAll("#operation-list [data-operation-id]").length > 0'),
     'matching keyword restores rows');

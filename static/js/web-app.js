@@ -3,7 +3,7 @@ import { code, el, kv, table } from './views.js';
 import { createWebService } from './web-service.js';
 import { operationApprovalId, operationLink, operationRoute, projectArchivedOperations, projectHistoryOperations, projectTurnOperations, resolveOperationTarget } from './operation-model.js';
 import { mountProviderSettings } from './settings-provider.js';
-import { createBrowserSession, findBrowserSession, latestTurn, loadSessionHistory, renameBrowserSession, saveSessionHistory, stableTurnId, turnAnchor, turnForRun } from './session-history.js';
+import { autoNameBrowserSession, createBrowserSession, findBrowserSession, latestTurn, loadSessionHistory, renameBrowserSession, saveSessionHistory, stableTurnId, turnAnchor, turnForRun } from './session-history.js';
 import { searchBrowserSessions, searchHref, sessionTurnMatches } from './session-search.js';
 import { renderMarkdown } from './markdown.js';
 import { bindChatInput } from './chat-input.js';
@@ -30,11 +30,7 @@ function writeToolPrefs(value) {
 }
 function selectedTools() { return readToolPrefs() ?? ['read_file', 'list_files']; }
 function requestTools() { return readToolPrefs() ?? undefined; }
-const descriptions = {
-  sessions: 'Web 详情使用浏览器本地历史；服务端未提供恢复、检查点或回滚能力。',
-  checkpoints: 'Web 不提供检查点或回滚操作。',
-  context: 'Web 不提供模型上下文查看或轮次恢复；每次请求只发送当前问题。',
-};
+const WORKSPACE_PREFS = 'toy-harness.web.workspace.v1';
 
 function report(message = '') {
   $('error').textContent = message;
@@ -43,8 +39,8 @@ function report(message = '') {
 
 function announced(message) { $('status').textContent = message; }
 
-function createSession(title = '新会话') {
-  const row = createBrowserSession(title); sessions.unshift(row); saveSessionHistory(sessions); return row;
+function createSession() {
+  const row = createBrowserSession(); sessions.unshift(row); saveSessionHistory(sessions); return row;
 }
 function currentSession() {
   const requested = new URLSearchParams(location.search).get('session');
@@ -69,6 +65,12 @@ function detailUrl(id, anchor = '') {
   if (id) url.searchParams.set('session', id);
   if (anchor) url.hash = anchor;
   return `${url.pathname}${url.search}${url.hash}`;
+}
+// The left history column is a session switcher.  On the chat pages it opens the
+// conversation; on the detail page it must stay on the detail page and swap the
+// shown session, otherwise the history column would leave the page it serves.
+function sessionHref(id, anchor = '') {
+  return route === 'sessions' ? detailUrl(id, anchor) : sessionUrl(id, anchor);
 }
 function settingsUrl(id) {
   const url = new URL('settings.html', location.href);
@@ -98,14 +100,13 @@ function renderNavigation() {
     selector.onchange = () => location.assign(sessionUrl(selector.value));
   }
   const history = $('session-history');
-  history.hidden = route === 'sessions';
+  // The detail page keeps the shared history column: it is the only way to jump
+  // between sessions without leaving the detail view.
+  history.hidden = false;
   history.replaceChildren(...sessions.map((session) => el('a', {
-    href: sessionUrl(session.id), 'data-session-id': session.id,
+    href: sessionHref(session.id), 'data-session-id': session.id,
     'aria-current': session.id === currentSessionId ? 'page' : null,
   }, session.title)));
-  for (const link of sidebar?.querySelectorAll('[data-current-session]') ?? []) {
-    link.href = detailUrl(currentSessionId, link.hash.slice(1));
-  }
   const settings = sidebar?.querySelector('.sidebar-foot');
   if (settings) settings.href = settingsUrl(currentSessionId);
 }
@@ -114,37 +115,125 @@ function renderSessionDetail() {
   const session = sessions.find((row) => row.id === currentSessionId);
   if (!session) return;
   const chatLink = $('session-chat-link');
-  if (chatLink) chatLink.href = sessionUrl(session.id);
-  $('session-summary')?.replaceChildren(...[['会话 ID', session.id], ['消息轮次', session.turns.length],
-    ['状态', '浏览器本地历史'], ['最近更新', new Date(session.updated_at).toLocaleString()]]
+  if (chatLink) {
+    chatLink.href = sessionUrl(session.id);
+    chatLink.hidden = false;
+  }
+  const nameSource = session.title_source === 'manual' ? '手动重命名'
+    : session.title_source === 'auto' ? '首条消息自动概括' : '默认名称';
+  $('session-summary')?.replaceChildren(...[['会话 ID', session.id], ['会话名称', session.title],
+    ['名称来源', nameSource], ['消息轮次', session.turns.length], ['状态', '浏览器本地历史'],
+    ['最近更新', new Date(session.updated_at).toLocaleString()]]
     .flatMap(([key, value]) => [el('dt', {}, key), el('dd', {}, value)]));
-  $('recovery-action')?.replaceChildren(el('p', { class: 'notice' },
-    '真实 Web 服务未提供恢复、检查点或回滚 API；当前详情仅展示浏览器保存的历史，不能伪造服务端状态。'));
-  $('context-recovery-action')?.replaceChildren(el('p', { class: 'notice' },
-    'Web 每轮只提交当前问题。上下文、恢复和检查点能力尚未由正式后端提供；本页保留当前会话的可审计正文。'));
-  $('checkpoint-session')?.replaceChildren(session.title);
-  $('checkpoint-count')?.replaceChildren(`${session.turns.length} 个轮次`);
-  $('checkpoint-list')?.replaceChildren(el('p', { class: 'empty' }, '正式 Web 服务未提供检查点。'));
-  $('rollback-result')?.replaceChildren(el('p', { class: 'notice' }, '真实 Web 服务未提供回滚接口。'));
-  const checkpointForm = $('checkpoint-form');
-  checkpointForm?.addEventListener('submit', (event) => event.preventDefault());
-  checkpointForm?.querySelectorAll('input, button').forEach((control) => { control.disabled = true; });
-  $('checkpoint-scope')?.setAttribute('disabled', '');
-  $('rollback-target')?.setAttribute('disabled', '');
-  $('rollback-review')?.setAttribute('disabled', '');
-  $('note')?.replaceChildren('Web 模式没有本地便笺写入。');
-  $('context-session')?.replaceChildren(session.title);
-  $('turn-summary')?.replaceChildren(...[['会话状态', '本地历史'], ['未完成轮次', '无（单轮请求）'],
-    ['消息轮次', session.turns.length]].flatMap(([key, value]) => [el('dt', {}, key), el('dd', {}, value)]));
+  const form = $('session-rename-form');
+  if (form) {
+    form.elements.name.value = session.title;
+    form.elements.name.disabled = false;
+    form.querySelector('button').disabled = false;
+  }
 }
 
 function initSessionPage() {
+  // Workspace preferences are browser-only and exist independently of any
+  // selected session, so mount them before the empty-state early return.
+  initWorkspacePreferences();
+  const chatLink = $('session-chat-link');
   if (!currentSessionId) {
     $('session-detail-content')?.setAttribute('hidden', '');
     $('session-empty')?.removeAttribute('hidden');
+    if (chatLink) chatLink.hidden = true;
     return;
   }
   renderSessionDetail();
+  $('session-rename-form')?.addEventListener('submit', (event) => {
+    event.preventDefault();
+    const session = sessions.find((row) => row.id === currentSessionId);
+    if (!session) return;
+    try {
+      renameBrowserSession(session, event.currentTarget.elements.name.value);
+      saveSessionHistory(sessions);
+      renderNavigation();
+      renderSessionDetail();
+      $('session-rename-status').textContent = '已保存会话名称。';
+    } catch (error) { $('session-rename-status').textContent = error.message; }
+  });
+}
+
+// Browser-only workspace preferences.  The server always reads the directory it
+// was started with (`--workspace`); these values are persisted for the browser
+// UI only and are never attached to run or resume requests.
+function readWorkspacePrefs() {
+  try {
+    const value = JSON.parse(localStorage.getItem(WORKSPACE_PREFS) || '{}');
+    const overrides = value?.sessions && typeof value.sessions === 'object' && !Array.isArray(value.sessions)
+      ? Object.fromEntries(Object.entries(value.sessions).filter(([, item]) => typeof item === 'string'))
+      : {};
+    return { default: typeof value?.default === 'string' ? value.default : '', sessions: overrides };
+  } catch {
+    $('storage-warning').hidden = false;
+    return { default: '', sessions: {} };
+  }
+}
+
+function writeWorkspacePrefs(prefs) {
+  localStorage.setItem(WORKSPACE_PREFS, JSON.stringify(prefs));
+}
+
+function initWorkspacePreferences() {
+  const form = $('workspace-form');
+  if (!form) return;
+  const defaultInput = $('workspace-default');
+  const sessionInput = $('workspace-session');
+  const status = $('workspace-status');
+  const clearDefault = $('workspace-clear-default');
+  const clearSession = $('workspace-clear-session');
+  const render = () => {
+    const prefs = readWorkspacePrefs();
+    const override = currentSessionId ? prefs.sessions[currentSessionId] ?? '' : '';
+    defaultInput.value = prefs.default;
+    sessionInput.value = override;
+    sessionInput.disabled = !currentSessionId;
+    if (clearSession) clearSession.disabled = !currentSessionId || !override;
+    if (clearDefault) clearDefault.disabled = !prefs.default;
+    const source = override ? '当前会话覆盖' : prefs.default ? '默认工作区' : '未设置';
+    const effective = override || prefs.default;
+    $('workspace-precedence')?.replaceChildren(...[
+      ['生效顺序', '当前会话覆盖 → 默认工作区'],
+      ['当前生效偏好', effective || '未设置'],
+      ['偏好来源', source],
+      ['是否已生效', '否：浏览器偏好不会提交到运行请求'],
+    ].flatMap(([key, value]) => [el('dt', {}, key), el('dd', {}, value)]));
+  };
+  const save = (prefs, message) => {
+    try {
+      writeWorkspacePrefs(prefs);
+      render();
+      status.textContent = message;
+    } catch { status.textContent = '无法保存浏览器偏好；请检查浏览器存储权限。'; }
+  };
+  form.addEventListener('submit', (event) => {
+    event.preventDefault();
+    const prefs = readWorkspacePrefs();
+    prefs.default = defaultInput.value.trim();
+    if (currentSessionId) {
+      const override = sessionInput.value.trim();
+      if (override) prefs.sessions[currentSessionId] = override;
+      else delete prefs.sessions[currentSessionId];
+    }
+    save(prefs, '已保存浏览器工作区偏好；实际运行目录不变。');
+  });
+  clearSession?.addEventListener('click', () => {
+    if (!currentSessionId) return;
+    const prefs = readWorkspacePrefs();
+    delete prefs.sessions[currentSessionId];
+    save(prefs, '已清除当前会话覆盖，回退到默认工作区偏好。');
+  });
+  clearDefault?.addEventListener('click', () => {
+    const prefs = readWorkspacePrefs();
+    prefs.default = '';
+    save(prefs, '已清除默认工作区偏好。');
+  });
+  render();
 }
 
 function sortToolsByName(tools) {
@@ -178,7 +267,7 @@ function initSidebar(sidebar) {
   sidebar.querySelector('.nav-label').textContent = '本机 Web';
   const history = $('session-history');
   history.setAttribute('aria-label', 'Web 会话历史');
-  history.replaceChildren(...sessions.map((s) => el('a', { href: sessionUrl(s.id), 'data-session-id': s.id, 'aria-current': s.id === currentSessionId ? 'page' : null }, s.title)));
+  history.replaceChildren(...sessions.map((s) => el('a', { href: sessionHref(s.id), 'data-session-id': s.id, 'aria-current': s.id === currentSessionId ? 'page' : null }, s.title)));
   $('global-search').oninput = () => renderSearch($('global-search-results'), searchRows($('global-search').value));
   const settings = sidebar.querySelector('.sidebar-foot');
   settings.setAttribute('aria-label', 'Web 设置');
@@ -362,9 +451,14 @@ function initChat() {
       session = createSession();
       currentSessionId = session.id;
       history.replaceState(null, '', sessionUrl(session.id));
-      renderNavigation();
       $('chat-session').textContent = `会话 · ${session.title}`;
     }
+    // DSH names a session at the first prompt.  The summary is generated in the
+    // browser from the first non-empty user message only; later rounds keep the
+    // established title and a manual rename always wins.
+    autoNameBrowserSession(session, prompt);
+    renderNavigation();
+    $('chat-session').textContent = `会话 · ${session.title}`;
     const ownerId = currentSessionId;
     const turn = { id: stableTurnId(), prompt, response: '', events: [], created_at: Date.now(), status: 'running' };
     session.turns.push(turn); session.updated_at = Date.now(); saveSessionHistory(sessions); renderHistory();
@@ -866,7 +960,10 @@ function initSettings(provider) {
   const renderCurrent = () => {
     const session = current();
     $('current-session-summary')?.replaceChildren(...(session ? [
-      ...[['会话 ID', session.id], ['会话名称', session.title], ['消息轮次', session.turns.length]]
+      ...[['会话 ID', session.id], ['会话名称', session.title],
+        ['名称来源', session.title_source === 'manual' ? '手动重命名'
+          : session.title_source === 'auto' ? '首条消息自动概括' : '默认名称'],
+        ['消息轮次', session.turns.length]]
         .flatMap(([key, value]) => [el('dt', {}, key), el('dd', {}, value)]),
     ] : [el('p', { class: 'empty' }, '尚未创建会话；发送首条非空消息后才会创建。')]));
     const form = $('current-session-form');
@@ -888,6 +985,7 @@ function initSettings(provider) {
     } catch (error) { $('current-session-status').textContent = error.message; }
   });
   renderCurrent();
+  initWorkspacePreferences();
   const editor = mountProviderSettings({ get: service.getProviderSettings,
     save: service.saveProviderSettings, report });
   void editor.load().catch((error) => report(`无法加载 Provider 设置：${error.message}`));
@@ -1028,10 +1126,12 @@ async function start() {
         : (route === 'sessions' ? requestedSession() : currentSession())?.id;
     }
     if (route === 'context' || route === 'checkpoints') {
+      // Both pages only described capabilities the Web service does not expose.
+      // Their navigation entries are gone, so an old bookmark lands on the kept
+      // session detail instead of a permanently disabled card.
       const target = new URL('sessions.html', location.href);
       target.searchParams.set('mode', 'web');
       if (currentSessionId) target.searchParams.set('session', currentSessionId);
-      target.hash = route === 'context' ? 'context' : 'checkpoint-rollback';
       location.replace(target.href);
       return;
     }
@@ -1040,21 +1140,16 @@ async function start() {
       initSidebar(sidebar);
     }
     renderNavigation();
-    if (Object.hasOwn(descriptions, route) && !['sessions', 'context', 'checkpoints'].includes(route)) {
-      page.replaceChildren(el('section', { class: 'card panel stack' }, el('h2', {}, 'Web 尚未接入'),
-        el('p', { class: 'empty' }, descriptions[route])));
-    } else {
-      const provider = route === 'sessions' ? null : await service.getRuntime();
-      if (provider) mode.textContent = provider === 'offline' ? 'Web 模式 · 离线' : 'Web 模式 · 已配置 Provider';
-      if (route === 'chat') initChat();
-      else if (route === 'sessions') initSessionPage();
-      else if (route === 'tasks') initTasks();
-      else if (route === 'approvals') await initApprovals();
-      else if (route === 'audit') await initAudit();
-      else if (route === 'subagents') await initSubagents();
-      else if (route === 'tools') initTools(await service.listTools());
-      else if (route === 'settings') initSettings(provider);
-    }
+    const provider = route === 'sessions' ? null : await service.getRuntime();
+    if (provider) mode.textContent = provider === 'offline' ? 'Web 模式 · 离线' : 'Web 模式 · 已配置 Provider';
+    if (route === 'chat') initChat();
+    else if (route === 'sessions') initSessionPage();
+    else if (route === 'tasks') initTasks();
+    else if (route === 'approvals') await initApprovals();
+    else if (route === 'audit') await initAudit();
+    else if (route === 'subagents') await initSubagents();
+    else if (route === 'tools') initTools(await service.listTools());
+    else if (route === 'settings') initSettings(provider);
     page.hidden = false;
   } catch (cause) {
     report(`无法加载 Web 页面：${cause.message}`);
