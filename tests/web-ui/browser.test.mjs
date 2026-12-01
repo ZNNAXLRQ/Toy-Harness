@@ -182,6 +182,27 @@ async function terminateProcessTree(child) {
   await Promise.race([exited, sleep(10_000)]);
 }
 
+// Node's `rm` retries a locked path with exponential backoff, so a Chromium
+// profile still holding a memory-mapped spellcheck dictionary burns ~100s and
+// then fails a case whose assertions already passed.  Retry on a short fixed
+// cadence instead, and treat a still-locked temp tree as reclaimable by the OS
+// rather than a test failure.
+const PROFILE_CLEANUP_TIMEOUT_MS = 15_000;
+const PROFILE_CLEANUP_RETRY_MS = 200;
+
+async function removeProfile(dir, { timeoutMs = PROFILE_CLEANUP_TIMEOUT_MS } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    try {
+      await rm(dir, { recursive: true, force: true });
+      return true;
+    } catch {
+      if (Date.now() >= deadline) return false;
+      await sleep(PROFILE_CLEANUP_RETRY_MS);
+    }
+  }
+}
+
 async function browser(t, executable) {
   const profile = await mkdtemp(join(tmpdir(), 'toy-harness-browser-'));
   const logPath = join(profile, 'chrome-stderr.log');
@@ -192,9 +213,14 @@ async function browser(t, executable) {
   await log.close();
   let launchError;
   process.once('error', (error) => { launchError = error; });
+  let shutdown;
+  // Shutdown runs in this hook before the socket is closed below, so the
+  // graceful `Browser.close` still has a live DevTools session to use.  A
+  // failed launch never defines it, and then the hard kill is the cleanup.
   t.after(async () => {
+    if (shutdown) { await shutdown(); return; }
     await terminateProcessTree(process);
-    await rm(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    await removeProfile(profile);
   });
   let started;
   try {
@@ -284,6 +310,13 @@ async function browser(t, executable) {
     await run('Runtime.enable');
     await run('Network.enable');
     return run;
+  };
+  shutdown = async () => {
+    // Chrome flushes and unmaps its profile (including spellcheck dictionaries)
+    // only on a clean shutdown; the kill below covers a wedged renderer.
+    await Promise.race([command('Browser.close').catch(() => undefined), sleep(5_000)]);
+    await terminateProcessTree(process);
+    await removeProfile(profile);
   };
   return { tab, exceptions, requests };
 }
@@ -586,6 +619,37 @@ test('browser: real approval queue survives refresh, resumes once and records de
   await until(() => evaluate(`document.querySelectorAll('#approval-audit [data-audit-id]').length === 2`), 'denial audit');
   assert.equal(await readFile(join(workspace, 'approval-demo.txt'), 'utf8'), 'preserved before denial');
   assert.match(await text('#approval-audit'), /已拒绝/);
+
+  // The demo reuses one call id in both rounds.  A link from an older build only
+  // carries that call id, so it cannot pick a round: keep both candidates
+  // visible, claim nothing and focus nothing.
+  const decided = await evaluate(`[...document.querySelectorAll('#approval-list [data-approval-id]')]
+    .map((row) => ({ id: row.dataset.approvalId, status: row.dataset.status,
+      run: row.dataset.runId, call: row.dataset.callId }))`);
+  assert.equal(decided.length, 2, 'both decided approvals stay in the queue');
+  assert.deepEqual([...new Set(decided.map(({ call }) => call))], ['offline-write-approval']);
+  assert.deepEqual(decided.map(({ status }) => status).sort(), ['approved', 'denied']);
+  assert.equal(new Set(decided.map(({ run }) => run)).size, 2, 'the reused call id belongs to two runs');
+  await navigate(`/html/approvals.html?mode=web&session=${encodeURIComponent(sessionId)}` +
+    '&operation=offline-write-approval#review', 'approvals');
+  await until(() => evaluate(`document.querySelectorAll('#approval-list [data-approval-id]').length === 2`),
+    'ambiguous old link keeps both candidates');
+  assert.doesNotMatch(await text('#approval-notice'), /已定位审批/);
+  assert.match(await text('#approval-notice'), /多个轮次/);
+  assert.equal(await evaluate('document.querySelector("[data-focused=true]") === null'), true,
+    'an ambiguous old link marks no row as located');
+  assert.equal(await evaluate('document.querySelector("#approval-list [aria-current]") === null'), true);
+  assert.equal(await evaluate('document.activeElement?.dataset.approvalId ?? null'), null);
+  // The real approval id disambiguates the same call id and focuses exactly it.
+  const chosen = decided.find(({ status }) => status === 'denied');
+  await navigate(`/html/approvals.html?mode=web&session=${encodeURIComponent(sessionId)}` +
+    `&operation=${encodeURIComponent(chosen.call)}&approval=${encodeURIComponent(chosen.id)}#review`, 'approvals');
+  await until(() => evaluate(`document.querySelectorAll('#approval-list [data-approval-id]').length === 1`),
+    'real approval id isolates one row');
+  await until(() => evaluate(`document.activeElement?.dataset.approvalId === ${JSON.stringify(chosen.id)}`),
+    'isolated approval focused');
+  assert.equal(await text('#approval-notice').then((value) => value.includes(chosen.id)), true);
+  assert.equal(await evaluate('document.querySelector("[data-focused=true]")?.dataset.approvalId'), chosen.id);
   assert.deepEqual(exceptions, []);
 });
 
@@ -671,5 +735,276 @@ test('browser: real subagent delegation streams, shows the summary and re-querie
   await until(() => text('#subagent-count').then((value) => value === '1 条'), 'workspace scope restores the run');
   assert.match(await text('#subagent-results'), /Offline subagent read-only review complete\./);
   assert.match(await text('#subagent-detail'), /允许工具/);
+  assert.deepEqual(exceptions, []);
+});
+
+test('browser: refresh restores the latest round and queue deep links target operations and approvals', {
+  timeout: 300_000,
+}, async (t) => {
+  assert.equal(typeof WebSocket, 'function', 'Browser acceptance requires Node.js 22+');
+  const { origin } = await offlineServer(t);
+  const { tab, exceptions } = await browser(t, browserExecutable());
+  const run = await tab();
+  const evaluate = (expression) => evaluateIn(run, expression);
+  const text = (selector) => evaluate(`document.querySelector(${JSON.stringify(selector)})?.textContent ?? ''`);
+  const ready = (page) => until(() => evaluate(`document.querySelector('#page[data-page="${page}"]:not([hidden])[aria-busy="false"]') !== null`), page);
+  const navigate = async (path, page) => { await run('Page.navigate', { url: `${origin}${path}` }); await ready(page); };
+  const settled = () => until(() => evaluate('!document.querySelector("#send").disabled'), 'run settled');
+  const send = async (prompt) => {
+    await evaluate(`document.querySelector('#message').value = ${JSON.stringify(prompt)};
+      document.querySelector('#composer').requestSubmit()`);
+    await settled();
+  };
+
+  await navigate('/html/index.html?mode=web#new-session', 'chat');
+  await send('first ordinary round');
+  await until(() => text('#chat-stream').then((value) => value.includes('Offline demonstration finished')), 'first round answer');
+  const sessionId = await evaluate('document.querySelector("#session-history a").dataset.sessionId');
+  assert.ok(sessionId);
+  const firstTurnId = await evaluate(`JSON.parse(sessionStorage.getItem('toy-harness.web.sessions.v3'))
+    .web.find((session) => session.id === ${JSON.stringify(sessionId)}).turns[0].id`);
+  const firstCallIds = await evaluate(`(() => {
+    const turn = JSON.parse(sessionStorage.getItem('toy-harness.web.sessions.v3'))
+      .web.find((session) => session.id === ${JSON.stringify(sessionId)}).turns[0];
+    return [...new Set(turn.events.map((event) => event.call_id).filter(Boolean))];
+  })()`);
+  assert.ok(firstTurnId && firstCallIds.length, 'the first round persisted its turn and call ids');
+
+  // Enable the approval-gated tool only after the ordinary round.
+  await navigate('/html/tools.html?mode=web', 'tools');
+  await until(() => evaluate('document.querySelector(\'input[aria-label="write_file 工具开关"]\') !== null'), 'write toggle');
+  await evaluate('document.querySelector(\'input[aria-label="write_file 工具开关"]\').click()');
+  await navigate(`/html/index.html?mode=web&session=${encodeURIComponent(sessionId)}`, 'chat');
+  await until(() => text('#operation-stream').then((value) => value.includes('list_files')), 'first round operations restored');
+  assert.match(await text('#chat-stream'), /first ordinary round/);
+  assert.equal(await evaluate('document.querySelector("#chat-stream [data-turn-history]") === null'), true, 'one round has no history region yet');
+  // The live round is never duplicated in the archived operation block.
+  assert.equal(await evaluate('document.querySelectorAll("#operation-history [data-operation-id]").length'), 0,
+    'the only round is live, not archived');
+  assert.match(await text('#operation-history'), /还没有历史操作/);
+
+  await send('second approval round');
+  await until(() => text('#chat-stream').then((value) => value.includes('等待审批')), 'second waiting round');
+  const chatLayout = await evaluate(`({
+    current: document.querySelectorAll('#chat-stream [data-turn-region="current"][data-turn-id]').length,
+    history: document.querySelectorAll('#chat-stream [data-turn-history] [data-turn-id]').length,
+    turns: new Set([...document.querySelectorAll('#chat-stream [data-turn-id]')].map((node) => node.dataset.turnId)).size,
+  })`);
+  assert.equal(chatLayout.turns, 2);
+  assert.equal(chatLayout.history, 2, 'previous round has a prompt and an answer in its history region');
+  assert.equal(chatLayout.current, 2, 'the waiting round keeps its prompt and status answer in the current region');
+
+  // The right card archives the previous round under the live one: its links
+  // carry the first round's session, turn and call ids only.
+  const archived = await evaluate(`[...document.querySelectorAll('#operation-history [data-operation-id]')]
+    .map((node) => ({ operation: node.dataset.operationId, session: node.dataset.sessionId,
+      turn: node.dataset.turnId, approval: node.dataset.approvalId,
+      queue: node.dataset.queue, href: node.getAttribute('href') }))`);
+  assert.ok(archived.length > 0, 'the previous round is archived under the current round');
+  assert.equal(archived.every(({ session, turn }) => session === sessionId && turn === firstTurnId), true,
+    'archived links only carry the previous round of this session');
+  assert.equal(archived.every(({ approval }) => approval === ''), true,
+    'the ordinary round archives no approval ids');
+  const firstOperation = archived.find(({ operation, queue }) => queue === 'operation' && firstCallIds.includes(operation));
+  assert.ok(firstOperation, 'a tool call from the first round keeps its own link');
+  assert.match(firstOperation.href, /tasks\.html/);
+  assert.match(firstOperation.href, new RegExp(`turn=${encodeURIComponent(firstTurnId)}`));
+  assert.match(firstOperation.href, new RegExp(`session=${encodeURIComponent(sessionId)}`));
+
+  // A refresh rebuilds the latest round (including its pending approval) while
+  // keeping the previous round under the independent history region.
+  await run('Page.reload');
+  await ready('chat');
+  await until(() => text('#operation-stream').then((value) => value.includes('write_file')), 'restored pending approval operation');
+  assert.match(await text('#chat-stream'), /second approval round/);
+  assert.match(await text('#chat-stream'), /first ordinary round/);
+  assert.equal(await evaluate('document.querySelectorAll("#chat-stream [data-turn-history] [data-turn-id]").length'), 2);
+  // The live round's own link is the approval-queue entry for the real server
+  // approval; the ordinary queue must not expose a second copy of this call.
+  await until(() => evaluate(`document.querySelector('#operation-stream a.operation-link[href*="approvals.html"]') !== null`),
+    'live pending approval link');
+  const pending = await evaluate(`(() => {
+    const link = document.querySelector('#operation-stream a.operation-link[href*="approvals.html"]');
+    const row = link?.closest('[data-operation-id]');
+    return row && { id: row.dataset.operationId, approval: row.dataset.approvalId,
+      href: link.getAttribute('href') };
+  })()`);
+  assert.ok(pending?.approval, 'the live round carries the real approval id');
+  assert.match(pending.href, /approvals\.html/);
+  assert.match(pending.href, new RegExp(`approval=${encodeURIComponent(pending.approval)}`));
+  assert.deepEqual(await evaluate(`[...document.querySelectorAll('#operation-history [data-operation-id]')]
+    .map((node) => [node.dataset.turnId, node.dataset.operationId])`),
+  archived.map(({ turn, operation }) => [turn, operation]), 'refresh rebuilds the same archived history section');
+  const turnIds = await evaluate(`JSON.parse(sessionStorage.getItem('toy-harness.web.sessions.v3'))
+    .web.find((session) => session.id === ${JSON.stringify(sessionId)}).turns.map((turn) => turn.id)`);
+  assert.equal(turnIds.length, 2);
+  // The ordinary queue keeps both rounds but never repeats a call that carries
+  // a real approval id; those calls route to the approval queue instead.
+  await navigate(`/html/tasks.html?mode=web&session=${encodeURIComponent(sessionId)}`, 'tasks');
+  await until(() => evaluate('document.querySelectorAll("#operation-list [data-operation-id]").length > 0'), 'operation rows');
+  assert.equal(await evaluate(`[...document.querySelectorAll('#operation-list [data-operation-id]')]
+    .every((row) => row.dataset.sessionId === ${JSON.stringify(sessionId)})`), true);
+  assert.deepEqual(await evaluate(`[...new Set([...document.querySelectorAll('#operation-list [data-operation-id]')]
+    .map((row) => row.dataset.turnId))].sort()`), turnIds.slice().sort(),
+  'each row belongs to exactly one persisted turn and both turns are represented');
+  assert.equal(await evaluate(`[...document.querySelectorAll('#operation-list [data-operation-id]')]
+    .filter((row) => row.dataset.approvalId !== '').length`), 0,
+  'approval calls are not repeated in the ordinary queue');
+  assert.equal(await evaluate(`[...document.querySelectorAll('#operation-list [data-operation-id]')]
+    .filter((row) => row.dataset.requiresApproval !== 'false').length`), 0,
+  'every ordinary row is a plain operation');
+
+  const ordinary = await evaluate(`(() => {
+    const row = [...document.querySelectorAll('#operation-list [data-operation-id]')]
+      .find((item) => item.dataset.requiresApproval === 'false');
+    return row && { id: row.dataset.operationId, href: row.querySelector('a.operation-link')?.getAttribute('href') ?? '' };
+  })()`);
+  assert.ok(ordinary?.id, 'ordinary operation row');
+  assert.match(ordinary.href, /tasks\.html/);
+  // Keyword search is exclusive: the old substring bug kept every row.
+  await evaluate('document.querySelector("#operation-search").value = "will never match"; ' +
+    'document.querySelector("#operation-search").dispatchEvent(new Event("input"))');
+  await until(() => evaluate('document.querySelectorAll("#operation-list [data-operation-id]").length === 0'),
+    'non-matching keyword hides every row');
+  // A round-unique keyword narrows the queue to that round only.
+  await evaluate('document.querySelector("#operation-search").value = "first ordinary round"; ' +
+    'document.querySelector("#operation-search").dispatchEvent(new Event("input"))');
+  await until(() => evaluate('document.querySelectorAll("#operation-list [data-operation-id]").length > 0'),
+    'matching keyword restores rows');
+  assert.equal(await evaluate(`[...document.querySelectorAll('#operation-list [data-operation-id]')]
+    .every((row) => row.dataset.turnId === ${JSON.stringify(firstTurnId)})`), true,
+  'a round-unique keyword keeps only the matching round');
+  // Leave the stale keyword behind; the deep link must reset it before focusing.
+  await navigate(ordinary.href.replace(/^.*\/html\//, '/html/'), 'tasks');
+  await until(() => evaluate(`document.activeElement?.dataset.operationId === ${JSON.stringify(ordinary.id)}`), 'ordinary operation focused');
+  assert.equal(await evaluate('document.querySelector("#operation-search").value'), '');
+  assert.equal(await evaluate("document.querySelector('[data-focused=true]')?.dataset.operationId"), ordinary.id);
+  assert.match(await text('#operation-notice'), new RegExp(ordinary.id));
+
+  // A link archived by the chat page focuses exactly that round and operation,
+  // not the newest round's first row.
+  await navigate(firstOperation.href.replace(/^.*\/html\//, '/html/'), 'tasks');
+  await until(() => evaluate(`document.activeElement?.dataset.operationId === ${JSON.stringify(firstOperation.operation)}`),
+    'archived operation focused');
+  assert.equal(await evaluate('document.querySelector("[data-focused=true]")?.dataset.turnId'), firstTurnId);
+  assert.equal(await evaluate("new URLSearchParams(location.search).get('session')"), sessionId);
+  assert.equal(await evaluate("new URLSearchParams(location.search).get('turn')"), firstTurnId);
+  assert.match(await text('#operation-notice'), new RegExp(firstTurnId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+
+  // The live round's approval link lands on the exact server approval and
+  // focuses it; the ordinary queue never offers this call at all.
+  await navigate(`/html/index.html?mode=web&session=${encodeURIComponent(sessionId)}`, 'chat');
+  await until(() => evaluate(`document.querySelector('#operation-stream a.operation-link[href*="approvals.html"]') !== null`),
+    'live approval link');
+  const liveLink = await evaluate(`(() => {
+    const link = document.querySelector('#operation-stream a.operation-link[href*="approvals.html"]');
+    const row = link.closest('[data-operation-id]');
+    return { id: row.dataset.operationId, approval: row.dataset.approvalId, href: link.getAttribute('href') };
+  })()`);
+  assert.equal(liveLink.id, pending.id);
+  assert.equal(liveLink.approval, pending.approval);
+  assert.match(liveLink.href, /approvals\.html/);
+  await evaluate(`document.querySelector('#operation-stream a.operation-link[href*="approvals.html"]').click()`);
+  await ready('approvals');
+  await until(() => evaluate(`document.activeElement?.dataset.approvalId === ${JSON.stringify(pending.approval)}`), 'approval focused');
+  assert.match(await evaluate('location.search'), new RegExp(`approval=${encodeURIComponent(pending.approval)}`));
+  assert.equal(await evaluate('document.querySelector("#approval-filter").value'), '');
+  assert.equal(await evaluate('document.querySelectorAll("#approval-list [data-approval-id]").length'), 1);
+  assert.equal(await text('#approval-notice').then((value) => value.includes(pending.approval)), true);
+  // Approving continues the original run and writes the result back into the
+  // same persisted turn, preserving the session and turn boundary.
+  await evaluate('document.querySelector(\'#approval-list [data-decision="approved"]\').click()');
+  await until(() => evaluate('document.querySelector(\'#approval-list [data-status="approved"]\') !== null'), 'approved row');
+  await until(() => evaluate(`JSON.parse(sessionStorage.getItem('toy-harness.web.sessions.v3'))
+    .web.find((session) => session.id === ${JSON.stringify(sessionId)}).turns.length === 2`), 'two persisted turns');
+  const resumed = await evaluate(`JSON.parse(sessionStorage.getItem('toy-harness.web.sessions.v3'))
+    .web.find((session) => session.id === ${JSON.stringify(sessionId)}).turns[1]`);
+  assert.equal(resumed.id, turnIds[1]);
+  assert.equal(resumed.status, 'completed');
+  assert.match(resumed.response, /Offline demonstration finished/);
+  assert.equal(resumed.run_id, await evaluate('document.querySelector("#approval-list [data-approval-id]").dataset.runId'));
+
+  await navigate(`/html/index.html?mode=web&session=${encodeURIComponent(sessionId)}`, 'chat');
+  assert.match(await text('#chat-stream'), /second approval round/);
+  assert.match(await text('#chat-stream'), /Offline demonstration finished/);
+  assert.equal(await evaluate('document.querySelectorAll("#chat-stream [data-turn-history] [data-turn-id]").length'), 2);
+
+  // With the writer disabled again, a third round archives the approved round;
+  // its archived link must focus the same approval in the approval queue instead
+  // of falling back to the ordinary operation queue.
+  await navigate('/html/tools.html?mode=web', 'tools');
+  await until(() => evaluate('document.querySelector(\'input[aria-label="write_file 工具开关"]\') !== null'), 'write toggle before disable');
+  await evaluate('document.querySelector(\'input[aria-label="write_file 工具开关"]\').click()');
+  assert.equal(await evaluate(`JSON.parse(localStorage.getItem('toy-harness.web.tools.v1')).includes('write_file')`), false);
+  await navigate(`/html/index.html?mode=web&session=${encodeURIComponent(sessionId)}`, 'chat');
+  await send('third ordinary round');
+  await until(() => text('#operation-history').then((value) => value.includes('write_file')), 'approved round archived');
+  const approvalArchive = await evaluate(`(() => {
+    const link = [...document.querySelectorAll('#operation-history [data-operation-id]')]
+      .find((node) => node.dataset.approvalId === ${JSON.stringify(pending.approval)});
+    return link && { operation: link.dataset.operationId, turn: link.dataset.turnId,
+      queue: link.dataset.queue, href: link.getAttribute('href') };
+  })()`);
+  assert.ok(approvalArchive, 'the decided approval keeps its real approval id in the history area');
+  assert.equal(approvalArchive.turn, turnIds[1]);
+  assert.equal(approvalArchive.queue, 'approval');
+  assert.match(approvalArchive.href, /approvals\.html/);
+  assert.match(approvalArchive.href, new RegExp(`approval=${encodeURIComponent(pending.approval)}`));
+  assert.deepEqual(await evaluate(`[...new Set([...document.querySelectorAll('#operation-history [data-turn-id]')]
+    .map((node) => node.dataset.turnId))].sort()`), turnIds.slice().sort(),
+  'both archived rounds stay separate and the live round is not archived');
+  await navigate(approvalArchive.href.replace(/^.*\/html\//, '/html/'), 'approvals');
+  await until(() => evaluate(`document.activeElement?.dataset.approvalId === ${JSON.stringify(pending.approval)}`),
+    'archived approval focused');
+  assert.equal(await evaluate('document.querySelectorAll("#approval-list [data-approval-id]").length'), 1);
+  assert.equal(await text('#approval-notice').then((value) => value.includes(pending.approval)), true);
+
+  // The offline demo reuses the same call id in every round; each round must
+  // keep its own queue row instead of the newest overwriting the older ones.
+  const allTurnIds = await evaluate(`JSON.parse(sessionStorage.getItem('toy-harness.web.sessions.v3'))
+    .web.find((session) => session.id === ${JSON.stringify(sessionId)}).turns.map((turn) => turn.id)`);
+  assert.equal(allTurnIds.length, 3);
+  await navigate(`/html/tasks.html?mode=web&session=${encodeURIComponent(sessionId)}`, 'tasks');
+  await until(() => evaluate('document.querySelectorAll("#operation-list [data-operation-id]").length > 0'), 'three-round rows');
+  assert.deepEqual((await evaluate(`[...document.querySelectorAll('#operation-list [data-operation-id="offline-list"]')]
+    .map((row) => row.dataset.turnId)`)).sort(), allTurnIds.slice().sort(),
+  'a reused call id keeps one queue row per round');
+
+  // A second session keeps its queue rows separate from the first session.
+  await navigate('/html/index.html?mode=web#new-session', 'chat');
+  await send('second session ordinary round');
+  const otherSessionId = await evaluate('document.querySelector("#session-history a").dataset.sessionId');
+  assert.ok(otherSessionId && otherSessionId !== sessionId);
+  // The other session starts its own archive: the first session's two rounds
+  // must not leak into it.
+  await navigate(`/html/index.html?mode=web&session=${encodeURIComponent(otherSessionId)}`, 'chat');
+  assert.equal(await evaluate('document.querySelectorAll("#operation-history [data-operation-id]").length'), 0,
+    'the second session has no archived operations from the first session');
+  assert.match(await text('#operation-history'), /还没有历史操作/);
+  assert.match(await text('#operation-stream'), /Offline demonstration finished|list_files/);
+  await navigate(`/html/tasks.html?mode=web&session=${encodeURIComponent(otherSessionId)}`, 'tasks');
+  await until(() => evaluate('document.querySelectorAll("#operation-list [data-operation-id]").length > 0'), 'second session rows');
+  await evaluate('document.querySelector("#operation-scope").value = "current"; ' +
+    'document.querySelector("#operation-scope").dispatchEvent(new Event("change"))');
+  assert.equal(await evaluate(`[...document.querySelectorAll('#operation-list [data-operation-id]')]
+    .every((row) => row.dataset.sessionId === ${JSON.stringify(otherSessionId)})`), true);
+  assert.equal(await evaluate(`[...document.querySelectorAll('#operation-list [data-operation-id]')]
+    .some((row) => row.dataset.sessionId === ${JSON.stringify(sessionId)})`), false);
+
+  // A link that names a turn but an operation the turn no longer contains is
+  // stale: it must not focus another row of that turn and pass as a match.
+  await navigate(`/html/tasks.html?mode=web&session=${encodeURIComponent(sessionId)}` +
+    `&turn=${encodeURIComponent(allTurnIds[0])}&operation=missing-call`, 'tasks');
+  assert.match(await text('#operation-notice'), /找不到该历史操作/);
+  assert.equal(await evaluate('document.querySelector("[data-focused=true]") === null'), true,
+    'a stale operation link never focuses another row of the same turn');
+  assert.equal(await evaluate('document.activeElement?.dataset.operationId ?? null'), null);
+
+  // Stale queue links from another tab/process show an explicit notice instead
+  // of failing the page or silently showing unrelated data.
+  await navigate('/html/approvals.html?mode=web&session=stale-session&operation=missing-operation&approval=missing-approval', 'approvals');
+  assert.match(await text('#approval-notice'), /找不到该审批记录/);
+  await navigate('/html/tasks.html?mode=web&session=stale-session&operation=missing-operation', 'tasks');
+  assert.match(await text('#operation-notice'), /找不到该历史操作/);
   assert.deepEqual(exceptions, []);
 });

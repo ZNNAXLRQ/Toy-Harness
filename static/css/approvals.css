@@ -171,6 +171,9 @@ dialog[data-variant="approval"] .dialog-actions { margin-top: 36px; }
 label.field:has(> select:empty) { display: none; }
 .record-table tbody tr:hover > :is(th, td) { background: #fbfcfd; }
 #page > .card + .card { margin-top: 14px; }
+#approval-notice { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
+#approval-notice .button { min-height: 30px; }
+#approval-list [data-focused="true"] { outline: 2px solid #416f9a; outline-offset: 3px; background: var(--surface); }
 
 @media (max-width: 650px) {
   .panel, .chat-panel { padding: 14px; }
