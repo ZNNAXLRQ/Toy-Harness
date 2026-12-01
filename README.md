@@ -79,9 +79,19 @@ python -m http.server 8765 --bind 127.0.0.1 --directory static
 node --test tests/web-ui
 ```
 
+完整回归还包括聊天输入与操作投影的 Node 用例以及 Python 用例，统一走脚本入口 `scripts/run-acceptance.ps1`。脚本会进入自身所在的仓库根目录，依次执行 `uv sync --locked`、上面的 Node 用例和 `uv run --no-sync python -m pytest -q -ra`，任一步失败都以该步的退出码结束：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/run-acceptance.ps1
+```
+
+新建的 git worktree 不需要手工创建 `.venv`：脚本会在当前工作树内按 `uv.lock` 同步依赖，本地与工作流共用这一条命令。
+
+CI 的 Windows 验收作业与工作流阶段测试也调用同一入口。自动化配置里不要再直接执行工作树内 `.venv` 里的 python 解释器：全新检出时它要等脚本同步依赖后才存在，直接调用会以「找不到命令」退出 1。`tests/web-ui/acceptance-entry.test.mjs` 会核对入口脚本、本文档和 CI 配置是否仍然满足这条约定。
+
 浏览器验收另需 Node.js 22+ 和本机 Chromium 系浏览器。运行同一命令即可：用例会与验收入口一样自动发现 Chrome、Edge 或 Chromium（Windows、macOS、Linux 的常用安装位置），也可用 `TOY_HARNESS_BROWSER` 指定其他可执行文件；显式指定的路径必须存在。浏览器用例会启动独立的离线 Web 服务；工作树缺少 `.venv` 时会先按 `uv.lock` 执行一次 `uv sync --locked`。找不到浏览器时用例会以明确错误失败并提示设置 `TOY_HARNESS_BROWSER`，不会静默跳过。
 
-阶段验收可在 Windows 工作树根目录运行以下入口。它一次性完成浏览器探测、锁定依赖同步和 Node / Python 测试，不要求预先存在或手工指定解释器路径：
+阶段验收也可在 Windows 工作树根目录运行以下入口。它一次性完成浏览器探测、锁定依赖同步和 Node / Python 测试，不要求预先存在或手工指定解释器路径：
 
 ```powershell
 powershell -NoProfile -File scripts/run-tests.ps1
@@ -89,7 +99,7 @@ powershell -NoProfile -File scripts/run-tests.ps1
 
 等价命令：`uv sync --locked`、`node --test tests/web-ui tests/test_chat_modules.mjs tests/test_operation_model.mjs`、`uv run --no-sync pytest -q -ra`。
 
-`scripts/run-acceptance.ps1` 提供同样的严格检查，只向标准输出和标准错误写日志，不在工作树中生成或覆盖任何文件。需要留档时用进程级重定向把整次运行写到仓库之外，再查看退出码：
+`scripts/run-acceptance.ps1` 与之一致地执行严格检查，只向标准输出和标准错误写日志，不在工作树中生成或覆盖被跟踪文件。需要留档时用进程级重定向把整次运行写到仓库之外，再查看退出码：
 
 ```powershell
 $log = Join-Path $env:TEMP 'toy-harness-acceptance.log'

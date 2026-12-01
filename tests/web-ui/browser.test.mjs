@@ -240,6 +240,43 @@ test('browser: real Web lifecycle, search navigation, current-session settings a
   assert.equal(await evaluate('document.querySelectorAll("#session-history a").length'), 0);
   assert.equal(await evaluate('sessionStorage.getItem("toy-harness.web.sessions.v3")'), null);
   assert.match(await text('#chat-stream'), /还没有发送问题/);
+
+  // Real Web chrome: separate rounded/raised cards, a dashed empty state and
+  // status-coloured mode; the demo-mode wording must never reach the real page.
+  const chrome = await evaluate(`{
+    const cards = [...document.querySelectorAll('#page .card')];
+    const mode = document.querySelector('.badge.mode');
+    const grid = document.querySelector('#page .grid');
+    ({
+      mode: mode.textContent,
+      modeColor: getComputedStyle(mode).backgroundColor,
+      cards: cards.map((card) => {
+        const rect = card.getBoundingClientRect();
+        return {
+          radius: parseFloat(getComputedStyle(card).borderTopLeftRadius),
+          shadow: getComputedStyle(card).boxShadow,
+          left: rect.left, right: rect.right, top: rect.top, bottom: rect.bottom,
+        };
+      }),
+      grid: parseFloat(getComputedStyle(grid).columnGap),
+      empty: getComputedStyle(document.querySelector('#chat-stream .empty')).borderStyle,
+      demo: /示例模式|本地演示|演示用户|演示消息|所有演示会话|丢失演示进度/.test(document.body.innerText),
+      chromeText: [document.querySelector('.masthead').innerText, document.querySelector('main > footer').innerText],
+      widths: [document.documentElement.scrollWidth, innerWidth],
+    });
+  }`);
+  assert.match(chrome.mode, /^Web 模式/);
+  assert.notEqual(chrome.modeColor, 'rgb(236, 240, 243)');
+  assert.equal(chrome.demo, false, 'real Web pages hide demo-mode wording');
+  for (const text of chrome.chromeText) assert.doesNotMatch(text, /演示|示例模式/, 'shared Web chrome uses real-service wording');
+  assert.ok(chrome.cards.length >= 2, 'chat and operations are separate cards');
+  assert.ok(chrome.cards.every(({ radius, shadow }) => radius >= 12 && shadow !== 'none'), 'cards are rounded and raised');
+  assert.ok(chrome.grid >= 8, `cards keep their spacing (${chrome.grid}px)`);
+  const cardRects = [...chrome.cards].sort((left, right) => left.left - right.left || left.top - right.top);
+  assert.ok(cardRects.slice(1).every((card, index) => card.left - cardRects[index].right >= 8 || card.top - cardRects[index].bottom >= 8));
+  assert.equal(chrome.empty, 'dashed');
+  assert.ok(chrome.widths[0] <= chrome.widths[1]);
+
   await evaluate('document.querySelector("#message").value = "first real message"; document.querySelector("#composer").requestSubmit()');
   await until(() => evaluate('document.querySelectorAll("#session-history a").length === 1'), 'first send creates session');
   await until(() => text('#chat-stream').then((value) => value.includes('first real message')), 'first message rendered');
@@ -351,6 +388,18 @@ test('browser: real Web lifecycle, search navigation, current-session settings a
   await run('Emulation.setDeviceMetricsOverride', { width: 320, height: 820, deviceScaleFactor: 1, mobile: false });
   assert.equal(await evaluate('document.documentElement.scrollWidth <= innerWidth'), true, 'fits at 320px');
   assert.equal(await evaluate('document.querySelector(".sidebar-foot").checkVisibility()'), true);
+  const narrowWeb = await evaluate(`{
+    ({ widths: [document.documentElement.scrollWidth, innerWidth],
+       cards: [...document.querySelectorAll('#page .card')].map((card) => [card.scrollWidth, card.clientWidth]),
+       offenders: [...document.querySelectorAll('#page *')].filter((node) => {
+         const rect = node.getBoundingClientRect();
+         return rect.width > 0 && rect.right > innerWidth + 0.5;
+       }).slice(0, 5).map((node) => node.className || node.tagName) });
+  }`);
+  assert.ok(narrowWeb.widths[0] <= narrowWeb.widths[1], `real Web page fits at 320px: ${JSON.stringify(narrowWeb)}`);
+  assert.deepEqual(narrowWeb.offenders, []);
+  assert.ok(narrowWeb.cards.every(([scroll, client]) => scroll <= client), JSON.stringify(narrowWeb.cards));
+
   const pressKey = async (key, code, windowsVirtualKeyCode) => {
     for (const type of ['rawKeyDown', 'keyUp']) {
       await run('Input.dispatchKeyEvent', { type, key, code, windowsVirtualKeyCode });

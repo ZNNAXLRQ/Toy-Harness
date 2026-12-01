@@ -156,3 +156,66 @@ dialog[data-variant="approval"] .dialog-actions { margin-top: 36px; }
   .dialog-head h2 { font-size: 20px; }
   .approval-body .inset { padding: 12px; }
 }
+
+/* Real Web surface pass: every functional area is its own rounded card, text
+   jumps share the capsule button language, and status colours stay legible. */
+.masthead, .card { box-shadow: 0 1px 2px #1f2d3d0d, 0 10px 26px #1f2d3d08; }
+#page > .stack { gap: 14px; }
+.panel, .chat-panel { padding: 20px 22px 22px; }
+.section-head { margin-bottom: 12px; }
+.filters { margin: 10px 0 14px; }
+.actions { gap: 10px; }
+.item { background: var(--subtle); }
+
+.actions > a:not(.button),
+#session-list a,
+.operation-item .row-head > a,
+.panel-foot a {
+  display: inline-flex; align-items: center; justify-content: center;
+  min-height: 32px; padding: 4px 14px; border: 1px solid var(--line);
+  border-radius: 999px; background: var(--surface); color: #345779;
+  font-size: 12px; font-weight: 650; line-height: 1.3; text-decoration: none;
+}
+.actions > a:not(.button):hover,
+#session-list a:hover,
+.operation-item .row-head > a:hover,
+.panel-foot a:hover { background: var(--neutral); }
+
+.badge { min-height: 26px; border: 1px solid transparent; }
+.badge.mode,
+.badge.running, .badge.dispatched, .badge.in_progress, .badge.open { background: var(--info); color: #2f4f70; }
+.badge.success, .badge.completed, .badge.approved, .badge.done { background: var(--good); color: #1c5c47; }
+.badge.pending, .badge.pending_approval, .badge.queued,
+.badge.waiting_approval, .badge.awaiting_approval { background: var(--warn); color: #6f4410; }
+.badge.failed, .badge.denied, .badge.unknown,
+.badge.cancelled, .badge.expired, .badge.tool_denied { background: var(--risk); color: #822f38; }
+.badge:is(.running, .dispatched, .in_progress, .open, .success, .completed, .approved, .done,
+  .pending, .pending_approval, .queued, .waiting_approval, .awaiting_approval,
+  .failed, .denied, .unknown, .cancelled, .expired, .tool_denied)::before {
+  content: ""; flex: none; inline-size: 6px; block-size: 6px;
+  margin-inline-end: 6px; border-radius: 50%; background: currentColor; opacity: .7;
+}
+.tool-toggle:has(input:checked) + .badge { background: var(--good); color: #1c5c47; }
+.tool-toggle:has(input:disabled) + .badge { background: var(--neutral); color: var(--muted); }
+
+.empty {
+  display: grid; place-items: center; min-height: 84px; padding: 18px 16px;
+  border: 1px dashed #d3dae1; border-radius: 14px; background: var(--surface);
+  color: var(--muted); text-align: center;
+}
+.kv:empty, #note:empty, select:empty { display: none; }
+label.field:has(> select:empty) { display: none; }
+.record-table tbody tr:hover > :is(th, td) { background: #fbfcfd; }
+
+@media (max-width: 650px) {
+  .panel, .chat-panel { padding: 14px; }
+  .actions > a:not(.button), #session-list a, .operation-item .row-head > a { min-height: 34px; }
+}
+
+/* Chat surfaces: messages, composer and live operations keep their own edge. */
+.chat-stream { padding: 2px; }
+.message { border-radius: 16px; }
+.message.update { border-color: #bfe3d4; }
+#composer { border-radius: 16px; background: var(--subtle); }
+#composer textarea { background: transparent; }
+.operation-item { border-color: #d9e0e7; border-radius: 14px; background: var(--surface); }

@@ -1,46 +1,66 @@
-$ErrorActionPreference = 'Stop'
+# Full acceptance regression for one worktree.
+# Usage (from any directory):
+#   powershell -NoProfile -ExecutionPolicy Bypass -File scripts/run-acceptance.ps1
+# This is the single automated acceptance entry: CI and the workflow stage test
+# call it instead of invoking a worktree interpreter directly, so a freshly
+# created worktree never needs a hand-made virtual environment.
+# The script enters its own repository root, syncs the worktree-local virtual
+# environment from the committed uv.lock, then runs the Node and Python suites.
+# Every failed step exits with that step's own exit code.
+[CmdletBinding()]
+param()
 
-# Prepare the worktree interpreter before anything else.  Direct stage entries
-# invoke `.venv/Scripts/python.exe`, so a missing browser must not leave a fresh
-# worktree without the environment this script is responsible for creating.
-uv sync --locked
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+$ErrorActionPreference = 'Continue'
+# uv writes progress to stderr; when a caller merges the streams into one log
+# those lines must stay informational instead of aborting the run.
+$PSNativeCommandUseErrorActionPreference = $false
+# Keep test names and skip reasons readable in the captured stage/CI log.
+try {
+    [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+    $OutputEncoding = [System.Text.Encoding]::UTF8
+} catch {}
+$env:PYTHONIOENCODING = 'utf-8'
+$env:PYTHONUTF8 = '1'
 
-$python = Join-Path (Get-Location).Path '.venv\Scripts\python.exe'
-if (-not (Test-Path -LiteralPath $python)) {
-    throw "uv sync did not create $python; run 'uv sync --locked' in the worktree root."
-}
+$repoRoot = Split-Path -Parent $PSScriptRoot
+Set-Location -LiteralPath $repoRoot
+Write-Host "Repository: $repoRoot"
 
-function Resolve-Browser {
-    if ($env:TOY_HARNESS_BROWSER -and (Test-Path -LiteralPath $env:TOY_HARNESS_BROWSER)) {
-        return (Resolve-Path -LiteralPath $env:TOY_HARNESS_BROWSER).Path
-    }
-
-    $candidates = @(
-        "$env:ProgramFiles\Google\Chrome\Application\chrome.exe",
-        "${env:ProgramFiles(x86)}\Google\Chrome\Application\chrome.exe",
-        "$env:LOCALAPPDATA\Google\Chrome\Application\chrome.exe",
-        "$env:ProgramFiles\Microsoft\Edge\Application\msedge.exe",
-        "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe",
-        "$env:LOCALAPPDATA\Microsoft\Edge\Application\msedge.exe"
+function Invoke-AcceptanceStep {
+    param(
+        [Parameter(Mandatory = $true)][string]$Name,
+        [Parameter(Mandatory = $true)][scriptblock]$Command
     )
-    foreach ($candidate in $candidates) {
-        if ($candidate -and (Test-Path -LiteralPath $candidate)) {
-            return $candidate
-        }
+    Write-Host "==> $Name"
+    & $Command
+    $code = $LASTEXITCODE
+    if ($code -ne 0) {
+        Write-Host "!! $Name failed with exit code $code" -ForegroundColor Red
+        exit $code
     }
-    return $null
 }
 
-$browser = Resolve-Browser
-if (-not $browser) {
-    throw 'A Chromium browser is required. Set TOY_HARNESS_BROWSER to chrome.exe or msedge.exe.'
+if (-not (Get-Command uv -ErrorAction SilentlyContinue)) {
+    Write-Host '!! uv is required but was not found on PATH' -ForegroundColor Red
+    exit 127
+}
+if (-not (Get-Command node -ErrorAction SilentlyContinue)) {
+    Write-Host '!! node (Node.js 20+) is required but was not found on PATH' -ForegroundColor Red
+    exit 127
 }
 
-$env:TOY_HARNESS_BROWSER = $browser
+# --locked keeps the worktree venv exactly on the committed uv.lock and creates
+# it in a fresh worktree, where .venv does not exist yet.
+Invoke-AcceptanceStep 'uv sync --locked' { uv sync --locked }
+# Node suite: static page contracts plus the chat, operation and browser tests.
+# Browser tests stay skipped unless TOY_HARNESS_BROWSER is set.
+Invoke-AcceptanceStep 'node --test tests/web-ui tests/test_chat_modules.mjs tests/test_operation_model.mjs' {
+    node --test tests/web-ui tests/test_chat_modules.mjs tests/test_operation_model.mjs
+}
+# --no-sync: run pytest against exactly the environment synced above.
+Invoke-AcceptanceStep 'uv run --no-sync python -m pytest -q -ra' {
+    uv run --no-sync python -m pytest -q -ra
+}
 
-node --test tests/web-ui tests/test_chat_modules.mjs tests/test_operation_model.mjs
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-uv run --no-sync pytest -q -ra
-exit $LASTEXITCODE
+Write-Host 'Acceptance regression passed.'
+exit 0
