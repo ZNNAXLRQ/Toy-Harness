@@ -618,14 +618,28 @@ async function initApprovals() {
     }) : [el('p', { class: 'empty' }, '没有审批审计记录。')]));
   };
 
-  const visible = () => approvals.filter((row) => {
-    if (focusRequested) {
-      if (requestedSession != null && row.session_id !== requestedSession) return false;
-      // The approval id is the authoritative target.  Old links may only carry
-      // the operation (call) id, which still resolves to the same approval.
-      if (requestedApproval) return row.id === requestedApproval;
-      return [row.id, row.call_id, row.run_id].includes(requestedOperation);
+  // One resolution result drives the visible rows, the notice and the focus so
+  // a deep link can never claim a target it did not isolate.  The approval id is
+  // authoritative; an older link only carries the operation (call) id, which
+  // the offline demo reuses in every round, so a bare call id stays ambiguous.
+  const resolveRequested = () => {
+    if (!focusRequested) return { candidates: [], target: null };
+    const scoped = requestedSession != null
+      ? approvals.filter((row) => row.session_id === requestedSession) : approvals;
+    let candidates;
+    if (requestedApproval) {
+      candidates = scoped.filter((row) => row.id === requestedApproval);
+    } else {
+      // Prefer a real approval id stored in the operation slot and fall back to
+      // the call/run ids only when no approval id matches.
+      const byApproval = scoped.filter((row) => row.id === requestedOperation);
+      candidates = byApproval.length ? byApproval
+        : scoped.filter((row) => row.call_id === requestedOperation || row.run_id === requestedOperation);
     }
+    return { candidates, target: candidates.length === 1 ? candidates[0] : null };
+  };
+
+  const matchesFilters = () => approvals.filter((row) => {
     if (scopeFilter.value === 'current' && row.session_id !== currentSessionId) return false;
     if (statusFilter.value && row.status !== statusFilter.value) return false;
     if (operationFilter.value.trim() && !`${row.id} ${row.call_id}`.includes(operationFilter.value.trim())) return false;
@@ -661,11 +675,10 @@ async function initApprovals() {
   };
 
   let focused = false;
-  const focusTargetRow = () => {
-    if (!focusRequested || focused) return;
+  const focusTargetRow = (target) => {
+    if (!target || focused) return;
     const node = [...$('approval-list').querySelectorAll('[data-approval-id]')]
-      .find((item) => (requestedApproval ? item.dataset.approvalId === requestedApproval
-        : [item.dataset.approvalId, item.dataset.callId, item.dataset.runId].includes(requestedOperation)));
+      .find((item) => item.dataset.approvalId === target.id);
     if (!node) return;
     focused = true;
     node.dataset.focused = 'true';
@@ -674,15 +687,19 @@ async function initApprovals() {
     node.scrollIntoView({ block: 'center' });
     node.focus({ preventScroll: true });
   };
-  const updateNotice = () => {
+  const updateNotice = ({ candidates, target: match }) => {
     if (!notice) return;
     notice.replaceChildren();
     if (!focusRequested) { notice.hidden = true; return; }
     notice.hidden = false;
-    const rows = visible();
-    if (rows.length) {
-      const row = rows[0];
-      notice.append(`已定位审批 ${row.id}（${approvalLabels[row.status] ?? row.status}）。`);
+    if (match) {
+      notice.append(`已定位审批 ${match.id}（${approvalLabels[match.status] ?? match.status}）。`);
+    } else if (candidates.length) {
+      // An old operation-only link can match the same reused call id in several
+      // rounds.  Keep every candidate so the user can tell them apart and never
+      // mark an arbitrary row as located.
+      notice.append(`旧链接匹配多个轮次（${candidates.map((row) => row.id).join('、')}）；` +
+        '请从下列候选中选择，或改用包含真实审批 ID 的链接。');
     } else {
       notice.append('找不到该审批记录；它可能已过期、已清理，或来自另一个 Web 服务进程。操作历史仍保留在操作队列。');
     }
@@ -713,8 +730,9 @@ async function initApprovals() {
   };
 
   const render = () => {
-    updateNotice();
-    const rows = visible();
+    const resolution = resolveRequested();
+    updateNotice(resolution);
+    const rows = focusRequested ? resolution.candidates : matchesFilters();
     $('approval-list').replaceChildren(...(rows.length ? rows.map((row) => {
       const actions = el('div', { class: 'actions' });
       if (row.status === 'pending') {
@@ -766,8 +784,9 @@ async function initApprovals() {
       ? '没有符合链接条件的审批记录；可清除链接筛选后查看全部审批。' : '没有符合筛选条件的审批记录。')]));
     announced(`共 ${rows.length} 条审批记录。`);
     // initApprovals is awaited while the page shell is still hidden; defer the
-    // deep-link focus until start() has made the route visible.
-    setTimeout(focusTargetRow, 0);
+    // deep-link focus until start() has made the route visible.  Only a unique
+    // resolution hands a row to the focus step.
+    setTimeout(() => focusTargetRow(resolution.target), 0);
   };
 
   const refresh = async () => {

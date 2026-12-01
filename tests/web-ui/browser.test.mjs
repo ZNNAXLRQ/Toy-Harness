@@ -619,6 +619,37 @@ test('browser: real approval queue survives refresh, resumes once and records de
   await until(() => evaluate(`document.querySelectorAll('#approval-audit [data-audit-id]').length === 2`), 'denial audit');
   assert.equal(await readFile(join(workspace, 'approval-demo.txt'), 'utf8'), 'preserved before denial');
   assert.match(await text('#approval-audit'), /已拒绝/);
+
+  // The demo reuses one call id in both rounds.  A link from an older build only
+  // carries that call id, so it cannot pick a round: keep both candidates
+  // visible, claim nothing and focus nothing.
+  const decided = await evaluate(`[...document.querySelectorAll('#approval-list [data-approval-id]')]
+    .map((row) => ({ id: row.dataset.approvalId, status: row.dataset.status,
+      run: row.dataset.runId, call: row.dataset.callId }))`);
+  assert.equal(decided.length, 2, 'both decided approvals stay in the queue');
+  assert.deepEqual([...new Set(decided.map(({ call }) => call))], ['offline-write-approval']);
+  assert.deepEqual(decided.map(({ status }) => status).sort(), ['approved', 'denied']);
+  assert.equal(new Set(decided.map(({ run }) => run)).size, 2, 'the reused call id belongs to two runs');
+  await navigate(`/html/approvals.html?mode=web&session=${encodeURIComponent(sessionId)}` +
+    '&operation=offline-write-approval#review', 'approvals');
+  await until(() => evaluate(`document.querySelectorAll('#approval-list [data-approval-id]').length === 2`),
+    'ambiguous old link keeps both candidates');
+  assert.doesNotMatch(await text('#approval-notice'), /已定位审批/);
+  assert.match(await text('#approval-notice'), /多个轮次/);
+  assert.equal(await evaluate('document.querySelector("[data-focused=true]") === null'), true,
+    'an ambiguous old link marks no row as located');
+  assert.equal(await evaluate('document.querySelector("#approval-list [aria-current]") === null'), true);
+  assert.equal(await evaluate('document.activeElement?.dataset.approvalId ?? null'), null);
+  // The real approval id disambiguates the same call id and focuses exactly it.
+  const chosen = decided.find(({ status }) => status === 'denied');
+  await navigate(`/html/approvals.html?mode=web&session=${encodeURIComponent(sessionId)}` +
+    `&operation=${encodeURIComponent(chosen.call)}&approval=${encodeURIComponent(chosen.id)}#review`, 'approvals');
+  await until(() => evaluate(`document.querySelectorAll('#approval-list [data-approval-id]').length === 1`),
+    'real approval id isolates one row');
+  await until(() => evaluate(`document.activeElement?.dataset.approvalId === ${JSON.stringify(chosen.id)}`),
+    'isolated approval focused');
+  assert.equal(await text('#approval-notice').then((value) => value.includes(chosen.id)), true);
+  assert.equal(await evaluate('document.querySelector("[data-focused=true]")?.dataset.approvalId'), chosen.id);
   assert.deepEqual(exceptions, []);
 });
 
