@@ -1291,6 +1291,14 @@ test('browser: shared rounded selects keep labels, change events, keyboard, disa
       await run('Input.dispatchKeyEvent', { type, key, code, windowsVirtualKeyCode });
     }
   };
+  // A real text-bearing key event is what makes Chrome's native select perform
+  // typeahead; rawKeyDown alone never exercises that default action.
+  const typeKey = async (text, windowsVirtualKeyCode) => {
+    const code = `Key${text.toUpperCase()}`;
+    await run('Input.dispatchKeyEvent', { type: 'keyDown', key: text, code, windowsVirtualKeyCode, text });
+    await run('Input.dispatchKeyEvent', { type: 'keyUp', key: text, code, windowsVirtualKeyCode });
+  };
+
   const center = (selector) => evaluate(`(() => {
     const node = document.querySelector(${JSON.stringify(selector)});
     if (!node) return null;
@@ -1411,6 +1419,93 @@ test('browser: shared rounded selects keep labels, change events, keyboard, disa
   await pressKey('Enter', 'Enter', 13);
   assert.equal(await expanded('#session-select'), false);
   assert.equal(await evaluate('document.querySelector("#session-select").value'), disabledValue);
+
+  // The shared menu owns letter typeahead: a real text key must not commit the
+  // native select, so Escape can cancel, while Enter commits exactly once.
+  await evaluate(`(() => {
+    const select = document.createElement('select');
+    select.id = 'rounded-dynamic';
+    select.setAttribute('aria-label', 'Dynamic providers');
+    const group = document.createElement('optgroup');
+    group.label = 'Locked';
+    group.disabled = true;
+    group.append(new Option('Disabled child', 'disabled'));
+    const gamma = new Option('Gamma', 'gamma');
+    gamma.disabled = true;
+    select.append(new Option('Alpha', 'alpha', true, true), group, new Option('Beta', 'beta'), gamma);
+    window.__roundedChanges = 0;
+    select.addEventListener('change', () => { window.__roundedChanges += 1; });
+    document.body.append(select);
+    return true;
+  })()`);
+  await until(() => evaluate('document.querySelector("#rounded-dynamic")?.dataset.selectEnhanced === "true"'),
+    'dynamically mounted select is enhanced');
+  const dynamicValue = () => evaluate('document.querySelector("#rounded-dynamic").value');
+  const dynamicChanges = () => evaluate('window.__roundedChanges');
+  await evaluate('document.querySelector("#rounded-dynamic").focus()');
+  await typeKey('b', 66);
+  await until(() => expanded('#rounded-dynamic'), 'letter opens the shared listbox');
+  assert.equal(await evaluate('document.activeElement?.id'), 'rounded-dynamic');
+  assert.equal(await dynamicValue(), 'alpha', 'typeahead highlights without committing');
+  assert.equal(await dynamicChanges(), 0);
+  await pressKey('Escape', 'Escape', 27);
+  assert.equal(await expanded('#rounded-dynamic'), false);
+  assert.equal(await dynamicValue(), 'alpha', 'Escape cancels letter typeahead');
+  assert.equal(await dynamicChanges(), 0);
+
+  // Let the 500ms typeahead buffer expire so the next letter starts a new query.
+  await sleep(650);
+  await typeKey('b', 66);
+  await until(() => expanded('#rounded-dynamic'), 'letter reopens the shared listbox');
+  await pressKey('Enter', 'Enter', 13);
+  assert.equal(await dynamicValue(), 'beta');
+  assert.equal(await dynamicChanges(), 1, 'Enter commits typeahead exactly once');
+  assert.equal(await expanded('#rounded-dynamic'), false);
+
+  // A disabled <optgroup> marks its children unavailable for pointer and
+  // keyboard alike, while a bare disabled <option> is skipped too.
+  await evaluate('document.querySelector("#rounded-dynamic").value = "alpha"');
+  await openMenu('#rounded-dynamic');
+  const dynamicOptions = await evaluate(`(() => {
+    const select = document.querySelector('#rounded-dynamic');
+    const menu = document.getElementById(select.getAttribute('aria-controls'));
+    return [...menu.querySelectorAll('[role="option"]')]
+      .map((node) => [node.textContent.trim(), node.getAttribute('aria-disabled')]);
+  })()`);
+  assert.deepEqual(dynamicOptions, [
+    ['Alpha', null], ['Disabled child', 'true'], ['Beta', null], ['Gamma', 'true'],
+  ], JSON.stringify(dynamicOptions));
+  await clickOption('#rounded-dynamic', 'Disabled child');
+  assert.equal(await dynamicValue(), 'alpha', 'pointer cannot commit a disabled group child');
+  assert.equal(await expanded('#rounded-dynamic'), true);
+  assert.equal(await dynamicChanges(), 1);
+  await pressKey('ArrowDown', 'ArrowDown', 40);
+  assert.equal(await evaluate(`(() => {
+    const select = document.querySelector('#rounded-dynamic');
+    const active = document.getElementById(select.getAttribute('aria-activedescendant'));
+    return active?.textContent.trim() ?? null;
+  })()`), 'Beta', 'ArrowDown skips disabled group children and options');
+  await pressKey('Enter', 'Enter', 13);
+  assert.equal(await dynamicValue(), 'beta');
+  assert.equal(await dynamicChanges(), 2);
+
+  // Enabling the optgroup later makes its child selectable and still fires one
+  // change event, because the menu re-renders from live option state.
+  await evaluate(`(() => {
+    const select = document.querySelector('#rounded-dynamic');
+    select.querySelector('optgroup').disabled = false;
+    return true;
+  })()`);
+  await openMenu('#rounded-dynamic');
+  assert.equal(await evaluate(`(() => {
+    const select = document.querySelector('#rounded-dynamic');
+    const menu = document.getElementById(select.getAttribute('aria-controls'));
+    return menu.querySelectorAll('[role="option"]')[1].getAttribute('aria-disabled');
+  })()`), null, 'dynamically enabled group child is available');
+  await clickOption('#rounded-dynamic', 'Disabled child');
+  assert.equal(await dynamicValue(), 'disabled');
+  assert.equal(await dynamicChanges(), 3, 'dynamic group selection fires exactly one change');
+  assert.equal(await expanded('#rounded-dynamic'), false);
 
   // The approval filter (a real page filter with static options) selects by
   // pointer, updates the native value, and closes the popup.

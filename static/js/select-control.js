@@ -33,6 +33,14 @@ const wrap = (value, length) => ((value % length) + length) % length;
 
 function isEnabled(node) { return node?.getAttribute('aria-disabled') !== 'true'; }
 
+// A disabled <optgroup> disables every child, even though the child option's
+// own `disabled` property stays false.  Both rendering and commits must agree
+// on this single definition so the custom listbox never selects a group child
+// the platform picker would refuse.
+function optionDisabled(option) {
+  return Boolean(option?.disabled || option?.closest('optgroup')?.disabled);
+}
+
 function firstEnabled(menu) {
   const nodes = optionNodes(menu);
   const index = nodes.findIndex(isEnabled);
@@ -83,7 +91,7 @@ function renderMenu(instance) {
     node.id = `${menu.id}-option-${index}`;
     node.setAttribute('role', 'option');
     node.setAttribute('aria-selected', String(index === selected));
-    if (option.disabled) node.setAttribute('aria-disabled', 'true');
+    if (optionDisabled(option)) node.setAttribute('aria-disabled', 'true');
     node.dataset.index = String(index);
     node.textContent = optionText(option);
     return node;
@@ -144,7 +152,9 @@ function open(instance, { startAt = 'selected' } = {}) {
 
 function commit(instance, index) {
   const option = instance.select.options[index];
-  if (!option || option.disabled) return;
+  // Re-read the live control state: a menu rendered before a disabled change
+  // must not commit an option that is now unavailable.
+  if (!option || optionDisabled(option) || instance.select.disabled) return;
   const changed = instance.select.selectedIndex !== index;
   instance.select.selectedIndex = index;
   if (changed) {
@@ -243,6 +253,10 @@ function enhance(select) {
       return;
     }
     if (key.length === 1 && !event.ctrlKey && !event.metaKey && !event.altKey) {
+      // Native selects commit on bare letter keys.  Here the custom menu owns
+      // typeahead: suppress the native default so Escape can still cancel and
+      // only Enter or a click may change the value.
+      event.preventDefault();
       const now = Date.now();
       instance.typed = now - instance.typedAt > 500 ? key : instance.typed + key;
       instance.typedAt = now;
