@@ -357,3 +357,45 @@ test('keeps a reused call id from different turns separate and targetable per tu
   assert.deepEqual(projectArchivedOperations({ id: 's-1', turns: [session.turns[1]] }), []);
   assert.deepEqual(projectArchivedOperations({ id: 's-1' }), []);
 });
+
+const subagentApprovalTurn = (callId) => ({
+  id: 'turn-subagent', run_id: 'parent', prompt: 'delegate a write', status: 'waiting_approval', created_at: 10,
+  events: [
+    { run_id: 'parent', seq: 1, kind: 'tool_start', call_id: 'call-1', name: 'read_file', timestamp: 11 },
+    { run_id: 'parent', seq: 2, kind: 'tool_end', call_id: 'call-1', status: 'success', timestamp: 12 },
+    { run_id: 'parent', seq: 3, kind: 'subagent_waiting_approval', subagent_run_id: 'child',
+      call_id: callId, name: 'write_file', approval_id: 'approval-child',
+      approval_status: 'pending', status: 'waiting_approval', timestamp: 13 },
+  ],
+});
+
+test('keeps a subagent write approval off the parent call row when both reuse a call id', () => {
+  // The same parent run holds an ordinary read and a child write whose tool
+  // call id is identical.  A legacy snapshot only has the bare call id on the
+  // child event; a live event now carries the run-scoped id.
+  for (const [label, callId] of [['legacy snapshot', 'call-1'], ['scoped event', 'child:call-1']]) {
+    const rows = projectTurnOperations({ id: 's', title: 's title' }, subagentApprovalTurn(callId));
+    assert.equal(rows.length, 2, label);
+    const parent = rows.find(({ id }) => id === 'call-1');
+    const child = rows.find(({ id }) => id === 'child:call-1');
+    assert.ok(parent && child, `${label}: missing split rows`);
+    assert.deepEqual(parent.events.map(({ kind }) => kind), ['tool_start', 'tool_end'], label);
+    assert.equal(operationApprovalId(parent), null, label);
+    assert.equal(operationRoute(parent), 'operation', label);
+    assert.equal(operationLink(parent),
+      '/html/tasks.html?session=s&operation=call-1&turn=turn-subagent#operation', label);
+    // The child write owns its approval and links to the real approval id.
+    assert.deepEqual(child.events.map(({ kind }) => kind), ['subagent_waiting_approval'], label);
+    assert.equal(operationApprovalId(child), 'approval-child', label);
+    assert.equal(operationRoute(child), 'approval', label);
+    assert.equal(operationLink(child),
+      '/html/approvals.html?session=s&operation=child%3Acall-1&approval=approval-child&turn=turn-subagent#review', label);
+    assert.equal(resolveOperationTarget(rows, { session_id: 's', operation_id: 'call-1' }), parent, label);
+    assert.equal(resolveOperationTarget(rows, { session_id: 's', approval_id: 'approval-child' }), child, label);
+  }
+  // Refreshing the persisted history rebuilds the same two rows from the old
+  // snapshot instead of folding the child approval into the parent read.
+  const refreshed = projectHistoryOperations([{ id: 's', turns: [subagentApprovalTurn('call-1')] }]);
+  assert.deepEqual(refreshed.map(({ id }) => id).sort(), ['call-1', 'child:call-1']);
+  assert.equal(refreshed.find(({ id }) => id === 'child:call-1').turn_id, 'turn-subagent');
+});

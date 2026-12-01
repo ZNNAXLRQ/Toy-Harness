@@ -483,7 +483,12 @@ class ProcessSubagentScheduler:
                 self._update(run_id, WAITING_APPROVAL, context)
                 self._publish(on_event, SUBAGENT_WAITING_APPROVAL, task, run_id, tools.allowed,
                               status=WAITING_APPROVAL, approval_id=approval_id,
-                              call_id=call.id, name=call.name, approval_status=status)
+                              # The approval queue stores this call under the same
+                              # run-scoped id; publishing the bare id would make
+                              # the child event collide with a parent call that
+                              # reuses it in the same turn.
+                              call_id=tools._scoped_id(call.id), name=call.name,
+                              approval_status=status)
 
             decision_value = approval_gate(
                 run_id=run_id,
