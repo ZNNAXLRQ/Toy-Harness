@@ -20,6 +20,13 @@
 不在白名单里，因此子代理一旦尝试递归调用会得到 ``denied`` 并终止。工具本身仍是
 父轮请求级的 ``ReadOnlyTools``，所以工作区边界、脱敏与只读约束全部继承。
 
+## 预算
+
+``token_budget`` 是硬上限：一次响应让累计 token **达到**预算后，即使这次响应还带着
+待派发的工具，也不再派发、不再请求下一次模型，直接以 ``failed`` 结束（父轮拿到的是
+失败观察，而不是一个花钱买来的「半成品成功」）。只有恰好用完预算且已给出最终答复
+（没有工具调用）的那次响应才算成功。
+
 ## 取消
 
 ``cancel`` 只置取消标志；正在等待的 ``spawn`` 在下一个检查点返回
@@ -224,6 +231,11 @@ class ProcessSubagentScheduler:
                         steps=context.steps,
                         detail={"tools": context.tool_statuses},
                     )
+                # 预算恰好耗尽（``tokens == budget``）时仍有待派发工具：调用工具后必须
+                # 再请求一次模型，必然越过上限。这里在工具循环前以预算耗尽失败结束，
+                # 让父轮消费失败结果，而不是先写文件/读文件再超预算。
+                if context.tokens >= context.token_budget:
+                    return self._failed(run_id, context, "subagent token budget exceeded")
                 for call in response.tool_calls:
                     if self._is_cancelled(run_id):
                         return self._cancelled(run_id, context)

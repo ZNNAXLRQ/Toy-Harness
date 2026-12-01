@@ -497,7 +497,9 @@ test('browser: real approval queue survives refresh, resumes once and records de
 });
 
 test('browser: real subagent delegation streams, shows the summary and re-queries after refresh', {
-  timeout: 90_000,
+  // Two real chat turns (delegating and non-delegating sessions), two page
+  // reloads and the scope switches; slower CI hosts need more than 90s.
+  timeout: 150_000,
 }, async (t) => {
   assert.equal(typeof WebSocket, 'function', 'Browser acceptance requires Node.js 22+');
   const { origin } = await offlineServer(t);
@@ -538,6 +540,43 @@ test('browser: real subagent delegation streams, shows the summary and re-querie
   await until(() => evaluate('document.querySelectorAll("#subagent-list [data-subagent-run-id]").length === 1'),
     'subagent row after refresh');
   assert.equal(await evaluate('document.querySelector("#subagent-list [data-subagent-run-id]").dataset.status'), 'success');
+  // A second session that never delegates must not inherit session A's run when
+  // the scope is switched to the current session: list, results and detail are
+  // all rendered from the same filtered rows.
+  await navigate('/html/tools.html?mode=web', 'tools');
+  await until(() => evaluate('document.querySelector(\'input[aria-label="delegate_task 工具开关"]\') !== null'),
+    'delegate toggle before disabling');
+  await evaluate('document.querySelector(\'input[aria-label="delegate_task 工具开关"]\').click()');
+  assert.equal(await evaluate(`JSON.parse(localStorage.getItem('toy-harness.web.tools.v1')).includes('delegate_task')`), false);
+
+  await navigate('/html/index.html?mode=web#new-session', 'chat');
+  await evaluate('document.querySelector("#message").value = "plain read-only turn"; document.querySelector("#composer").requestSubmit()');
+  await until(() => text('#chat-stream').then((value) => value.includes('Offline demonstration finished')),
+    'second session turn', 200);
+  await until(() => evaluate('!document.querySelector("#send").disabled'), 'second session settled');
+  const otherSessionId = await evaluate('document.querySelector("#session-history a").dataset.sessionId');
+  assert.ok(otherSessionId && otherSessionId !== sessionId);
+
+  await navigate(`/html/subagents.html?mode=web&session=${encodeURIComponent(otherSessionId)}`, 'subagents');
+  await until(() => evaluate('document.querySelectorAll("#subagent-list [data-subagent-run-id]").length === 1'),
+    'workspace-wide run visible from the other session', 200);
+  assert.equal(await evaluate('document.querySelector("#subagent-scope").value'), 'all');
   assert.match(await text('#subagent-results'), /Offline subagent read-only review complete\./);
+  assert.equal((await text('#subagent-detail')).includes(sessionId), true);
+
+  await evaluate('document.querySelector("#subagent-scope").value = "current"; ' +
+    'document.querySelector("#subagent-scope").dispatchEvent(new Event("change"))');
+  await until(() => text('#subagent-count').then((value) => value === '0 条'), 'current session scope is empty');
+  assert.equal(await evaluate('document.querySelectorAll("#subagent-list [data-subagent-run-id]").length'), 0);
+  assert.doesNotMatch(await text('#subagent-results'), /Offline subagent read-only review complete\./);
+  assert.doesNotMatch(await text('#subagent-list'), /Review the workspace read-only/);
+  assert.equal((await text('#subagent-detail')).includes(sessionId), false);
+  assert.doesNotMatch(await text('#subagent-detail'), /Review the workspace read-only/);
+
+  await evaluate('document.querySelector("#subagent-scope").value = "all"; ' +
+    'document.querySelector("#subagent-scope").dispatchEvent(new Event("change"))');
+  await until(() => text('#subagent-count').then((value) => value === '1 条'), 'workspace scope restores the run');
+  assert.match(await text('#subagent-results'), /Offline subagent read-only review complete\./);
+  assert.match(await text('#subagent-detail'), /允许工具/);
   assert.deepEqual(exceptions, []);
 });

@@ -928,6 +928,51 @@ def test_subagent_budget_failure_is_reported_without_failing_the_parent(tmp_path
         assert finished[0]["status"] == "failed"
         assert finished[0]["summary"] == "subagent token budget exceeded"
 
+    # 预算恰好耗尽（4000/4000）且响应仍待派发工具：不能再派发工具，也不能
+    # 再请求下一次模型；子代理以预算耗尽失败，父轮照常完成。
+    exact_tool_requests = []
+
+    def exact_budget_tool_factory():
+        provider = FakeProvider([
+            ModelResponse(tool_calls=[tool_call("list_files", {"directory": "."}, "budget-list")],
+                          finish_reason="tool_calls", tokens=4000),
+            ModelResponse(content="must not be requested", tokens=1),
+        ])
+        exact_tool_requests.append(provider)
+        return provider
+
+    with client_for(tmp_path, lambda: delegation_provider(final="exact budget handled", call_id="delegate-exact"),
+                    subagent_factory=exact_budget_tool_factory) as client:
+        body = client.post("/api/runs", json={
+            "prompt": "delegate an exactly exhausted task", "session_id": "exact-budget-subagent",
+            "tools": ["read_file", "list_files", DELEGATE_TOOL],
+        }).json()
+        assert body["result"]["success"] is True
+        assert body["result"]["response"] == "exact budget handled"
+        rows = body["subagents"]
+        assert len(rows) == 1 and rows[0]["status"] == "failed"
+        assert rows[0]["summary"] == "subagent token budget exceeded"
+        assert rows[0]["tokens"] == 4000 and rows[0]["steps"] == 1
+        assert rows[0]["tools"] == []
+        assert len(exact_tool_requests[0].requests) == 1
+        finished = [event for event in body["events"] if event["kind"] == "subagent_finished"]
+        assert finished[0]["status"] == "failed" and finished[0]["tokens"] == 4000
+
+    # 预算恰好耗尽但已经拿到最终答复：成功结束，无需（也不允许）再多请求一次。
+    def exact_budget_answer_factory():
+        return FakeProvider([ModelResponse(content="exactly at budget", tokens=4000)])
+
+    with client_for(tmp_path, lambda: delegation_provider(final="exact answer handled", call_id="delegate-answer"),
+                    subagent_factory=exact_budget_answer_factory) as client:
+        body = client.post("/api/runs", json={
+            "prompt": "delegate an exactly answered task", "session_id": "exact-answer-subagent",
+            "tools": ["read_file", "list_files", DELEGATE_TOOL],
+        }).json()
+        assert body["result"]["success"] is True and body["result"]["response"] == "exact answer handled"
+        rows = body["subagents"]
+        assert len(rows) == 1 and rows[0]["status"] == "success"
+        assert rows[0]["summary"] == "exactly at budget"
+        assert rows[0]["tokens"] == 4000 and rows[0]["steps"] == 1
 
 
 def test_subagent_execution_failure_is_recorded_without_failing_the_parent(tmp_path):

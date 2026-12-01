@@ -586,8 +586,7 @@ async function initSubagents() {
   let runs = [];
   let selectedId = null;
   const visible = () => runs.filter((row) => scopeFilter.value !== 'current' || row.session_id === currentSessionId);
-  const renderDetail = () => {
-    const row = runs.find((item) => item.id === selectedId);
+  const renderDetail = (row) => {
     if (!row) {
       detail.replaceChildren(el('p', { class: 'empty' }, '选择一条子代理运行查看详情。'));
       return;
@@ -607,6 +606,9 @@ async function initSubagents() {
   };
   const render = () => {
     const rows = visible();
+    // 列表、结果与详情共用同一份 visible() 行：切换会话范围、点击或刷新后，
+    // 其他会话的运行不能继续留在详情区。
+    if (!rows.some((row) => row.id === selectedId)) selectedId = rows[0]?.id ?? null;
     $('subagent-count').textContent = `${rows.length} 条`;
     list.replaceChildren(...(rows.length ? rows.map((row) => {
       const open = el('button', { type: 'button', class: 'button', 'data-open-subagent': row.id }, '查看结果');
@@ -628,13 +630,12 @@ async function initSubagents() {
       el('p', {}, row.summary || '（无结果摘要）'),
       el('p', { class: 'meta' }, `${row.tokens} tokens · ${row.allowed_tools?.length ?? 0} 个只读工具`)))
       : [el('p', { class: 'empty' }, '没有结果摘要。')]));
-    renderDetail();
+    renderDetail(rows.find((row) => row.id === selectedId) ?? null);
     announced(`共 ${rows.length} 条子代理运行。`);
   };
   scopeFilter.onchange = render;
   const refresh = async () => {
     runs = await service.listSubagents();
-    if (!runs.some((row) => row.id === selectedId)) selectedId = runs[0]?.id ?? null;
     render();
   };
   await refresh();
