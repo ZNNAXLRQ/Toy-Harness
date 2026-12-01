@@ -1,0 +1,301 @@
+"""A suspendable model/tool turn for the Web entry point.
+
+The existing :class:`app.core.agent.Agent` loop is deliberately synchronous: a
+sensitive tool is approved (or denied) inside the same call.  Web approval must
+outlive one HTTP request, so this engine exposes two entry points:
+
+``start``
+    Run from the user prompt until the model needs no more tools, fails, or a
+    sensitive tool requires approval.  A waiting turn returns without executing
+    the tool and without emitting ``agent_end``.
+
+``resume``
+    Consume exactly one already-decided approval, execute the approved tool at
+    most once, then continue the *same* message history and the same model turn.
+
+Consumption is guarded by the owning run's lock (see ``app.web.runtime``) and
+by ``consumed_approval_id`` here.  The underlying registry also requires the
+call id to be explicitly marked approved before dispatch, so a bug in the
+suspend path cannot silently bypass the approval gate.
+"""
+
+from __future__ import annotations
+
+import json
+import time
+from dataclasses import dataclass
+from typing import Any, Callable
+
+from app.common.model.runtime import ModelResponse, ToolResult
+from app.common.security import redact, redact_value
+from app.core.loop.approval_store import (
+    APPROVED,
+    DENIED,
+    PENDING,
+    ProcessApproval,
+    ProcessApprovalStore,
+)
+
+WAITING_APPROVAL = "waiting_approval"
+COMPLETED = "completed"
+FAILED = "failed"
+RUNNING = "running"
+
+
+class TurnConflict(Exception):
+    """The turn is not waiting, or the approval belongs to another turn."""
+
+
+@dataclass(frozen=True)
+class TurnOutcome:
+    status: str
+    content: str = ""
+    error: str | None = None
+    tokens: int = 0
+    tool_calls: int = 0
+    iterations: int = 0
+    pending_call_id: str | None = None
+    pending_approval_id: str | None = None
+
+
+@dataclass
+class _Pending:
+    response: ModelResponse
+    index: int
+    arguments: dict[str, Any]
+    approval: ProcessApproval
+
+
+class WebTurnEngine:
+    def __init__(
+        self,
+        *,
+        run_id: str,
+        session_id: str,
+        provider,
+        tools,
+        approvals: ProcessApprovalStore,
+        system_prompt: str,
+        on_event: Callable[[dict], None] | None = None,
+        max_iterations: int = 15,
+    ) -> None:
+        if not isinstance(max_iterations, int) or isinstance(max_iterations, bool) or max_iterations < 1:
+            raise ValueError("max_iterations must be a positive integer")
+        self.run_id = run_id
+        self.session_id = session_id
+        self.provider = provider
+        self.tools = tools
+        self.approvals = approvals
+        self.system_prompt = system_prompt
+        self.on_event = on_event
+        self.max_iterations = max_iterations
+        self.messages: list[dict] = []
+        self.trace: list[dict] = []
+        self.tokens = 0
+        self.tool_calls = 0
+        self.iteration = 0
+        self.used_ids: set[str] = set()
+        self.status = "idle"
+        self.pending: _Pending | None = None
+        self.consumed_approval_id: str | None = None
+
+    # --- public entry points ------------------------------------------
+    def start(self, prompt: str) -> TurnOutcome:
+        if self.status != "idle":
+            raise TurnConflict("turn is not idle")
+        self.messages = [
+            {"role": "system", "content": self.system_prompt},
+            {"role": "user", "content": prompt},
+        ]
+        self.status = RUNNING
+        self.emit("user_query", content=prompt)
+        return self._drive()
+
+    def resume(self, approval_id: str | None = None) -> TurnOutcome:
+        if self.status != WAITING_APPROVAL or self.pending is None:
+            raise TurnConflict("turn is not waiting for approval")
+        if self.consumed_approval_id is not None:
+            raise TurnConflict("approval was already consumed")
+        pending = self.pending
+        approval = self.approvals.get(pending.approval.id)
+        if approval is None:
+            raise TurnConflict("approval record is missing")
+        if approval_id is not None and approval.id != approval_id:
+            raise TurnConflict("approval does not belong to the pending call")
+        if approval.call_id != pending.approval.call_id or approval.session_id != self.session_id:
+            raise TurnConflict("approval does not belong to this turn")
+        if approval.run_id != self.run_id:
+            raise TurnConflict("approval belongs to another run")
+        if approval.status == PENDING:
+            raise TurnConflict("approval is not decided")
+        if approval.status == DENIED:
+            self.pending = None
+            self.emit("approval_decided", approval_id=approval.id, call_id=approval.call_id,
+                      name=approval.tool_name, decision=approval.status,
+                      actor=approval.decided_by or "web-user")
+            self._deny_pending_calls(pending.response, pending.index, pending.arguments)
+            return self._finish(False, "", "Tool approval denied")
+        if approval.status != APPROVED:
+            raise TurnConflict("approval has an unknown status")
+        self.consumed_approval_id = approval.id
+        self.status = RUNNING
+        self.pending = None
+        self.emit("approval_decided", approval_id=approval.id, call_id=approval.call_id,
+                  name=approval.tool_name, decision=approval.status,
+                  actor=approval.decided_by or "web-user")
+        try:
+            call = pending.response.tool_calls[pending.index]
+            self.emit("tool_start", iteration=self.iteration, call_id=call.id,
+                      name=call.name, raw_arguments=call.arguments)
+            started = time.monotonic()
+            self.tools.approve_call(call.id)
+            result = self.tools.execute(call.id, call.name, pending.arguments)
+            self._record_result(call, pending.arguments, result, started)
+            if result.status == "denied":
+                self._deny_pending_calls(pending.response, pending.index, pending.arguments)
+                return self._finish(False, "", "Tool approval denied")
+            outcome = self._process_calls(pending.response, pending.index + 1)
+            return outcome if outcome is not None else self._drive()
+        except Exception as error:
+            return self._finish(False, "", redact(f"{type(error).__name__}: {error}"))
+
+    # --- model/tool drive ---------------------------------------------
+    def _drive(self) -> TurnOutcome:
+        try:
+            for iteration in range(self.iteration + 1, self.max_iterations + 1):
+                self.iteration = iteration
+                response = self.provider.complete(self.messages, self.tools.schemas)
+                self.tokens += response.tokens
+                serial_calls = [call.to_message() for call in response.tool_calls]
+                self.emit("model_response", iteration=iteration, content=response.content,
+                          finish_reason=response.finish_reason, tool_calls=serial_calls)
+                if response.finish_reason in {"length", "content_filter"}:
+                    return self._finish(False, response.content or "", "Incomplete model response")
+                if not response.tool_calls:
+                    self.messages.append({"role": "assistant", "content": response.content or ""})
+                    return self._finish(True, response.content or "")
+                ids = [call.id for call in response.tool_calls]
+                if any(not identifier or identifier in self.used_ids for identifier in ids) or len(set(ids)) != len(ids):
+                    raise ValueError("Tool call IDs must be non-empty and unique within a run")
+                self.used_ids.update(ids)
+                assistant = {"role": "assistant", "content": response.content, "tool_calls": serial_calls}
+                if response.reasoning_content is not None:
+                    assistant["reasoning_content"] = response.reasoning_content
+                self.messages.append(assistant)
+                outcome = self._process_calls(response, 0)
+                if outcome is not None:
+                    return outcome
+            return self._finish(False, "", "Maximum iterations reached without completion")
+        except TurnConflict:
+            raise
+        except Exception as error:
+            return self._finish(False, "", redact(f"{type(error).__name__}: {error}"))
+
+    def _process_calls(self, response: ModelResponse, start: int) -> TurnOutcome | None:
+        for index in range(start, len(response.tool_calls)):
+            call = response.tool_calls[index]
+            try:
+                arguments = json.loads(call.arguments)
+                if not isinstance(arguments, dict):
+                    raise TypeError("Tool arguments must be a JSON object")
+            except Exception as error:
+                self.emit("tool_start", iteration=self.iteration, call_id=call.id,
+                          name=call.name, raw_arguments=call.arguments)
+                started = time.monotonic()
+                self.tool_calls += 1
+                result = ToolResult("error", f"Tool error ({type(error).__name__}): {error}")
+                self._record_result(call, None, result, started)
+                continue
+            if call.name in self.tools.approval_tools and call.name in self.tools.enabled:
+                problem = self.tools.validate(call.name, arguments)
+                if problem is not None:
+                    self.emit("tool_start", iteration=self.iteration, call_id=call.id,
+                              name=call.name, raw_arguments=call.arguments)
+                    started = time.monotonic()
+                    self.tool_calls += 1
+                    self._record_result(call, arguments, ToolResult("error", problem), started)
+                    continue
+                approval = self.approvals.request(
+                    session_id=self.session_id,
+                    run_id=self.run_id,
+                    call_id=call.id,
+                    tool_name=call.name,
+                    arguments=call.arguments,
+                    description=(f"{call.name}: {arguments.get('file_path', '')}"
+                                 if isinstance(arguments.get("file_path"), str) else call.name),
+                )
+                self.pending = _Pending(response, index, arguments, approval)
+                self.status = WAITING_APPROVAL
+                self.emit("approval_required", iteration=self.iteration, call_id=call.id,
+                          name=call.name, approval_id=approval.id, status=PENDING)
+                return TurnOutcome(
+                    status=WAITING_APPROVAL,
+                    tokens=self.tokens,
+                    tool_calls=self.tool_calls,
+                    iterations=self.iteration,
+                    pending_call_id=call.id,
+                    pending_approval_id=approval.id,
+                )
+            self.emit("tool_start", iteration=self.iteration, call_id=call.id,
+                      name=call.name, raw_arguments=call.arguments)
+            started = time.monotonic()
+            self.tool_calls += 1
+            result = self.tools.execute(call.id, call.name, arguments)
+            self._record_result(call, arguments, result, started)
+            if result.status == "denied":
+                self._skip_remaining(response, index)
+                return self._finish(False, "Operation refused; the turn was stopped without using another tool.",
+                                    "Tool approval denied")
+        return None
+
+    def _record_result(self, call, arguments, result: ToolResult, started: float) -> None:
+        if result.approved is not None:
+            self.emit("approval_result", call_id=call.id, name=call.name, approved=result.approved)
+        self.emit("tool_end", call_id=call.id, name=call.name, arguments=arguments,
+                  status=result.status, result=result.to_dict(),
+                  elapsed_seconds=round(time.monotonic() - started, 4))
+        self.messages.append({"role": "tool", "content": result.to_content(), "tool_call_id": call.id})
+
+    def _skip_remaining(self, response: ModelResponse, index: int) -> None:
+        for call in response.tool_calls[index + 1:]:
+            result = ToolResult("denied", "Skipped because an earlier operation was refused.", False)
+            self.emit("tool_skipped", call_id=call.id, name=call.name, status=result.status)
+            self.messages.append({"role": "tool", "content": result.to_content(), "tool_call_id": call.id})
+
+    def _deny_pending_calls(self, response: ModelResponse, index: int, arguments) -> None:
+        """Deny the waiting call and every later call without dispatching any."""
+
+        for call in response.tool_calls[index:]:
+            result = ToolResult("denied", "Operation denied by the approver.", False)
+            self.emit("tool_skipped", call_id=call.id, name=call.name, status=result.status)
+            self.messages.append({"role": "tool", "content": result.to_content(), "tool_call_id": call.id})
+
+    # --- events / finish ----------------------------------------------
+    def emit(self, kind: str, **details) -> None:
+        event = redact_value({
+            "seq": len(self.trace) + 1,
+            "run_id": self.run_id,
+            "timestamp": time.time(),
+            "kind": kind,
+            **details,
+        })
+        self.trace.append(event)
+        if self.on_event is not None:
+            self.on_event(event)
+
+    def _finish(self, success: bool, content: str, error: str | None = None) -> TurnOutcome:
+        self.status = COMPLETED if success else FAILED
+        self.pending = None
+        try:
+            self.emit("agent_end", success=success, content=content, error=error)
+        except Exception as sink_error:
+            success = False
+            error = redact(f"Event delivery failed: {type(sink_error).__name__}: {sink_error}")
+        return TurnOutcome(
+            status=self.status,
+            content=content,
+            error=error,
+            tokens=self.tokens,
+            tool_calls=self.tool_calls,
+            iterations=self.iteration,
+        )

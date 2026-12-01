@@ -97,3 +97,52 @@ test('stream consumer rejects frames after the first result without committing i
   });
   assert.equal(result.run_id, 'only');
 });
+
+test('Web adapter keeps a real waiting approval result and request session', async () => {
+  const approval = { id: 'approval-1', session_id: 'session-1', run_id: 'run-1', tool_name: 'write_file', status: 'pending' };
+  const service = createWebService(async (path, options) => {
+    assert.equal(path, '/api/runs');
+    assert.deepEqual(JSON.parse(options.body), { prompt: 'write', tools: ['write_file'], session_id: 'session-1' });
+    return Response.json({
+      result: { run_id: 'run-1', success: false, response: '', error: 'approval_required' },
+      events: [{ run_id: 'run-1', seq: 1, kind: 'approval_required', approval_id: 'approval-1' }],
+      session_id: 'session-1', run_status: 'waiting_approval', pending_approval: approval,
+    });
+  });
+  const run = await service.run('write', ['write_file'], { sessionId: 'session-1' });
+  assert.equal(run.run_status, 'waiting_approval');
+  assert.equal(run.pending_approval.id, 'approval-1');
+  assert.equal(run.result.error, 'approval_required');
+});
+
+test('Web adapter decides and resumes the exact session approval', async () => {
+  const calls = [];
+  const service = createWebService(async (path, options) => {
+    calls.push([path, options]);
+    if (path.includes('/approvals/')) return Response.json({ approval: { id: 'approval-1', status: 'approved' } });
+    return Response.json({
+      result: { run_id: 'run-1', success: true, response: 'done', error: null },
+      events: [{ run_id: 'run-1', seq: 1, kind: 'agent_end', success: true }],
+      session_id: 'session-1', run_status: 'completed',
+    });
+  });
+  const approval = await service.decideApproval('approval-1', 'approved', { session_id: 'session-1', actor: 'reviewer' });
+  assert.equal(approval.status, 'approved');
+  assert.equal(calls[0][0], '/api/sessions/session-1/approvals/approval-1');
+  assert.deepEqual(JSON.parse(calls[0][1].body), { decision: 'approved', actor: 'reviewer' });
+  const resumed = await service.resumeRun('run-1', 'approval-1');
+  assert.equal(calls[1][0], '/api/runs/run-1/resume');
+  assert.deepEqual(JSON.parse(calls[1][1].body), { approval_id: 'approval-1' });
+  assert.equal(resumed.result.success, true);
+});
+
+test('Web adapter returns denied resume results without throwing', async () => {
+  const service = createWebService(async () => Response.json({
+    result: { run_id: 'run-1', success: false, response: '', error: 'tool_denied' },
+    events: [{ run_id: 'run-1', seq: 1, kind: 'tool_skipped' }],
+    session_id: 'session-1', run_status: 'failed',
+  }, { status: 403 }));
+  const resumed = await service.resumeRun('run-1', 'approval-1');
+  assert.equal(resumed.result.error, 'tool_denied');
+  assert.match(resumed.error, /HTTP 403/);
+});
