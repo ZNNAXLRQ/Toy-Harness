@@ -511,6 +511,45 @@ def test_approval_suspends_then_approved_resume_executes_once(tmp_path, monkeypa
         assert audits[0]["detail"].count("approval_decided") == 0
 
 
+@pytest.mark.parametrize("scope", ["global", "session", "run"])
+def test_parent_approval_decisions_all_report_resume_required(tmp_path, monkeypatch, scope):
+    """Every decision route on a suspended parent turn keeps the resume hint true."""
+
+    executions = tracked_writes(monkeypatch)
+    provider = write_provider(file_path=f"{scope}.txt", content="parent write",
+                              call_id=f"write-{scope}")
+    session_id = f"parent-{scope}"
+    with client_for(tmp_path, lambda: provider) as client:
+        body = client.post("/api/runs", json={
+            "prompt": "write for the parent", "tools": ["write_file"], "session_id": session_id,
+        }).json()
+        approval = body["pending_approval"]
+        run_id = body["result"]["run_id"]
+        assert body["run_status"] == "waiting_approval"
+
+        pending = client.get(f"/api/sessions/{session_id}/approvals?pending=1").json()["approvals"]
+        assert [row["id"] for row in pending] == [approval["id"]]
+        assert pending[0]["resume_required"] is True
+
+        if scope == "global":
+            url = f"/api/approvals/{approval['id']}"
+        elif scope == "session":
+            url = f"/api/sessions/{session_id}/approvals/{approval['id']}"
+        else:
+            url = f"/api/runs/{run_id}/approvals/{approval['id']}"
+        decided = client.post(url, json={"decision": "approved"})
+        assert decided.status_code == 200
+        payload = decided.json()
+        assert payload["approval"]["status"] == "approved"
+        assert payload["resume_required"] is True
+        assert payload["approval"]["resume_required"] is True
+
+        resumed = client.post(f"/api/runs/{run_id}/resume", json={"approval_id": approval["id"]})
+        assert resumed.status_code == 200
+        assert resumed.json()["result"]["success"] is True
+        assert executions == [(f"{scope}.txt", "parent write")]
+
+
 def two_write_provider():
     return FakeProvider([
         ModelResponse(
@@ -1328,6 +1367,10 @@ def test_subagent_write_approval_dispatches_once_and_refresh_does_not_redispatch
 
         decided = client.post(f"/api/approvals/{approval['id']}", json={"decision": "approved"})
         assert decided.status_code == 200 and decided.json()["approval"]["status"] == "approved"
+        decided_body = decided.json()
+        # The same view feeds both levels: a subagent gate, not a Web turn, is resumed.
+        assert decided_body["resume_required"] is False
+        assert decided_body["approval"]["resume_required"] is False
         finished = wait_until(
             lambda: (lambda row: row if row["status"] == "success" else None)(
                 client.get(f"/api/subagents/{run_id}").json()["subagent"]),
@@ -1356,6 +1399,57 @@ def test_subagent_write_approval_dispatches_once_and_refresh_does_not_redispatch
         assert executions == [("approved.txt", "subagent wrote this")]
         assert len(providers) == 1
 
+
+def test_subagent_session_approval_denial_reports_no_resume(tmp_path, monkeypatch):
+    """A session-scoped decision on a subagent approval never asks for a resume."""
+
+    executions = tracked_writes(monkeypatch)
+
+    def subagent_factory():
+        return FakeProvider([
+            ModelResponse(tool_calls=[tool_call("write_file",
+                                                {"file_path": "session-denied.txt",
+                                                 "content": "must not exist"},
+                                                "sub-write-session-denied")],
+                          finish_reason="tool_calls", tokens=3),
+            ModelResponse(content="must not be requested", tokens=1),
+        ])
+
+    parent = delegation_provider(final="session denial handled", tools=["write_file"],
+                                 call_id="delegate-session-denied")
+    with client_for(tmp_path, lambda: parent, subagent_factory=subagent_factory) as client:
+        body = client.post("/api/runs", json={
+            "prompt": "delegate a session-scoped denial", "session_id": "subagent-session-denied",
+            "tools": ["read_file", "write_file", DELEGATE_TOOL],
+        }).json()
+        run_id = body["subagents"][0]["id"]
+        assert body["subagents"][0]["status"] == "waiting_approval"
+
+        pending = client.get(
+            "/api/sessions/subagent-session-denied/approvals?pending=1").json()["approvals"]
+        assert len(pending) == 1
+        approval = pending[0]
+        assert approval["run_id"] == run_id and approval["resume_required"] is False
+
+        denied = client.post(
+            f"/api/sessions/subagent-session-denied/approvals/{approval['id']}",
+            json={"decision": "denied"})
+        assert denied.status_code == 200
+        payload = denied.json()
+        assert payload["approval"]["status"] == "denied"
+        # Top-level and nested hints agree: only the parent Web turn is resumable.
+        assert payload["resume_required"] is False
+        assert payload["approval"]["resume_required"] is False
+        # The child run id never belonged to the Web run registry.
+        assert client.post(f"/api/runs/{run_id}/resume", json={}).status_code == 404
+
+        finished = wait_until(
+            lambda: (lambda row: row if row["status"] == "failed" else None)(
+                client.get(f"/api/subagents/{run_id}").json()["subagent"]),
+            message="session-denied subagent run",
+        )
+        assert finished["approval_status"] == "denied"
+        assert executions == [] and not (tmp_path / "session-denied.txt").exists()
 
 
 def test_denied_subagent_write_is_not_dispatched(tmp_path, monkeypatch):

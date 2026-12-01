@@ -332,7 +332,8 @@ def create_app(workspace, *, offline=False, fake_provider_factory=None, provider
             return reject(404, "not_found")
         except ApprovalConflict:
             return reject(409, "conflict")
-        return {"approval": runtime.approval_view(approval), "resume_required": True}
+        view = runtime.approval_view(approval)
+        return {"approval": view, "resume_required": view["resume_required"]}
 
     @app.post("/api/sessions/{session_id}/approvals/{approval_id}")
     @app.post("/api/sessions/{session_id}/approvals/{approval_id}/decision")
@@ -344,8 +345,9 @@ def create_app(workspace, *, offline=False, fake_provider_factory=None, provider
             return reject(404, "not_found")
         except ApprovalConflict:
             return reject(409, "conflict")
-        return {"session_id": session_id, "approval": runtime.approval_view(approval),
-                "resume_required": True}
+        view = runtime.approval_view(approval)
+        return {"session_id": session_id, "approval": view,
+                "resume_required": view["resume_required"]}
 
     @app.post("/api/runs/{run_id}/approvals/{approval_id}")
     @app.post("/api/runs/{run_id}/approvals/{approval_id}/decision")
@@ -365,8 +367,9 @@ def create_app(workspace, *, offline=False, fake_provider_factory=None, provider
             return reject(404, "not_found")
         except ApprovalConflict:
             return reject(409, "conflict")
-        return {"run_id": run_id, "approval": runtime.approval_view(approval),
-                "resume_required": True}
+        view = runtime.approval_view(approval)
+        return {"run_id": run_id, "approval": view,
+                "resume_required": view["resume_required"]}
 
     @app.post("/api/runs")
     def run(body: RunRequest):
