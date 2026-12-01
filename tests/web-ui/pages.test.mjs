@@ -225,3 +225,35 @@ test('stage acceptance entry resolves a browser and runs both suites', async () 
   assert.match(browser, /function browserExecutable\(\)/);
   assert.match(browser, /function pythonLauncher\(\)/);
 });
+
+test('every real page shares one rounded select enhancement and stylesheet', async () => {
+  const app = await readFile(new URL('../../static/js/app.js', import.meta.url), 'utf8');
+  assert.match(app, /import\('\.\/web-app\.js'\)/);
+  const webApp = await readFile(new URL('../../static/js/web-app.js', import.meta.url), 'utf8');
+  assert.match(webApp, /import \{ mountSelectControls \} from '\.\/select-control\.js';/);
+  assert.match(webApp, /mountSelectControls\(\);/);
+
+  // The enhancement keeps the native select as the form/focus control: it only
+  // wraps it and mirrors options into the shared listbox.
+  const control = await readFile(new URL('../../static/js/select-control.js', import.meta.url), 'utf8');
+  assert.match(control, /export function mountSelectControls/);
+  assert.match(control, /setAttribute\('role', 'listbox'\)/);
+  assert.match(control, /selectedIndex = index/);
+  assert.match(control, /new Event\('change', \{ bubbles: true \}\)/);
+  assert.match(control, /key === 'Escape'/);
+  assert.match(control, /addEventListener\('pointerdown'/);
+  assert.match(control, /function position\(/);
+
+  // All page stylesheets already import the shared sidebar.css, so the popup
+  // capsule, trigger radius and narrow-screen rules live in exactly one file.
+  const shared = await readFile(new URL('../../static/css/sidebar.css', import.meta.url), 'utf8');
+  for (const token of ['.select-control', '.select-menu', '.select-option', 'border-radius: 16px',
+    'max-inline-size: calc(100vw - 20px)']) {
+    assert.ok(shared.includes(token), `sidebar.css owns ${token}`);
+  }
+  for (const page of pages) {
+    const css = await readFile(new URL(`css/${page}.css`, root), 'utf8');
+    assert.ok(css.startsWith('@import "sidebar.css";'));
+    assert.doesNotMatch(css, /\.select-(?:control|menu|option)\b/, `${page}.css must not duplicate the shared select rules`);
+  }
+});

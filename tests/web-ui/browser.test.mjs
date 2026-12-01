@@ -1274,3 +1274,195 @@ test('browser: refresh restores the latest round and queue deep links target ope
   assert.match(await text('#operation-notice'), /找不到该历史操作/);
   assert.deepEqual(exceptions, []);
 });
+
+test('browser: shared rounded selects keep labels, change events, keyboard, disabled state and narrow-screen popups', {
+  timeout: 240_000,
+}, async (t) => {
+  assert.equal(typeof WebSocket, 'function', 'Browser acceptance requires Node.js 22+');
+  const { origin } = await offlineServer(t);
+  const { tab, exceptions } = await browser(t, browserExecutable());
+  const run = await tab();
+  const evaluate = (expression) => evaluateIn(run, expression);
+  const text = (selector) => evaluate(`document.querySelector(${JSON.stringify(selector)})?.textContent ?? ''`);
+  const ready = (page) => until(() => evaluate(`document.querySelector('#page[data-page="${page}"]:not([hidden])[aria-busy="false"]') !== null`), page);
+  const navigate = async (path, page) => { await run('Page.navigate', { url: `${origin}${path}` }); await ready(page); };
+  const pressKey = async (key, code, windowsVirtualKeyCode) => {
+    for (const type of ['rawKeyDown', 'keyUp']) {
+      await run('Input.dispatchKeyEvent', { type, key, code, windowsVirtualKeyCode });
+    }
+  };
+  const center = (selector) => evaluate(`(() => {
+    const node = document.querySelector(${JSON.stringify(selector)});
+    if (!node) return null;
+    node.scrollIntoView?.({ block: 'center', inline: 'nearest' });
+    const rect = node.getBoundingClientRect();
+    return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+  })()`);
+  const clickPoint = async ({ x, y }) => {
+    await run('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, button: 'none', buttons: 0 });
+    await run('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', buttons: 1, clickCount: 1 });
+    await run('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', buttons: 0, clickCount: 1 });
+  };
+  const click = async (selector) => {
+    const point = await center(selector);
+    assert.ok(point, `clickable ${selector}`);
+    await clickPoint(point);
+  };
+  const expanded = (selector) => evaluate(`document.querySelector(${JSON.stringify(selector)})?.getAttribute('aria-expanded') === 'true'`);
+  const menuState = (selector) => evaluate(`(() => {
+    const select = document.querySelector(${JSON.stringify(selector)});
+    const menu = select && document.getElementById(select.getAttribute('aria-controls'));
+    if (!menu) return null;
+    const rect = menu.getBoundingClientRect();
+    return { hidden: menu.hidden, radius: getComputedStyle(menu).borderRadius,
+      optionRadius: menu.querySelector('[role="option"]') && getComputedStyle(menu.querySelector('[role="option"]')).borderRadius,
+      name: menu.getAttribute('aria-label'), options: menu.querySelectorAll('[role="option"]').length,
+      selected: [...menu.querySelectorAll('[aria-selected="true"]')].map((node) => node.textContent.trim()),
+      rect: { left: rect.left, right: rect.right, top: rect.top, bottom: rect.bottom },
+      viewport: { width: innerWidth, height: innerHeight } };
+  })()`);
+  const openMenu = async (selector) => {
+    await click(selector);
+    await until(() => expanded(selector), `${selector} opens shared listbox`);
+    return menuState(selector);
+  };
+  const clickOption = async (selector, label) => {
+    const point = await evaluate(`(() => {
+      const select = document.querySelector(${JSON.stringify(selector)});
+      const menu = document.getElementById(select.getAttribute('aria-controls'));
+      const node = [...menu.querySelectorAll('[role="option"]')]
+        .find((item) => item.textContent.trim() === ${JSON.stringify(label)});
+      if (!node) return null;
+      const rect = node.getBoundingClientRect();
+      return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+    })()`);
+    assert.ok(point, `${selector} option ${label}`);
+    await clickPoint(point);
+  };
+
+  // Settings mounts one of its selects dynamically, so this page also proves
+  // the shared enhancement reaches controls created after initial parsing.
+  await navigate('/html/settings.html?mode=web', 'settings');
+  await until(() => evaluate('document.querySelector(\'[name="model"]\').options.length > 0'), 'model options');
+  const rounded = await evaluate(`[...document.querySelectorAll('select')].map((select) => ({
+    enhanced: select.dataset.selectEnhanced === 'true',
+    wrapped: select.parentElement?.classList.contains('select-control'),
+    radius: getComputedStyle(select).borderRadius,
+    menu: select.getAttribute('aria-controls'),
+    disabled: select.disabled,
+  }))`);
+  assert.ok(rounded.length >= 3, JSON.stringify(rounded));
+  assert.ok(rounded.every((row) => row.enhanced && row.wrapped && row.radius === '999px' && row.menu),
+    JSON.stringify(rounded));
+
+  const providerMenu = await openMenu('[name="provider"]');
+  assert.equal(providerMenu.hidden, false);
+  assert.equal(providerMenu.radius, '16px');
+  assert.equal(providerMenu.optionRadius, '999px');
+  assert.equal(providerMenu.name, '提供商');
+  assert.deepEqual(providerMenu.selected, ['OpenAI-compatible']);
+  await clickOption('[name="provider"]', '自定义兼容网关');
+  assert.equal(await evaluate('document.querySelector(\'[name="provider"]\').value'), 'custom-gateway');
+  assert.equal(await expanded('[name="provider"]'), false);
+  assert.equal(await evaluate('document.activeElement === document.querySelector(\'[name="provider"]\')'), true,
+    'mouse commit keeps focus on the native select');
+
+  // Closed ArrowDown opens the shared listbox; ArrowDown/Enter commits like the
+  // platform select and keeps the control focused.
+  await evaluate('document.querySelector(\'[name="provider"]\').focus()');
+  await pressKey('ArrowDown', 'ArrowDown', 40);
+  await until(() => expanded('[name="provider"]'), 'ArrowDown opens provider listbox');
+  await pressKey('ArrowDown', 'ArrowDown', 40);
+  await pressKey('Enter', 'Enter', 13);
+  assert.equal(await evaluate('document.querySelector(\'[name="provider"]\').value'), 'openai-compatible');
+  assert.equal(await expanded('[name="provider"]'), false);
+  assert.equal(await evaluate('document.activeElement === document.querySelector(\'[name="provider"]\')'), true,
+    'keyboard commit keeps focus on the native select');
+
+  // Escape closes without changing the value, and the listbox mirrors the
+  // dynamically loaded model options (including the hand-typed sentinel).
+  await evaluate('document.querySelector(\'[name="model"]\').focus()');
+  const modelValue = await evaluate('document.querySelector(\'[name="model"]\').value');
+  await pressKey('ArrowDown', 'ArrowDown', 40);
+  await until(() => expanded('[name="model"]'), 'model listbox');
+  await pressKey('Escape', 'Escape', 27);
+  assert.equal(await expanded('[name="model"]'), false);
+  assert.equal(await evaluate('document.querySelector(\'[name="model"]\').value'), modelValue);
+  assert.equal(await evaluate('document.activeElement === document.querySelector(\'[name="model"]\')'), true,
+    'Escape keeps focus on the native select');
+  const modelOptions = await evaluate('document.querySelector(\'[name="model"]\').options.length');
+  const modelMenu = await openMenu('[name="model"]');
+  assert.equal(modelMenu.options, modelOptions, 'listbox mirrors dynamic options');
+  await clickOption('[name="model"]', '手填模型');
+  assert.equal(await evaluate('document.querySelector(\'[name="model"]\').value'), '__custom__');
+  assert.equal(await evaluate('document.querySelector(\'[name="custom_model"]\').hidden'), false,
+    'the select change event still drives the form');
+
+  // No browser session history in this tab, so the header session selector is
+  // really disabled: neither pointer nor keyboard may open or change it.
+  await navigate('/html/approvals.html?mode=web', 'approvals');
+  assert.equal(await evaluate('document.querySelector("#session-select").disabled'), true);
+  const disabledValue = await evaluate('document.querySelector("#session-select").value');
+  await click('#session-select');
+  assert.equal(await expanded('#session-select'), false);
+  assert.equal(await evaluate('document.querySelector("#session-select").value'), disabledValue);
+  await evaluate('document.querySelector("#session-select").focus()');
+  await pressKey('ArrowDown', 'ArrowDown', 40);
+  await pressKey('Enter', 'Enter', 13);
+  assert.equal(await expanded('#session-select'), false);
+  assert.equal(await evaluate('document.querySelector("#session-select").value'), disabledValue);
+
+  // The approval filter (a real page filter with static options) selects by
+  // pointer, updates the native value, and closes the popup.
+  const approvalMenu = await openMenu('#approval-filter');
+  assert.equal(approvalMenu.name, '审批状态');
+  assert.equal(approvalMenu.options, 6);
+  await clickOption('#approval-filter', '待决定');
+  assert.equal(await evaluate('document.querySelector("#approval-filter").value'), 'pending');
+  assert.equal(await expanded('#approval-filter'), false);
+
+  // Outside click closes the popup without changing the value.
+  await openMenu('#approval-filter');
+  await click('#page-title');
+  assert.equal(await expanded('#approval-filter'), false);
+  assert.equal(await evaluate('document.querySelector("#approval-filter").value'), 'pending');
+
+  // 320px: the page and an open popup both stay inside the viewport.
+  await run('Emulation.setDeviceMetricsOverride', { width: 320, height: 820, deviceScaleFactor: 1, mobile: false });
+  await navigate('/html/tasks.html?mode=web', 'tasks');
+  const narrow = await evaluate(`({
+    fits: document.documentElement.scrollWidth <= innerWidth,
+    offenders: [...document.querySelectorAll('body *')].filter((node) => {
+      const rect = node.getBoundingClientRect();
+      return rect.width > 0 && rect.right > innerWidth + 0.5;
+    }).slice(0, 5).map((node) => node.className || node.tagName),
+  })`);
+  assert.equal(narrow.fits, true, JSON.stringify(narrow));
+  assert.deepEqual(narrow.offenders, []);
+  const narrowMenu = await openMenu('#operation-status');
+  assert.ok(narrowMenu.rect.left >= 0 && narrowMenu.rect.right <= narrowMenu.viewport.width + 0.5,
+    JSON.stringify(narrowMenu));
+  assert.ok(narrowMenu.rect.top >= 0 && narrowMenu.rect.bottom <= narrowMenu.viewport.height + 0.5,
+    JSON.stringify(narrowMenu));
+  assert.equal(await evaluate('document.documentElement.scrollWidth <= innerWidth'), true,
+    'an open popup does not add horizontal overflow at 320px');
+  await clickOption('#operation-status', '全部状态');
+  assert.equal(await expanded('#operation-status'), false);
+
+  // The header session select sits at the right edge; its popup is clamped too.
+  await evaluate(`sessionStorage.setItem('toy-harness.web.sessions.v3', JSON.stringify({ web: [
+    { id: 'web-rounded-narrow', title: 'Narrow viewport session with a long title',
+      created_at: Date.now(), updated_at: Date.now(), turns: [] }] }))`);
+  await run('Page.reload');
+  await ready('tasks');
+  const headerMenu = await openMenu('#session-select');
+  assert.ok(headerMenu.rect.left >= 0 && headerMenu.rect.right <= headerMenu.viewport.width + 0.5,
+    JSON.stringify(headerMenu));
+  assert.ok(headerMenu.rect.top >= 0 && headerMenu.rect.bottom <= headerMenu.viewport.height + 0.5,
+    JSON.stringify(headerMenu));
+  await pressKey('Escape', 'Escape', 27);
+  assert.equal(await expanded('#session-select'), false);
+  await run('Emulation.clearDeviceMetricsOverride');
+
+  assert.deepEqual(exceptions, []);
+});
