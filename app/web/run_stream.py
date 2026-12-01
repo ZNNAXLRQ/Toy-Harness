@@ -17,12 +17,25 @@ def _error_code(error):
     return "internal_error"
 
 
+def _publish(queue, runtime, tools, event):
+    """Project one event with the owning run's tool registry and private values."""
+
+    view = tools
+    run_id = event.get("run_id")
+    if run_id is not None:
+        try:
+            view = runtime.find_run(run_id).tools
+        except RunNotFound:
+            view = tools
+    queue.put({"type": "event",
+               "event": runtime.public_events([event], view.registered_names, view.private_values)[0]})
+
+
 def _stream_work(queue, runtime, tools, work):
     """Run blocking provider/tool work off the ASGI loop and stream each event."""
 
     def publish(event):
-        queue.put({"type": "event",
-                   "event": runtime.public_events([event], tools.registry.definitions)[0]})
+        _publish(queue, runtime, tools, event)
 
     result_box = {}
 

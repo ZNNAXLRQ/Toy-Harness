@@ -495,3 +495,49 @@ test('browser: real approval queue survives refresh, resumes once and records de
   assert.match(await text('#approval-audit'), /已拒绝/);
   assert.deepEqual(exceptions, []);
 });
+
+test('browser: real subagent delegation streams, shows the summary and re-queries after refresh', {
+  timeout: 90_000,
+}, async (t) => {
+  assert.equal(typeof WebSocket, 'function', 'Browser acceptance requires Node.js 22+');
+  const { origin } = await offlineServer(t);
+  const { tab, exceptions } = await browser(t, browserExecutable());
+  const run = await tab();
+  const evaluate = (expression) => evaluateIn(run, expression);
+  const text = (selector) => evaluate(`document.querySelector(${JSON.stringify(selector)})?.textContent ?? ''`);
+  const ready = (page) => until(() => evaluate(`document.querySelector('#page[data-page="${page}"]:not([hidden])[aria-busy="false"]') !== null`), page);
+  const navigate = async (path, page) => { await run('Page.navigate', { url: `${origin}${path}` }); await ready(page); };
+
+  await navigate('/html/tools.html?mode=web', 'tools');
+  await until(() => evaluate('document.querySelector(\'input[aria-label="delegate_task 工具开关"]\') !== null'), 'delegate toggle');
+  await evaluate('document.querySelector(\'input[aria-label="delegate_task 工具开关"]\').click()');
+  assert.equal(await evaluate(`JSON.parse(localStorage.getItem('toy-harness.web.tools.v1')).includes('delegate_task')`), true);
+
+  await navigate('/html/index.html?mode=web#new-session', 'chat');
+  await evaluate('document.querySelector("#message").value = "delegate a read-only review"; document.querySelector("#composer").requestSubmit()');
+  await until(() => text('#chat-stream').then((value) => value.includes('Offline delegation finished')), 'parent summary rendered');
+  await until(() => evaluate('!document.querySelector("#send").disabled'), 'delegation settled');
+  await until(() => text('#operation-stream').then((value) => value.includes('Offline subagent read-only review complete.')),
+    'subagent summary in operations');
+  const sessionId = await evaluate('document.querySelector("#session-history a").dataset.sessionId');
+  assert.ok(sessionId);
+
+  await navigate(`/html/subagents.html?mode=web&session=${encodeURIComponent(sessionId)}`, 'subagents');
+  await until(() => evaluate('document.querySelectorAll("#subagent-list [data-subagent-run-id]").length === 1'),
+    'subagent run row');
+  assert.equal(await evaluate('document.querySelector("#subagent-list [data-subagent-run-id]").dataset.status'), 'success');
+  assert.match(await text('#subagent-list'), /Review the workspace read-only/);
+  assert.match(await text('#subagent-results'), /Offline subagent read-only review complete\./);
+  await until(() => text('#subagent-detail').then((value) => value.includes('允许工具')), 'selected subagent detail');
+  assert.match(await text('#subagent-detail'), /read_file/);
+  assert.match(await text('#subagent-detail'), /list_files/);
+
+  // Refresh is a new page load; the process-local run must still be queryable.
+  await run('Page.reload');
+  await ready('subagents');
+  await until(() => evaluate('document.querySelectorAll("#subagent-list [data-subagent-run-id]").length === 1'),
+    'subagent row after refresh');
+  assert.equal(await evaluate('document.querySelector("#subagent-list [data-subagent-run-id]").dataset.status'), 'success');
+  assert.match(await text('#subagent-results'), /Offline subagent read-only review complete\./);
+  assert.deepEqual(exceptions, []);
+});

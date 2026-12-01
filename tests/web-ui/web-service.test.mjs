@@ -146,3 +146,25 @@ test('Web adapter returns denied resume results without throwing', async () => {
   assert.equal(resumed.result.error, 'tool_denied');
   assert.match(resumed.error, /HTTP 403/);
 });
+
+test('Web adapter reads the process-local subagent run and its detail', async () => {
+  const row = { id: 'sub-1', session_id: 'session-1', status: 'success', allowed_tools: ['read_file'],
+    summary: 'done', tokens: 3, steps: 2 };
+  const calls = [];
+  const service = createWebService(async (path) => {
+    calls.push(path);
+    return path.startsWith('/api/subagents/')
+      ? Response.json({ subagent: row })
+      : Response.json({ subagents: [row] });
+  });
+  assert.deepEqual(await service.listSubagents({ session_id: 'session-1' }), [row]);
+  assert.equal(calls[0], '/api/subagents?session_id=session-1');
+  assert.deepEqual(await service.getSubagent('sub-1'), row);
+  assert.equal(calls[1], '/api/subagents/sub-1');
+  const runtime = createWebService(async () => Response.json({
+    provider_mode: 'offline',
+    capabilities: { single_turn: true, tool_policy: 'read_only', event_delivery: 'with_result',
+      session_resume: false, approval_queue: true, approval_resume: true, audit: true, subagents: true },
+  }));
+  assert.equal(await runtime.getRuntime(), 'offline');
+});
