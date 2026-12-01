@@ -14,6 +14,13 @@
 终态；进程崩溃时遗留的 ``running`` 行在恢复时由调度器判为 ``unknown``（与 tool_call
 的 UNKNOWN 同构），**不自动重试**——子代理可能已经产生了外部副作用。
 ``running()`` 的返回必须能从 ``SubagentRunView`` 重建，不能只存在于内存。
+
+## 实现分层
+
+持久化实现（SQLite）由存储层提供；Web 入口只需要「刷新可查、重启清空」的进程内
+记录，因此由 ``app.core.subagent.process_run_store.ProcessSubagentRunStore`` 提供同名
+同步方法，字段与 ``SubagentRunView`` 一致。调度器语义（工具白名单、深度、并发、
+预算）与 ``web-backend-integration`` 保持一致，见 ``app.core.subagent``。
 """
 
 from dataclasses import dataclass, field

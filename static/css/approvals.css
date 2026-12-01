@@ -170,6 +170,7 @@ dialog[data-variant="approval"] .dialog-actions { margin-top: 36px; }
 .kv:empty, #note:empty, select:empty { display: none; }
 label.field:has(> select:empty) { display: none; }
 .record-table tbody tr:hover > :is(th, td) { background: #fbfcfd; }
+#page > .card + .card { margin-top: 14px; }
 
 @media (max-width: 650px) {
   .panel, .chat-panel { padding: 14px; }

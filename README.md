@@ -31,11 +31,14 @@ uv run python -m app.web --workspace "C:\path\to\readable-workspace"
 
 在浏览器打开 `http://127.0.0.1:8080/`；服务会跳转到 `/html/index.html`。也可直接打开其他页面地址；Web 服务不可用时页面报错，不切换到其他运行模式。
 
- Web 模式已接入聊天、最近一次请求的事件摘要、工具目录和设置页的公开运行能力。每次发送只提交当前问题，模型不会收到前几轮；聊天记录只保留在当前页面内存中，刷新、离开页面或关标签页后不可恢复。审批、会话与恢复、检查点与回滚、子代理、审计日志及上下文页仅保留导航和未接入说明，不展示示例记录或提供模拟操作。设置页仅通过同源本机 API 读写固定项目 `.env` 的管理键，不显示或写入密钥到浏览器存储；显式进程变量覆盖时保存不会覆盖进程变量。
+ Web 模式已接入聊天、最近一次请求的事件摘要、工具目录、审批队列、审批审计、只读子代理和设置页的公开运行能力。每次发送只提交当前问题，模型不会收到前几轮；聊天记录只保留在当前页面内存中，刷新、离开页面或关标签页后不可恢复。审批状态、待办队列、`approval_decided` 审计以及子代理运行记录都保存在当前 Web 进程内，刷新页面可重新查询，服务重启后清空（不写 SQLite，也没有跨进程恢复）；会话与恢复、检查点与回滚、上下文页仍保留导航和未接入说明。设置页仅通过同源本机 API 读写固定项目 `.env` 的管理键，不显示或写入密钥到浏览器存储；显式进程变量覆盖时保存不会覆盖进程变量。
 
-- `GET /api/runtime` 返回 Provider 模式及单轮、只读、事件随结果返回的能力；`GET /api/tools` 从实际注册表返回工具 `schema` 和 `enabled`，只有 `read_file`、`list_files` 可执行。
-- `POST /api/runs` 仅接受 `application/json` 和 `{"prompt":"…"}`（去掉首尾空白后 1–8192 字符）；不接受查询参数、工作区覆盖、密钥或模型端点配置。浏览器请求限同源；本机命令行客户端可不发送 `Origin`。
-- 每轮返回 `result`（运行 ID、成败、最终答复、统计及错误代码）和本轮已产生的脱敏 `events` 摘要；不包含原始历史、工具输入输出或内部诊断。这不是实时流，也不支持恢复 CLI 或 Web 会话。出错时只提供稳定代码：`tool_denied`（403）、`run_failed`（502）随本轮结果返回；校验失败（422）、Provider 初始化失败（503）和入口内部失败（500）等在未能返回轮次结果时只提供顶层 `error`。
+- `GET /api/runtime` 返回 Provider 模式及单轮、只读、事件随结果返回的能力，并声明 `approval_queue`、`approval_resume`、`audit`、`subagents`；`GET /api/tools` 从实际注册表返回工具 `schema` 和 `enabled`，并列出可选但默认关闭的 `delegate_task`。默认只有 `read_file`、`list_files` 可执行；显式选择 `write_file` 时它仍是审批工具，未批准前不会派发。`delegate_task` 只能在显式启用后由模型调用，子代理工具集限定为本轮已启用的服务端只读工具，不能写入、审批或继续委派。
+- `POST /api/runs` 仅接受 `application/json` 和 `{"prompt":"…"}`（去掉首尾空白后 1–8192 字符），可选 `tools`（请求级工具范围）和 `session_id`；不接受查询参数、工作区覆盖、密钥或模型端点配置。浏览器请求限同源；本机命令行客户端可不发送 `Origin`。
+- 每轮返回 `result`（运行 ID、成败、最终答复、统计及错误代码）和本轮已产生的脱敏 `events` 摘要；不包含原始历史、工具输入输出或内部诊断。需要审批时以 `run_status="waiting_approval"`、`result.error="approval_required"` 和 `pending_approval` 暂停，本轮不执行工具；决定后调用 `POST /api/runs/{run_id}/resume` 继续同一轮。出错时只提供稳定代码：`tool_denied`（403）、`run_failed`（502）随本轮结果返回；校验失败（422）、Provider 初始化失败（503）和入口内部失败（500）等在未能返回轮次结果时只提供顶层 `error`。
+- 审批：`GET /api/approvals?pending=1`、`GET /api/sessions/{session_id}/approvals?pending=1`、`POST /api/sessions/{session_id}/approvals/{approval_id}`（`{"decision":"approved"|"denied","actor":"…"}`）只记录决定与审计；继续执行仍走 `POST /api/runs/{run_id}/resume`（或会话级 `POST /api/sessions/{session_id}/resume`）。同一调用只有一个审批记录，重复决定或并发继续返回 409，批准后的工具只派发一次，拒绝不派发。`GET /api/audit` 和 `/api/runs/{run_id}/resume/stream` 分别提供审计查询与增量继续。
+- 子代理：父轮 SSE 与最终结果会带上 `subagent_started`、`subagent_finished`（含运行 ID、状态、摘要、用量）以及 `subagents` 汇总；`GET /api/subagents`、`GET /api/sessions/{session_id}/subagents`、`GET /api/runs/{run_id}/subagents` 和 `GET /api/subagents/{run_id}` 查询当前进程的运行、终态与结果。越界工具、父轮未启用的工具、递归委派和越界路径都会被拒绝；每次运行有独立上下文、token 预算和迭代上限，失败不会拖垮父轮。这些记录只在当前 Web 进程内，刷新仍可查，服务重启后清空。
+- 离线模式默认脚本只列目录；在工具页显式启用 `write_file` 后，离线脚本会先请求写入 `approval-demo.txt`，用于验证真实的挂起、批准/拒绝、继续和审计流程。显式启用 `delegate_task` 后，离线脚本会发起一次只读委派（子代理列出工作区），父轮收到并展示子代理摘要。
 
 ```powershell
 Invoke-RestMethod http://127.0.0.1:8080/api/runs -Method Post -ContentType application/json -Body '{"prompt":"List my workspace"}'
@@ -69,7 +72,7 @@ python -m http.server 8765 --bind 127.0.0.1 --directory static
 | `/html/context.html` | `ContextManager.PreparedContext`、`AgentsMdLoader.AgentsDocument`、`StateStore.TurnState` |
 | `/html/settings.html` | 本机 Provider 管理键与运行环境能力；密钥仅显示存在标识 |
 
-审批、检查点、子代理和审计页面当前展示 Web 能力边界；工具目录来自实际注册表。设置页显示当前会话的 ID、名称和轮次，并支持修改名称。
+审批页、审计页和子代理页读取当前 Web 进程的真实队列、决定与运行记录，可在刷新后继续操作；服务重启后这些进程内记录清空。检查点和上下文页仍展示 Web 能力边界。工具目录来自实际注册表并包含 `delegate_task`。设置页显示当前会话的 ID、名称和轮次，并支持修改名称。
 
 点击侧栏设置入口进入配置页，用左右方向键或 Home / End 切换「模型配置」和「运行环境」，Tab 进入当前面板。窄窗口下侧栏导航和聊天/事件改为纵向布局。
 

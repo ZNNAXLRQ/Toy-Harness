@@ -14,10 +14,12 @@ from app.tools.builtin import BuiltinTools
 from app.tools.registry import create_builtin_registry
 from app.web import runtime
 from app.web.api import create_app
+from app.web.subagents import DELEGATE_SCHEMA, DELEGATE_TOOL
 
 
-def client_for(workspace, factory=None, *, offline=True):
-    return TestClient(create_app(workspace, offline=offline, fake_provider_factory=factory),
+def client_for(workspace, factory=None, *, offline=True, subagent_factory=None):
+    return TestClient(create_app(workspace, offline=offline, fake_provider_factory=factory,
+                                 fake_subagent_factory=subagent_factory),
                       base_url="http://127.0.0.1:8080")
 
 
@@ -37,13 +39,18 @@ def test_static_runtime_and_registry_directory(tmp_path):
         assert client.get("/api/runtime").json() == {
             "provider_mode": "offline",
             "capabilities": {"single_turn": True, "tool_policy": "read_only",
-                             "event_delivery": "with_result", "session_resume": False},
+                             "event_delivery": "with_result", "session_resume": False,
+                             "approval_queue": True, "approval_resume": True, "audit": True,
+                             "subagents": True},
         }
         tools = client.get("/api/tools").json()["tools"]
-        assert [item["schema"] for item in tools] == create_builtin_registry(tmp_path).schemas
+        base_schemas = create_builtin_registry(tmp_path).schemas
+        assert [item["schema"] for item in tools] == base_schemas + [DELEGATE_SCHEMA]
         assert {item["schema"]["function"]["name"] for item in tools if item["enabled"]} == {
             "read_file", "list_files",
         }
+        assert next(item for item in tools
+                    if item["schema"]["function"]["name"] == DELEGATE_TOOL)["selectable"] is True
 
 
 @pytest.mark.parametrize("path", [
@@ -206,7 +213,7 @@ def test_directory_phrases_in_regular_prompts_reach_provider(tmp_path, prompt):
     assert len(provider.requests) == 2
 
 
-@pytest.mark.parametrize("selected", [["write_file"], ["read_file", "read_file"], ["unknown"]])
+@pytest.mark.parametrize("selected", [["execute_command"], ["read_file", "read_file"], ["unknown"]])
 def test_stream_rejects_tools_outside_read_only_selection(tmp_path, selected):
     with client_for(tmp_path, lambda: pytest.fail("Invalid tool selection reached Provider")) as client:
         response = client.post("/api/runs/stream", json={"prompt": "hello", "tools": selected})
@@ -333,6 +340,8 @@ def test_configured_mode_uses_existing_provider_over_mock_transport(tmp_path, mo
             "usage": {"total_tokens": 11},
         })
 
+
+
     sdk = OpenAI(api_key="test-key", base_url="https://provider.invalid/v1",
                  http_client=httpx.Client(transport=httpx.MockTransport(complete)))
     monkeypatch.setattr(runtime, "create_client", lambda: sdk)
@@ -389,5 +398,657 @@ def test_blocking_model_does_not_block_asgi_loop(tmp_path):
             assert capabilities.result(timeout=3).status_code == 200
             assert not model_call.done()
         finally:
+
             release.set()
         assert model_call.result(timeout=3).status_code == 200
+
+
+def write_provider(file_path="created.txt", content="approved", call_id="write-1", final="continued"):
+    return FakeProvider([
+        ModelResponse(
+            tool_calls=[tool_call("write_file", {"file_path": file_path, "content": content}, call_id)],
+            finish_reason="tool_calls",
+        ),
+        ModelResponse(content=final),
+    ])
+
+
+def tracked_writes(monkeypatch):
+    executions = []
+    original = BuiltinTools.write_file
+
+    def tracked(self, file_path, content):
+        executions.append((file_path, content))
+        return original(self, file_path, content)
+
+    monkeypatch.setattr(BuiltinTools, "write_file", tracked)
+    return executions
+
+
+def test_approval_suspends_then_approved_resume_executes_once(tmp_path, monkeypatch):
+    executions = tracked_writes(monkeypatch)
+    provider = write_provider()
+    with client_for(tmp_path, lambda: provider) as client:
+        started = client.post("/api/runs", json={
+            "prompt": "write the file", "tools": ["write_file"], "session_id": "session-a",
+        })
+        body = started.json()
+        approval = body["pending_approval"]
+        assert started.status_code == 200
+        assert body["result"]["success"] is False and body["result"]["error"] == "approval_required"
+        assert body["run_status"] == "waiting_approval" and body["session_id"] == "session-a"
+        assert body["result"]["run_id"] and approval["status"] == "pending"
+        assert body["result"]["tool_calls"] == 0
+        assert approval["tool_name"] == "write_file" and approval["session_id"] == "session-a"
+        assert [event["kind"] for event in body["events"]] == ["user_query", "model_response", "approval_required"]
+        assert not (tmp_path / "created.txt").exists() and executions == []
+
+        pending = client.get("/api/sessions/session-a/approvals?pending=1")
+        assert pending.status_code == 200
+        assert [row["id"] for row in pending.json()["approvals"]] == [approval["id"]]
+        assert client.get("/api/approvals?pending=1").json()["approvals"][0]["id"] == approval["id"]
+
+        decided = client.post(f"/api/sessions/session-a/approvals/{approval['id']}",
+                              json={"decision": "approved", "actor": "reviewer"})
+        assert decided.status_code == 200 and decided.json()["approval"]["status"] == "approved"
+        assert decided.json()["approval"]["decided_by"] == "reviewer"
+        assert client.post(f"/api/sessions/session-a/approvals/{approval['id']}",
+                           json={"decision": "approved"}).status_code == 409
+
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            responses = list(workers.map(
+                lambda _: client.post(f"/api/runs/{body['result']['run_id']}/resume",
+                                      json={"approval_id": approval["id"]}),
+                range(2),
+            ))
+        assert sorted(response.status_code for response in responses) == [200, 409]
+        completed = next(response for response in responses if response.status_code == 200).json()
+        assert completed["run_status"] == "completed" and completed["result"]["success"] is True
+        assert completed["result"]["response"] == "continued"
+        assert completed["result"]["tool_calls"] == 1
+        assert executions == [("created.txt", "approved")]
+        assert (tmp_path / "created.txt").read_text(encoding="utf-8") == "approved"
+        kinds = [event["kind"] for event in completed["events"]]
+        assert "approval_decided" in kinds and kinds.count("tool_start") == 1
+        assert kinds.count("tool_end") == 1 and kinds[-1] == "agent_end"
+        assert len(provider.requests) == 2
+
+        assert client.post(f"/api/runs/{body['result']['run_id']}/resume", json={}).status_code == 409
+        audits = client.get("/api/audit").json()["audits"]
+        assert len(audits) == 1 and audits[0]["action"] == "approval_decided"
+        assert audits[0]["actor"] == "reviewer" and approval["id"] in audits[0]["detail"]
+        assert audits[0]["detail"].count("approval_decided") == 0
+
+
+def two_write_provider():
+    return FakeProvider([
+        ModelResponse(
+            tool_calls=[
+                tool_call("write_file", {"file_path": "first.txt", "content": "one"}, "write-1"),
+                tool_call("write_file", {"file_path": "second.txt", "content": "two"}, "write-2"),
+            ],
+            finish_reason="tool_calls",
+        ),
+        ModelResponse(content="both written"),
+    ])
+
+
+def test_two_approvals_in_one_turn_resume_independently(tmp_path, monkeypatch):
+    executions = tracked_writes(monkeypatch)
+    provider = two_write_provider()
+    with client_for(tmp_path, lambda: provider) as client:
+        body = client.post("/api/runs", json={
+            "prompt": "write two files", "tools": ["write_file"], "session_id": "two-approval",
+        }).json()
+        run_id = body["result"]["run_id"]
+        first = body["pending_approval"]
+        assert body["run_status"] == "waiting_approval"
+        assert body["result"]["tool_calls"] == 0 and first["call_id"] == "write-1"
+        assert executions == [] and not (tmp_path / "first.txt").exists()
+        assert not (tmp_path / "second.txt").exists()
+
+        assert client.post(f"/api/approvals/{first['id']}",
+                           json={"decision": "approved"}).status_code == 200
+        first_resume = client.post(f"/api/runs/{run_id}/resume", json={"approval_id": first["id"]})
+        assert first_resume.status_code == 200
+        suspended = first_resume.json()
+        second = suspended["pending_approval"]
+        # The second sensitive call suspends the same run in the same turn.
+        assert suspended["run_status"] == "waiting_approval"
+        assert suspended["result"]["run_id"] == run_id
+        assert suspended["result"]["tool_calls"] == 1
+        assert second["run_id"] == run_id and second["id"] != first["id"]
+        assert second["call_id"] == "write-2"
+        assert executions == [("first.txt", "one")]
+        assert not (tmp_path / "second.txt").exists()
+
+        # Neither the consumed nor the still-undecided approval can continue the turn.
+        assert client.post(f"/api/runs/{run_id}/resume",
+                           json={"approval_id": first["id"]}).status_code == 409
+        assert client.post(f"/api/runs/{run_id}/resume",
+                           json={"approval_id": second["id"]}).status_code == 409
+        assert executions == [("first.txt", "one")]
+
+        assert client.post(f"/api/approvals/{second['id']}",
+                           json={"decision": "approved"}).status_code == 200
+        completed = client.post(f"/api/runs/{run_id}/resume", json={"approval_id": second["id"]})
+        assert completed.status_code == 200
+        payload = completed.json()
+        assert payload["run_status"] == "completed" and payload["status"] == "completed"
+        assert payload["result"]["success"] is True
+        assert payload["result"]["tool_calls"] == 2
+        assert payload["result"]["response"] == "both written"
+        assert executions == [("first.txt", "one"), ("second.txt", "two")]
+        assert sorted(path.name for path in tmp_path.iterdir()) == ["first.txt", "second.txt"]
+        assert (tmp_path / "first.txt").read_text(encoding="utf-8") == "one"
+        assert (tmp_path / "second.txt").read_text(encoding="utf-8") == "two"
+
+        assert client.post(f"/api/runs/{run_id}/resume", json={}).status_code == 409
+        audits = client.get("/api/audit?session_id=two-approval").json()["audits"]
+        assert [row["action"] for row in audits] == ["approval_decided", "approval_decided"]
+        assert len(provider.requests) == 2
+
+
+def test_session_resume_continues_the_second_approval_in_the_same_turn(tmp_path, monkeypatch):
+    executions = tracked_writes(monkeypatch)
+    provider = two_write_provider()
+    with client_for(tmp_path, lambda: provider) as client:
+        body = client.post("/api/runs", json={
+            "prompt": "write two files", "tools": ["write_file"], "session_id": "two-step",
+        }).json()
+        first = body["pending_approval"]
+        assert client.post(f"/api/sessions/two-step/approvals/{first['id']}",
+                           json={"decision": "approved"}).status_code == 200
+        first_resume = client.post(f"/api/runs/{body['result']['run_id']}/resume",
+                                   json={"approval_id": first["id"]})
+        assert first_resume.status_code == 200
+        assert first_resume.json()["run_status"] == "waiting_approval"
+
+        pending = client.get("/api/sessions/two-step/approvals?pending=1").json()["approvals"]
+        assert [row["id"] for row in pending] == [first_resume.json()["pending_approval"]["id"]]
+        second = pending[0]
+        assert second["id"] != first["id"] and second["call_id"] == "write-2"
+
+        assert client.post(f"/api/sessions/two-step/approvals/{second['id']}",
+                           json={"decision": "approved"}).status_code == 200
+        resumed = client.post("/api/sessions/two-step/resume", json={"approval_id": second["id"]})
+        assert resumed.status_code == 200
+        payload = resumed.json()
+        assert payload["run_status"] == "completed" and payload["result"]["success"] is True
+        assert payload["result"]["tool_calls"] == 2
+        assert executions == [("first.txt", "one"), ("second.txt", "two")]
+        assert client.post("/api/sessions/two-step/resume", json={}).status_code == 409
+
+
+def test_denied_approval_does_not_execute_or_request_the_model_again(tmp_path, monkeypatch):
+    executions = tracked_writes(monkeypatch)
+    provider = write_provider(file_path="denied.txt", final="must not be requested")
+    with client_for(tmp_path, lambda: provider) as client:
+        body = client.post("/api/runs", json={
+            "prompt": "write", "tools": ["write_file"], "session_id": "deny-session",
+        }).json()
+        approval = body["pending_approval"]
+        decided = client.post(f"/api/approvals/{approval['id']}",
+                              json={"decision": "denied", "actor": "reviewer"})
+        assert decided.status_code == 200 and decided.json()["approval"]["status"] == "denied"
+
+        resumed = client.post(f"/api/runs/{body['result']['run_id']}/resume",
+                              json={"approval_id": approval["id"]})
+        assert resumed.status_code == 403
+        outcome = resumed.json()
+        assert outcome["run_status"] == "failed"
+        assert outcome["result"]["success"] is False and outcome["result"]["error"] == "tool_denied"
+        assert executions == [] and not (tmp_path / "denied.txt").exists()
+        assert len(provider.requests) == 1
+        events = outcome["events"]
+        assert [event["kind"] for event in events] == [
+            "user_query", "model_response", "approval_required",
+            "approval_decided", "tool_skipped", "agent_end",
+        ]
+        assert events[3]["decision"] == "denied" and events[3]["actor"] == "reviewer"
+        assert not any(event["kind"] == "tool_start" for event in events)
+        audits = client.get("/api/audit?session_id=deny-session").json()["audits"]
+        assert [row["action"] for row in audits] == ["approval_decided"]
+
+
+def test_approval_decisions_and_resumes_reject_wrong_session_or_run(tmp_path, monkeypatch):
+    tracked_writes(monkeypatch)
+    provider = write_provider()
+    with client_for(tmp_path, lambda: provider) as client:
+        body = client.post("/api/runs", json={
+            "prompt": "write", "tools": ["write_file"], "session_id": "session-owner",
+        }).json()
+        approval = body["pending_approval"]
+        run_id = body["result"]["run_id"]
+
+        wrong_session = client.post(f"/api/sessions/session-other/approvals/{approval['id']}",
+                                    json={"decision": "approved"})
+        assert wrong_session.status_code == 409 and wrong_session.json() == {"error": "conflict"}
+        assert client.get("/api/sessions/session-owner/approvals?pending=1").json()["approvals"][0]["status"] == "pending"
+
+        assert client.post("/api/runs/unknown/approvals/" + approval["id"],
+                           json={"decision": "approved"}).status_code == 404
+        assert client.post("/api/runs/" + run_id + "/approvals/stale",
+                           json={"decision": "approved"}).status_code == 404
+        assert client.post("/api/sessions/session-other/resume", json={}).status_code == 404
+        assert client.post(f"/api/runs/{run_id}/resume",
+                           json={"approval_id": "stale"}).status_code == 409
+
+        # The undecided approval cannot be consumed by a resume.
+        assert client.post(f"/api/runs/{run_id}/resume", json={}).status_code == 409
+        assert not (tmp_path / "created.txt").exists()
+
+
+def test_workspace_escape_is_rejected_before_an_approval_is_queued(tmp_path):
+    outside = tmp_path.parent / f"outside-{tmp_path.name}.txt"
+    provider = write_provider(file_path=str(outside), content="escape", final="finished")
+    with client_for(tmp_path, lambda: provider) as client:
+        started = client.post("/api/runs", json={
+            "prompt": "escape", "tools": ["write_file"], "session_id": "escape-session",
+        })
+        body = started.json()
+        assert started.status_code == 200
+        assert body["result"]["success"] is True and body["run_status"] == "completed"
+        assert "pending_approval" not in body
+        assert client.get("/api/approvals?session_id=escape-session").json()["approvals"] == []
+        assert not outside.exists()
+        assert any(event["kind"] == "tool_end" and event["status"] == "error" for event in body["events"])
+
+
+def test_refresh_reads_real_process_approvals_and_audit(tmp_path, monkeypatch):
+    tracked_writes(monkeypatch)
+    provider = write_provider(file_path="refresh.txt", final="continued")
+    app = create_app(tmp_path, offline=True, fake_provider_factory=lambda: provider)
+    with TestClient(app, base_url="http://127.0.0.1:8080") as first:
+        body = first.post("/api/runs", json={
+            "prompt": "write", "tools": ["write_file"], "session_id": "refresh-session",
+        }).json()
+        approval = body["pending_approval"]
+
+    # A separate client simulates a page refresh: the queue and audit live in
+    # the process, not in request-local or browser state.
+    with TestClient(app, base_url="http://127.0.0.1:8080") as refreshed:
+        queue = refreshed.get("/api/approvals?pending=1").json()["approvals"]
+        assert [row["id"] for row in queue] == [approval["id"]]
+        session = refreshed.get("/api/sessions/refresh-session")
+        assert session.status_code == 200
+        assert session.json()["session"]["status"] == "waiting_approval"
+        assert refreshed.get("/api/audit").json()["audits"] == []
+        assert refreshed.post(f"/api/approvals/{approval['id']}",
+                              json={"decision": "approved", "actor": "refresher"}).status_code == 200
+        audit = refreshed.get("/api/audit").json()["audits"]
+        assert len(audit) == 1 and audit[0]["actor"] == "refresher"
+        resumed = refreshed.post(f"/api/runs/{body['result']['run_id']}/resume",
+                                 json={"approval_id": approval["id"]})
+        assert resumed.status_code == 200 and resumed.json()["result"]["success"] is True
+        assert (tmp_path / "refresh.txt").read_text(encoding="utf-8") == "approved"
+
+
+def test_stream_suspends_and_resumes_the_same_turn(tmp_path, monkeypatch):
+    executions = tracked_writes(monkeypatch)
+    provider = write_provider(file_path="stream.txt", final="stream completed")
+    with client_for(tmp_path, lambda: provider) as client:
+        response = client.post("/api/runs/stream", json={
+            "prompt": "write", "tools": ["write_file"], "session_id": "stream-session",
+        })
+        assert response.status_code == 200
+        frames = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")]
+        assert frames[-1]["type"] == "result"
+        assert frames[-1]["run_status"] == "waiting_approval"
+        assert frames[-1]["result"]["error"] == "approval_required"
+        assert frames[-1]["result"]["tool_calls"] == 0
+        assert any(frame.get("event", {}).get("kind") == "approval_required" for frame in frames)
+        assert not (tmp_path / "stream.txt").exists()
+
+        approval = client.get("/api/approvals?pending=1").json()["approvals"][0]
+        assert client.post(f"/api/approvals/{approval['id']}",
+                           json={"decision": "approved"}).status_code == 200
+        resumed = client.post(f"/api/runs/{frames[-1]['result']['run_id']}/resume/stream",
+                              json={"approval_id": approval["id"]})
+        assert resumed.status_code == 200
+        frames = [json.loads(line[6:]) for line in resumed.text.splitlines() if line.startswith("data: ")]
+        assert frames[-1]["type"] == "result"
+        assert frames[-1]["result"]["success"] is True
+        assert frames[-1]["result"]["response"] == "stream completed"
+        assert frames[-1]["result"]["tool_calls"] == 1
+        assert [event["kind"] for event in frames[-1]["events"]].count("tool_start") == 1
+        assert executions == [("stream.txt", "approved")]
+        assert (tmp_path / "stream.txt").read_text(encoding="utf-8") == "approved"
+
+
+def test_new_mutation_routes_keep_same_origin_and_json_validation(tmp_path, monkeypatch):
+    tracked_writes(monkeypatch)
+    provider = write_provider()
+    with client_for(tmp_path, lambda: provider) as client:
+        body = client.post("/api/runs", json={
+            "prompt": "write", "tools": ["write_file"], "session_id": "origin-session",
+        }).json()
+        approval = body["pending_approval"]
+        path = f"/api/sessions/origin-session/approvals/{approval['id']}"
+        rejected = client.post(path, json={"decision": "approved"},
+                               headers={"Origin": "http://127.0.0.1:8765"})
+        assert rejected.status_code == 403 and rejected.json() == {"error": "cross_origin"}
+        assert client.post(path, data={"decision": "approved"}).status_code == 415
+        assert client.post(path, json={"decision": "maybe"}).status_code == 422
+        assert client.post(path, json={"decision": "approved", "workspace": "private"}).status_code == 422
+
+
+def test_approval_queue_redacts_write_body_but_still_executes_it(tmp_path, monkeypatch):
+    secret = "body-must-not-be-exposed"
+    tracked_writes(monkeypatch)
+    provider = write_provider(file_path="secret.txt", content=secret, final="done")
+    with client_for(tmp_path, lambda: provider) as client:
+        response = client.post("/api/runs", json={
+            "prompt": "write secret", "tools": ["write_file"], "session_id": "redact-session",
+        })
+        assert secret not in response.text
+        approval = response.json()["pending_approval"]
+        assert approval["arguments"]["file_path"] == "secret.txt"
+        assert approval["arguments"]["content"] == "[REDACTED]"
+        assert approval["arguments"]["content_characters"] == len(secret)
+        queue = client.get("/api/approvals?pending=1")
+        assert secret not in queue.text
+        client.post(f"/api/approvals/{approval['id']}", json={"decision": "approved"})
+        resumed = client.post(f"/api/runs/{approval['run_id']}/resume",
+                              json={"approval_id": approval["id"]})
+        assert resumed.status_code == 200 and resumed.json()["result"]["success"] is True
+        assert (tmp_path / "secret.txt").read_text(encoding="utf-8") == secret
+
+
+# --- subagent delegation ------------------------------------------------
+
+def delegate_call(prompt="review the workspace", tools=None, call_id="delegate-1"):
+    arguments = {"prompt": prompt}
+    if tools is not None:
+        arguments["tools"] = tools
+    return tool_call(DELEGATE_TOOL, arguments, call_id)
+
+
+def delegation_provider(*, final="parent summary", prompt="review the workspace",
+                        tools=None, call_id="delegate-1"):
+    return FakeProvider([
+        ModelResponse(tool_calls=[delegate_call(prompt, tools, call_id)], finish_reason="tool_calls"),
+        ModelResponse(content=final),
+    ])
+
+
+def test_subagent_delegation_uses_enabled_read_only_tools_and_is_queryable(tmp_path):
+    (tmp_path / "notes.txt").write_text("notes say hi", encoding="utf-8")
+    parent = delegation_provider(final="parent summary from subagent")
+    subagents = []
+
+    def subagent_factory():
+        provider = FakeProvider([
+            ModelResponse(tool_calls=[tool_call("read_file", {"file_path": "notes.txt"}, "sub-read")],
+                          finish_reason="tool_calls", tokens=5),
+            ModelResponse(content="notes say hi", tokens=7),
+        ])
+        subagents.append(provider)
+        return provider
+
+    with client_for(tmp_path, lambda: parent, subagent_factory=subagent_factory) as client:
+        response = client.post("/api/runs", json={
+            "prompt": "delegate the review", "session_id": "delegate-session",
+            "tools": ["read_file", "list_files", DELEGATE_TOOL],
+        })
+        body = response.json()
+        assert response.status_code == 200
+        assert body["result"]["success"] is True
+        assert body["result"]["response"] == "parent summary from subagent"
+
+        finished = [event for event in body["events"] if event["kind"] == "subagent_finished"]
+        assert len(finished) == 1
+        event = finished[0]
+        assert event["run_id"] == body["result"]["run_id"]
+        assert event["status"] == "success" and event["summary"] == "notes say hi"
+        assert event["tokens"] == 12 and event["steps"] == 2
+        assert event["subagent_run_id"] == body["subagents"][0]["id"]
+
+        row = body["subagents"][0]
+        assert row["session_id"] == "delegate-session"
+        assert row["parent_run_id"] == body["result"]["run_id"]
+        assert row["parent_call_id"] == "delegate-1"
+        assert row["prompt"] == "review the workspace"
+        assert row["status"] == "success" and row["depth"] == 1
+        assert row["allowed_tools"] == ["read_file", "list_files"]
+        assert row["summary"] == "notes say hi" and row["tokens"] == 12 and row["steps"] == 2
+        assert row["tools"] == [{"name": "read_file", "status": "success"}]
+
+        # The subagent saw only the parent's enabled read-only tools; delegate_task
+        # itself is never exposed, so recursion is impossible.
+        assert {spec["function"]["name"] for spec in subagents[0].requests[0]["tools"]} == {
+            "read_file", "list_files",
+        }
+        assert subagents[0].requests[0]["messages"][1] == {"role": "user", "content": "review the workspace"}
+        assert DELEGATE_TOOL in {spec["function"]["name"] for spec in parent.requests[0]["tools"]}
+
+        # Same-source, process-local read models (also used after a page refresh).
+        assert client.get("/api/subagents?session_id=delegate-session").json()["subagents"] == body["subagents"]
+        assert client.get("/api/sessions/delegate-session/subagents").json()["subagents"] == body["subagents"]
+        assert client.get(f"/api/runs/{body['result']['run_id']}/subagents").json()["subagents"] == body["subagents"]
+        assert client.get(f"/api/subagents/{row['id']}").json()["subagent"] == row
+        snapshot = client.get(f"/api/runs/{body['result']['run_id']}").json()
+        assert snapshot["subagents"] == body["subagents"]
+
+
+def test_subagent_rejects_tools_outside_the_enabled_read_only_scope(tmp_path, monkeypatch):
+    executions = tracked_writes(monkeypatch)
+    parent = delegation_provider(tools=["write_file"])
+    with client_for(tmp_path, lambda: parent,
+                    subagent_factory=lambda: pytest.fail("Forbidden tools reached the subagent")) as client:
+        response = client.post("/api/runs", json={
+            "prompt": "delegate a write", "session_id": "forbidden-session",
+            "tools": ["read_file", "write_file", DELEGATE_TOOL],
+        })
+        body = response.json()
+        assert response.status_code == 403
+        assert body["result"]["success"] is False and body["result"]["error"] == "tool_denied"
+        assert body["subagents"] == []
+        assert client.get("/api/subagents").json()["subagents"] == []
+        assert not (tmp_path / "created.txt").exists() and executions == []
+
+        missing = delegation_provider(tools=["list_files"], call_id="delegate-2")
+        with client_for(tmp_path, lambda: missing,
+                        subagent_factory=lambda: pytest.fail("Unenabled tools reached the subagent")) as second:
+            response = second.post("/api/runs", json={
+                "prompt": "delegate list", "session_id": "missing-session",
+                "tools": ["read_file", DELEGATE_TOOL],
+            })
+            assert response.status_code == 403
+            assert response.json()["result"]["error"] == "tool_denied"
+            assert second.get("/api/subagents").json()["subagents"] == []
+            assert len(missing.requests) == 1
+    assert len(parent.requests) == 1
+
+
+def test_subagent_workspace_escape_and_recursion_are_contained(tmp_path):
+    outside = tmp_path.parent / f"outside-{tmp_path.name}.txt"
+    outside.write_text("outside secret", encoding="utf-8")
+
+    def escape_factory():
+        return FakeProvider([
+            ModelResponse(tool_calls=[tool_call("read_file", {"file_path": str(outside)}, "escape")],
+                          finish_reason="tool_calls"),
+            ModelResponse(content="escape contained", tokens=2),
+        ])
+
+    with client_for(tmp_path, lambda: delegation_provider(final="escape handled", call_id="delegate-escape"),
+                    subagent_factory=escape_factory) as client:
+        body = client.post("/api/runs", json={
+            "prompt": "delegate an escape", "session_id": "escape-subagent",
+            "tools": ["read_file", DELEGATE_TOOL],
+        }).json()
+        assert body["result"]["success"] is True and body["result"]["response"] == "escape handled"
+        row = body["subagents"][0]
+        assert row["status"] == "success" and row["summary"] == "escape contained"
+        assert row["tools"] == [{"name": "read_file", "status": "error"}]
+        assert "outside secret" not in json.dumps(body)
+
+    nested = []
+
+    def recursive_factory():
+        provider = FakeProvider([
+            ModelResponse(tool_calls=[tool_call(DELEGATE_TOOL, {"prompt": "nested task"}, "nested")],
+                          finish_reason="tool_calls"),
+            ModelResponse(content="must not be requested"),
+        ])
+        nested.append(provider)
+        return provider
+
+    with client_for(tmp_path, lambda: delegation_provider(final="recursion handled", call_id="delegate-recursion"),
+                    subagent_factory=recursive_factory) as client:
+        body = client.post("/api/runs", json={
+            "prompt": "delegate a recursion", "session_id": "recursive-subagent",
+            "tools": ["read_file", DELEGATE_TOOL],
+        }).json()
+        assert body["result"]["success"] is True and body["result"]["response"] == "recursion handled"
+        rows = client.get("/api/subagents?session_id=recursive-subagent").json()["subagents"]
+        assert len(rows) == 1
+        assert rows[0]["status"] == "failed" and rows[0]["summary"] == "subagent tool denied"
+        assert rows[0]["tools"] == [{"name": DELEGATE_TOOL, "status": "denied"}]
+        assert len(nested[0].requests) == 1
+
+
+def test_subagent_budget_failure_is_reported_without_failing_the_parent(tmp_path):
+    def over_budget_factory():
+        return FakeProvider([ModelResponse(content="too expensive", tokens=50_000)])
+
+    with client_for(tmp_path, lambda: delegation_provider(final="budget handled", call_id="delegate-budget"),
+                    subagent_factory=over_budget_factory) as client:
+        body = client.post("/api/runs", json={
+            "prompt": "delegate a big task", "session_id": "budget-subagent",
+            "tools": ["read_file", DELEGATE_TOOL],
+        }).json()
+        assert body["result"]["success"] is True and body["result"]["response"] == "budget handled"
+        rows = body["subagents"]
+        assert len(rows) == 1 and rows[0]["status"] == "failed"
+        assert rows[0]["summary"] == "subagent token budget exceeded"
+        assert rows[0]["tokens"] == 50_000 and rows[0]["steps"] == 1
+        finished = [event for event in body["events"] if event["kind"] == "subagent_finished"]
+        assert finished[0]["status"] == "failed"
+        assert finished[0]["summary"] == "subagent token budget exceeded"
+
+    # 预算恰好耗尽（4000/4000）且响应仍待派发工具：不能再派发工具，也不能
+    # 再请求下一次模型；子代理以预算耗尽失败，父轮照常完成。
+    exact_tool_requests = []
+
+    def exact_budget_tool_factory():
+        provider = FakeProvider([
+            ModelResponse(tool_calls=[tool_call("list_files", {"directory": "."}, "budget-list")],
+                          finish_reason="tool_calls", tokens=4000),
+            ModelResponse(content="must not be requested", tokens=1),
+        ])
+        exact_tool_requests.append(provider)
+        return provider
+
+    with client_for(tmp_path, lambda: delegation_provider(final="exact budget handled", call_id="delegate-exact"),
+                    subagent_factory=exact_budget_tool_factory) as client:
+        body = client.post("/api/runs", json={
+            "prompt": "delegate an exactly exhausted task", "session_id": "exact-budget-subagent",
+            "tools": ["read_file", "list_files", DELEGATE_TOOL],
+        }).json()
+        assert body["result"]["success"] is True
+        assert body["result"]["response"] == "exact budget handled"
+        rows = body["subagents"]
+        assert len(rows) == 1 and rows[0]["status"] == "failed"
+        assert rows[0]["summary"] == "subagent token budget exceeded"
+        assert rows[0]["tokens"] == 4000 and rows[0]["steps"] == 1
+        assert rows[0]["tools"] == []
+        assert len(exact_tool_requests[0].requests) == 1
+        finished = [event for event in body["events"] if event["kind"] == "subagent_finished"]
+        assert finished[0]["status"] == "failed" and finished[0]["tokens"] == 4000
+
+    # 预算恰好耗尽但已经拿到最终答复：成功结束，无需（也不允许）再多请求一次。
+    def exact_budget_answer_factory():
+        return FakeProvider([ModelResponse(content="exactly at budget", tokens=4000)])
+
+    with client_for(tmp_path, lambda: delegation_provider(final="exact answer handled", call_id="delegate-answer"),
+                    subagent_factory=exact_budget_answer_factory) as client:
+        body = client.post("/api/runs", json={
+            "prompt": "delegate an exactly answered task", "session_id": "exact-answer-subagent",
+            "tools": ["read_file", "list_files", DELEGATE_TOOL],
+        }).json()
+        assert body["result"]["success"] is True and body["result"]["response"] == "exact answer handled"
+        rows = body["subagents"]
+        assert len(rows) == 1 and rows[0]["status"] == "success"
+        assert rows[0]["summary"] == "exactly at budget"
+        assert rows[0]["tokens"] == 4000 and rows[0]["steps"] == 1
+
+
+def test_subagent_execution_failure_is_recorded_without_failing_the_parent(tmp_path):
+    class FailingProvider:
+        def complete(self, messages, tools):
+            raise RuntimeError("subagent provider failure")
+
+    with client_for(tmp_path, lambda: delegation_provider(final="failure handled", call_id="delegate-failure"),
+                    subagent_factory=FailingProvider) as client:
+        body = client.post("/api/runs", json={
+            "prompt": "delegate a failing task", "session_id": "failing-subagent",
+            "tools": ["read_file", DELEGATE_TOOL],
+        }).json()
+        assert body["result"]["success"] is True and body["result"]["response"] == "failure handled"
+        rows = body["subagents"]
+        assert len(rows) == 1 and rows[0]["status"] == "failed"
+        assert "RuntimeError" in rows[0]["summary"] and "subagent provider failure" in rows[0]["summary"]
+        finished = [event for event in body["events"] if event["kind"] == "subagent_finished"]
+        assert finished[0]["status"] == "failed"
+        assert "subagent provider failure" in finished[0]["summary"]
+
+
+def test_subagent_stream_emits_started_finished_and_parent_summary(tmp_path):
+    with client_for(tmp_path, lambda: delegation_provider(final="stream parent summary", call_id="delegate-stream"),
+                    subagent_factory=lambda: FakeProvider([
+                        ModelResponse(content="streamed subagent summary", tokens=3),
+                    ])) as client:
+        response = client.post("/api/runs/stream", json={
+            "prompt": "delegate over SSE", "session_id": "stream-subagents",
+            "tools": ["read_file", DELEGATE_TOOL],
+        })
+        assert response.status_code == 200
+        frames = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")]
+        events = [frame["event"] for frame in frames if frame["type"] == "event"]
+        kinds = [event["kind"] for event in events]
+        assert kinds.index("subagent_started") < kinds.index("subagent_finished") < kinds.index("agent_end")
+        finished = next(event for event in events if event["kind"] == "subagent_finished")
+        assert finished["status"] == "success" and finished["summary"] == "streamed subagent summary"
+        assert finished["tokens"] == 3
+        assert {event["run_id"] for event in events} == {frames[-1]["result"]["run_id"]}
+        result = frames[-1]
+        assert result["type"] == "result" and result["result"]["success"] is True
+        assert result["result"]["response"] == "stream parent summary"
+        assert result["subagents"][0]["id"] == finished["subagent_run_id"]
+        assert result["subagents"][0]["summary"] == "streamed subagent summary"
+        assert "streamed subagent summary" in json.dumps(result["events"])
+
+
+def test_subagent_runs_are_session_scoped_and_process_local(tmp_path):
+    parent_factory = lambda: delegation_provider(final="done")
+    subagent_factory = lambda: FakeProvider([ModelResponse(content="subagent done")])
+    app = create_app(tmp_path, offline=True, fake_provider_factory=parent_factory,
+                     fake_subagent_factory=subagent_factory)
+    with TestClient(app, base_url="http://127.0.0.1:8080") as first:
+        one = first.post("/api/runs", json={
+            "prompt": "delegate one", "session_id": "session-a",
+            "tools": ["read_file", DELEGATE_TOOL],
+        }).json()
+        two = first.post("/api/runs", json={
+            "prompt": "delegate two", "session_id": "session-b",
+            "tools": ["read_file", DELEGATE_TOOL],
+        }).json()
+        one_id, two_id = one["subagents"][0]["id"], two["subagents"][0]["id"]
+        assert [row["id"] for row in first.get("/api/sessions/session-a/subagents").json()["subagents"]] == [one_id]
+        assert [row["id"] for row in first.get("/api/sessions/session-b/subagents").json()["subagents"]] == [two_id]
+        assert first.get("/api/sessions/session-other/subagents").json()["subagents"] == []
+        assert {row["id"] for row in first.get("/api/subagents").json()["subagents"]} == {one_id, two_id}
+
+    # A new TestClient simulates a browser refresh: rows stay queryable in-process.
+    with TestClient(app, base_url="http://127.0.0.1:8080") as refreshed:
+        assert {row["id"] for row in refreshed.get("/api/subagents").json()["subagents"]} == {one_id, two_id}
+        assert refreshed.get(f"/api/subagents/{one_id}").json()["subagent"]["session_id"] == "session-a"
+
+    # A new app is a new process state: no persistence and no cross-process recovery.
+    with TestClient(create_app(tmp_path, offline=True, fake_provider_factory=parent_factory,
+                               fake_subagent_factory=subagent_factory),
+                    base_url="http://127.0.0.1:8080") as restarted:
+        assert restarted.get("/api/subagents").json()["subagents"] == []
+        assert restarted.get(f"/api/subagents/{one_id}").status_code == 404
