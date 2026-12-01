@@ -363,6 +363,16 @@ async function initChat(runtimeInfo) {
   permissionSelect.onchange = renderSelection;
   renderSelection();
   let attachments = [];
+  // Picks are read asynchronously, so one batch is atomic: the composer refuses
+  // to start a round until every file in it has been validated and enqueued.
+  // That keeps the frozen per-round snapshot identical to what the user sees,
+  // instead of letting a submit race the read and silently drop the file.
+  // Batches are serialized because two quick picks would otherwise both pass the
+  // per-round limits against the same pre-read array.
+  let pendingAttachmentReads = 0;
+  let attachmentReadChain = Promise.resolve();
+  const attachmentSummary = () => pendingAttachmentReads > 0 ? '正在读取附件…'
+    : `文本/代码 · ${attachments.length}/${ATTACHMENT_LIMITS.files} · 每个 ≤ 32 KB`;
   const formatSize = (bytes) => bytes < 1024 ? `${bytes} B` : `${(bytes / 1024).toFixed(1)} KB`;
   const renderAttachments = () => {
     attachmentList.replaceChildren(...attachments.map((item) => {
@@ -374,14 +384,17 @@ async function initChat(runtimeInfo) {
         remove);
     }));
     attachmentList.hidden = attachments.length === 0;
-    attachmentHint.textContent = `文本/代码 · ${attachments.length}/${ATTACHMENT_LIMITS.files} · 每个 ≤ 32 KB`;
+    attachmentHint.textContent = attachmentSummary();
   };
   renderAttachments();
   const attachmentError = (name, reason) => report(`未添加 ${name}：${reason}`);
-  const addFiles = async (files) => {
-    report();
+  const readFiles = async (files) => {
+    // Validate the whole pick before touching the visible list: a rejected file
+    // must not leave half a batch behind, and the size limits count this batch's
+    // accepted files even before they are enqueued.
+    const accepted = [];
     for (const file of files) {
-      if (attachments.length >= ATTACHMENT_LIMITS.files) {
+      if (attachments.length + accepted.length >= ATTACHMENT_LIMITS.files) {
         report(`最多添加 ${ATTACHMENT_LIMITS.files} 个附件。`); break;
       }
       if (!file.name || file.name.length > 160 || /[\\/\r\n]/.test(file.name)) {
@@ -402,19 +415,38 @@ async function initChat(runtimeInfo) {
       if (!content || content.includes('\0')) { attachmentError(file.name, '内容为空或不是可发送的文本。'); continue; }
       const size = new TextEncoder().encode(content).length;
       if (size > ATTACHMENT_LIMITS.file) { attachmentError(file.name, '单个附件超过 32 KB。'); continue; }
-      const total = attachments.reduce((sum, item) => sum + item.size, 0) + size;
+      const total = attachments.concat(accepted).reduce((sum, item) => sum + item.size, 0) + size;
       if (total > ATTACHMENT_LIMITS.total) { attachmentError(file.name, '附件总大小超过 128 KB。'); continue; }
-      attachments.push({
-        id: globalThis.crypto?.randomUUID?.() ?? `a-${Date.now()}-${attachments.length}`,
+      accepted.push({
+        id: globalThis.crypto?.randomUUID?.() ?? `a-${Date.now()}-${attachments.length + accepted.length}`,
         name: file.name, media_type: media || 'text/plain', size, content, status: 'ready',
       });
     }
-    renderAttachments();
+    if (accepted.length) {
+      attachments = attachments.concat(accepted);
+      renderAttachments();
+    }
+  };
+  const addFiles = async (files) => {
+    report();
+    pendingAttachmentReads += 1;
+    syncComposer();
+    // The returned promise settles only after this batch has been fully read,
+    // validated and enqueued, and the reading state is released in `finally`
+    // even when a read throws.  Chaining keeps two quick picks from racing.
+    const run = attachmentReadChain.then(() => readFiles(files));
+    attachmentReadChain = run.catch(() => {});
+    try {
+      await run;
+    } finally {
+      pendingAttachmentReads = Math.max(0, pendingAttachmentReads - 1);
+      syncComposer();
+    }
   };
   attachButton.onclick = () => fileInput.click();
   fileInput.onchange = async () => {
-    await addFiles([...(fileInput.files ?? [])]);
-    fileInput.value = '';
+    try { await addFiles([...(fileInput.files ?? [])]); }
+    finally { fileInput.value = ''; }
   };
   const emptyChat = el('p', { class: 'empty' }, '还没有发送问题。');
   messages.append(emptyChat);
@@ -562,23 +594,39 @@ async function initChat(runtimeInfo) {
     events.scrollTop = 0;
   };
   let busy = false;
-  const setBusy = (state) => {
-    busy = state;
-    send.disabled = state;
-    input.readOnly = state;
-    attachButton.disabled = state;
-    permissionSelect.disabled = state;
-    modelSelect.disabled = state || profiles.length === 0;
+  // One place decides what the composer allows: a running round, a pick still
+  // being read, both, or neither.  The button label doubles as the visible
+  // feedback while files are read, so a click or Enter cannot start a round
+  // whose snapshot is missing the chosen file.
+  const syncComposer = () => {
+    const reading = pendingAttachmentReads > 0;
+    send.disabled = busy || reading;
+    input.readOnly = busy;
+    attachButton.disabled = busy || reading;
+    permissionSelect.disabled = busy;
+    modelSelect.disabled = busy || profiles.length === 0;
+    send.textContent = busy ? '等待结果…' : reading ? '正在读取附件…' : '发送消息';
+    attachmentHint.textContent = attachmentSummary();
   };
+  const setBusy = (state) => { busy = state; syncComposer(); };
+  syncComposer();
   $('composer').onsubmit = async (event) => {
     event.preventDefault();
     if (busy) return;
+    if (pendingAttachmentReads > 0) {
+      // A pick is still being read: starting now would freeze a snapshot without
+      // that file and then clear the chip the user is looking at.
+      report('附件正在读取，读取完成后才能发送。');
+      announced('附件正在读取，请稍候。');
+      return;
+    }
     const prompt = input.value.trim();
     const selection = currentProfile();
     const profileId = modelSelect.value || undefined;
     const permission = permissionSelect.value;
     // The explicit per-round snapshot: only these attachments travel with this
     // request.  Filenames stay display labels; nothing is written to disk.
+    const sendingIds = attachments.map((item) => item.id);
     const sending = attachments.map((item) => ({
       name: item.name, media_type: item.media_type, size: item.size, content: item.content,
     }));
@@ -589,7 +637,6 @@ async function initChat(runtimeInfo) {
       return;
     }
     setBusy(true);
-    send.textContent = '等待结果…';
     attachments = attachments.map((item) => ({ ...item, status: 'sending' }));
     renderAttachments();
     announced('正在运行本轮。');
@@ -661,7 +708,10 @@ async function initChat(runtimeInfo) {
       // and submit the same round again; the failed turn keeps its error/events.
       if (result.success || waiting) {
         input.value = '';
-        attachments = [];
+        // Consume exactly the frozen snapshot; anything picked after this round
+        // started (and therefore not sent) stays in the draft.
+        const sent = new Set(sendingIds);
+        attachments = attachments.filter((item) => !sent.has(item.id));
         renderAttachments();
       } else {
         attachments = attachments.map((item) => ({ ...item, status: 'ready' }));
@@ -697,7 +747,6 @@ async function initChat(runtimeInfo) {
       announced('未收到本轮结果；草稿和附件已保留。');
     } finally {
       setBusy(false);
-      send.textContent = '发送消息';
     }
   };
   bindChatInput(input, $('composer'));

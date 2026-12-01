@@ -1615,6 +1615,8 @@ test('browser: composer attachments, model profiles, permissions and 320px toolb
   const navigate = async (path, page) => { await run('Page.navigate', { url: `${origin}${path}` }); await ready(page); };
   const settled = () => until(() => evaluate('!document.querySelector("#send").disabled'), 'run settled');
   const chipCount = () => evaluate('document.querySelectorAll("#attachment-list .attachment-chip").length');
+  const streamBodies = () => requests.filter((request) => request.url.endsWith('/api/runs/stream') &&
+    request.method === 'POST').map((request) => JSON.parse(request.postData ?? '{}'));
   const addFile = async (name, content, type = 'text/x-python') => {
     await evaluate(`(() => {
       const input = document.querySelector('#attachment-input');
@@ -1676,6 +1678,69 @@ test('browser: composer attachments, model profiles, permissions and 320px toolb
   })()`);
   await until(() => text('#error').then((value) => value.includes('不支持该类型')), 'media rejection');
   assert.equal(await chipCount(), 0);
+
+  // A picked file is read asynchronously.  Until that read lands, Enter and
+  // requestSubmit must start no round: a round started now would freeze an
+  // attachment snapshot without the file and then clear the chip the user just
+  // saw.  The read is held open here, then released, and the same draft is
+  // submitted with the original file content in the request body.
+  await evaluate(`(() => {
+    window.__nativeFileText = File.prototype.text;
+    window.__pendingFileReads = [];
+    File.prototype.text = function () {
+      const file = this;
+      return new Promise((resolve, reject) => {
+        window.__pendingFileReads.push({
+          name: file.name,
+          release: () => Promise.resolve(window.__nativeFileText.call(file)).then(resolve, reject),
+        });
+      });
+    };
+    document.querySelector('#message').value = 'read race';
+    const picker = document.querySelector('#attachment-input');
+    const data = new DataTransfer();
+    data.items.add(new File([${JSON.stringify("print('read race')\n")}], 'race.py', { type: 'text/x-python' }));
+    picker.files = data.files;
+    picker.dispatchEvent(new Event('change', { bubbles: true }));
+    return true;
+  })()`);
+  await until(() => evaluate('window.__pendingFileReads.length === 1'), 'pending attachment read');
+  assert.equal(await chipCount(), 0, 'a picked file is listed only after its text is read');
+  assert.equal(await evaluate('document.querySelector("#send").disabled'), true,
+    'send is disabled while the picked file is still being read');
+  assert.equal(await evaluate('document.querySelector("#attach").disabled'), true,
+    'adding more files is paused while the batch is read');
+  assert.match(await text('#attachment-hint'), /正在读取附件/);
+  assert.match(await text('#send'), /正在读取附件/);
+  const beforeRace = streamBodies().length;
+  assert.equal(await enter({}), true, 'Enter still routes through the composer');
+  await evaluate('document.querySelector("#composer").requestSubmit()');
+  await sleep(200);
+  assert.equal(streamBodies().length, beforeRace, 'no round starts while a pick is read');
+  assert.equal(await evaluate('document.querySelector("#message").value'), 'read race',
+    'the blocked submit keeps the draft');
+  assert.match(await text('#error'), /附件正在读取/);
+
+  await evaluate('window.__pendingFileReads[0].release()');
+  await until(async () => (await chipCount()) === 1, 'read attachment chip');
+  await until(() => evaluate('!document.querySelector("#send").disabled'), 'composer ready after read');
+  assert.match(await text('#attachment-list'), /race\.py/);
+  assert.match(await text('#attachment-list'), /待发送/);
+  await evaluate('File.prototype.text = window.__nativeFileText');
+  assert.equal(await evaluate('document.querySelector("#message").value'), 'read race',
+    'the draft survived the blocked submit');
+
+  await evaluate('document.querySelector("#composer").requestSubmit()');
+  await until(() => text('#chat-stream').then((value) => value.includes('附件：race.py')), 'race attachment in turn');
+  await until(() => text('#chat-stream').then((value) => value.includes('Offline demonstration finished')),
+    'race attachment answer');
+  await settled();
+  assert.equal(await chipCount(), 0, 'a successful round consumes the read attachment');
+  assert.equal(await evaluate('document.querySelector("#message").value'), '');
+  const raceRound = streamBodies().filter((body) => body.prompt === 'read race');
+  assert.equal(raceRound.length, 1, 'the held read produces exactly one explicit round');
+  assert.deepEqual(raceRound[0].attachments,
+    [{ name: 'race.py', media_type: 'text/x-python', content: "print('read race')\n" }]);
 
   await addFile('note.py', "print('from attachment')\n");
 
