@@ -31,12 +31,10 @@ function writeToolPrefs(value) {
 function selectedTools() { return readToolPrefs() ?? ['read_file', 'list_files']; }
 function requestTools() { return readToolPrefs() ?? undefined; }
 const descriptions = {
-  approvals: 'Web 不提供审批队列或人工审批操作；不允许的工具由服务端直接拒绝。',
   tasks: 'Web 不提供操作队列或服务端会话状态；请在聊天页查看本轮事件。',
   sessions: 'Web 详情使用浏览器本地历史；服务端未提供恢复、检查点或回滚能力。',
   checkpoints: 'Web 不提供检查点或回滚操作。',
   subagents: 'Web 不提供子代理任务或结果查询。',
-  audit: 'Web 不提供审计日志；只在聊天页显示最近一次请求随结果返回的事件摘要。',
   context: 'Web 不提供模型上下文查看或轮次恢复；每次请求只发送当前问题。',
 };
 
@@ -306,21 +304,29 @@ function initChat() {
           streamResult = result;
           if (Array.isArray(rows) && rows.length) streamEvents.splice(0, streamEvents.length, ...rows);
         },
-      }, requestTools());
+      }, requestTools(), { sessionId: ownerId });
       const result = streamResult;
       const rows = streamEvents;
-      const error = result.error ? (result.error === 'tool_denied' ? '工具被服务端拒绝，本轮已结束。' : 'Agent 未能完成本轮。') : null;
+      const waiting = result.error === 'approval_required';
+      const error = waiting ? null : result.error
+        ? (result.error === 'tool_denied' ? '工具被服务端拒绝，本轮已结束。' : 'Agent 未能完成本轮。') : null;
       currentOperations = projectOperations({ session: { id: result.run_id }, events: rows });
       renderOperations(currentOperations);
-      eventNote('本轮事件已归入对应操作。');
+      eventNote(waiting ? '本轮已暂停，等待审批。' : '本轮事件已归入对应操作。');
       if (result.success) turn.response = result.response || '（本轮无文本答复）';
-      else {
+      else if (waiting) {
+        turn.run_id = result.run_id;
+        turn.approval_id = rows.find((event) => event.kind === 'approval_required')?.approval_id ?? null;
+        turn.response = '本轮已暂停，等待审批。请到审批队列批准或拒绝后继续。';
+        report();
+      } else {
         turn.response = error;
         report(error);
       }
       turn.events = rows; session.updated_at = Date.now(); saveSessionHistory(sessions);
       if (ownerId === currentSessionId) renderHistory();
-      announced(result.success ? '已收到本轮答复和事件。' : '本轮失败，已显示服务端返回的事件。');
+      announced(result.success ? '已收到本轮答复和事件。'
+        : waiting ? '本轮已暂停，等待审批。' : '本轮失败，已显示服务端返回的事件。');
     } catch (cause) {
       turn.events = streamEvents;
       if (streamEvents.length) {
@@ -343,6 +349,174 @@ function initChat() {
     }
   };
   bindChatInput(input, $('composer'));
+}
+
+const approvalLabels = {
+  pending: '待决定', approved: '已批准', denied: '已拒绝',
+};
+const auditLabels = { approval_decided: '审批决定' };
+const stamp = (value) => value ? new Date(value).toLocaleString('zh-CN') : '—';
+const detailOf = (value) => {
+  try { return typeof value === 'string' ? JSON.parse(value) : (value ?? {}); }
+  catch { return {}; }
+};
+
+async function initApprovals() {
+  heading.textContent = '审批队列';
+  intro.textContent = '真实服务端审批；批准后继续原轮，拒绝则本轮不执行该工具。';
+  const search = $('approval-search');
+  const scopeFilter = $('approval-scope');
+  const statusFilter = $('approval-filter');
+  const operationFilter = $('approval-operation');
+  let approvals = [];
+  let audits = [];
+
+  const renderAudits = () => {
+    const target = $('approval-audit');
+    if (!target) return;
+    const decisions = audits.filter((row) => row.action === 'approval_decided').slice().reverse();
+    target.replaceChildren(...(decisions.length ? decisions.map((row) => {
+      const detail = detailOf(row.detail);
+      return el('article', { class: 'item stack', 'data-audit-id': row.id, 'data-session-id': row.session_id ?? '' },
+        el('div', { class: 'row-head' }, el('strong', {}, auditLabels[row.action] ?? row.action),
+          el('span', { class: `badge ${detail.decision ?? ''}` }, approvalLabels[detail.decision] ?? detail.decision ?? '—')),
+        el('p', { class: 'meta' }, `${row.actor} · ${stamp(row.created_at)} · ${detail.tool_name ?? '工具'}`),
+        el('p', { class: 'meta' }, `会话 ${row.session_id ?? '—'} · 审批 ${detail.approval_id ?? row.id}`),
+        el('details', {}, el('summary', {}, '审计详情'), code(row.detail)));
+    }) : [el('p', { class: 'empty' }, '没有审批审计记录。')]));
+  };
+
+  const visible = () => approvals.filter((row) => {
+    if (scopeFilter.value === 'current' && row.session_id !== currentSessionId) return false;
+    if (statusFilter.value && row.status !== statusFilter.value) return false;
+    if (operationFilter.value.trim() && !`${row.id} ${row.call_id}`.includes(operationFilter.value.trim())) return false;
+    const term = search.value.trim().toLowerCase();
+    return !term || `${row.tool_name} ${row.session_id} ${row.run_id} ${row.id} ${row.call_id} ${row.description ?? ''} ${row.status}`
+      .toLowerCase().includes(term);
+  });
+
+  const commitOutcome = (row, outcome) => {
+    const history = loadSessionHistory();
+    const target = history.find((session) => session.id === row.session_id);
+    const turn = target?.turns?.find((item) => item.run_id === row.run_id);
+    if (!turn) return;
+    turn.run_id = row.run_id;
+    if (outcome.events) turn.events = outcome.events;
+    if (outcome.error === 'approval_required') turn.response = '本轮已暂停，等待审批。请到审批队列批准或拒绝后继续。';
+    else if (outcome.result.success) turn.response = outcome.result.response || '（本轮无文本答复）';
+    else turn.response = outcome.error ? '审批未通过，本轮已结束且工具未执行。' : 'Agent 未能完成本轮。';
+    target.updated_at = Date.now();
+    saveSessionHistory(history);
+    sessions = history;
+    renderNavigation();
+  };
+
+  const resume = async (row, decision) => {
+    await service.decideApproval(row.id, decision, { session_id: row.session_id });
+    const outcome = await service.resumeRun(row.run_id, row.id);
+    commitOutcome(row, outcome);
+    if (decision === 'denied') {
+      announced('已拒绝；本轮未执行该工具。');
+      return;
+    }
+    if (outcome.error === 'approval_required') announced('已批准；本轮产生新的待审批操作。');
+    else if (outcome.result.success) announced('已批准并继续执行原轮。');
+    else announced('已批准，但本轮未成功完成。');
+  };
+
+  const render = () => {
+    const rows = visible();
+    $('approval-list').replaceChildren(...(rows.length ? rows.map((row) => {
+      const actions = el('div', { class: 'actions' });
+      if (row.status === 'pending') {
+        const approve = el('button', { type: 'button', class: 'primary', 'data-decision': 'approved' }, '批准并继续');
+        const deny = el('button', { type: 'button', class: 'danger', 'data-decision': 'denied' }, '拒绝');
+        approve.onclick = async () => {
+          approve.disabled = deny.disabled = true;
+          try { await resume(row, 'approved'); await refresh(); }
+          catch (error) { report(error.message); approve.disabled = deny.disabled = false; }
+        };
+        deny.onclick = async () => {
+          approve.disabled = deny.disabled = true;
+          try { await resume(row, 'denied'); await refresh(); }
+          catch (error) { report(error.message); approve.disabled = deny.disabled = false; }
+        };
+        actions.append(approve, deny);
+      } else if (row.status === 'approved') {
+        const continueButton = el('button', { type: 'button', class: 'primary', 'data-action': 'resume' }, '继续执行');
+        continueButton.onclick = async () => {
+          continueButton.disabled = true;
+          try {
+            const outcome = await service.resumeRun(row.run_id, row.id);
+            commitOutcome(row, outcome);
+            announced(outcome.error === 'approval_required' ? '本轮产生新的待审批操作。'
+              : outcome.result.success ? '本轮已继续完成。' : '本轮未成功完成。');
+            await refresh();
+          } catch (error) { report(error.message); continueButton.disabled = false; }
+        };
+        actions.append(continueButton);
+      }
+      return el('article', {
+        class: 'item stack', 'data-approval-id': row.id, 'data-status': row.status,
+        'data-session-id': row.session_id, 'data-run-id': row.run_id,
+      }, el('div', { class: 'row-head' }, el('strong', {}, row.tool_name),
+          el('span', { class: `badge ${row.status}` }, approvalLabels[row.status] ?? row.status)),
+        el('p', { class: 'meta' }, `会话 ${row.session_id} · 运行 ${row.run_id} · 调用 ${row.call_id} · ${stamp(row.created_at)}`),
+        el('p', {}, row.description ?? '—'),
+        row.decided_by && el('p', { class: 'meta' }, `决定人 ${row.decided_by} · ${stamp(row.decided_at)}`),
+        el('details', {}, el('summary', {}, '调用参数'), code(row.arguments)),
+        actions.children.length ? actions : null);
+    }) : [el('p', { class: 'empty' }, '没有符合筛选条件的审批记录。')]));
+    announced(`共 ${rows.length} 条审批记录。`);
+  };
+
+  const refresh = async () => {
+    [approvals, audits] = await Promise.all([
+      service.listApprovals(),
+      service.listAudits({ limit: 200 }),
+    ]);
+    render();
+    renderAudits();
+  };
+
+  search.oninput = render;
+  scopeFilter.onchange = render;
+  statusFilter.onchange = render;
+  operationFilter.oninput = render;
+  await refresh();
+}
+
+async function initAudit() {
+  heading.textContent = '审计日志';
+  intro.textContent = '来自当前 Web 进程的真实审批审计；最新记录在前。';
+  const search = $('audit-search');
+  const scopeFilter = $('audit-scope');
+  const actionFilter = $('audit-action');
+  let audits = [];
+  const render = () => {
+    const term = search.value.trim().toLowerCase();
+    const rows = audits.filter((row) => {
+      if (scopeFilter.value === 'current' && row.session_id !== currentSessionId) return false;
+      if (actionFilter.value && row.action !== actionFilter.value) return false;
+      const detail = detailOf(row.detail);
+      return !term || `${row.actor} ${row.action} ${row.session_id ?? ''} ${detail.tool_name ?? ''} ${detail.decision ?? ''}`
+        .toLowerCase().includes(term);
+    }).slice().reverse().map((row) => {
+      const detail = detailOf(row.detail);
+      return [stamp(row.created_at), row.actor, auditLabels[row.action] ?? row.action,
+        el('span', {}, row.session_id ?? '无关联会话', el('div', { class: 'meta' }, detail.approval_id ?? '')),
+        el('span', { class: `badge ${detail.decision ?? ''}` }, approvalLabels[detail.decision] ?? detail.decision ?? '—')];
+    });
+    table('audit-list', rows, '没有符合筛选条件的审计记录。');
+    announced(`共 ${rows.length} 条审计记录。`);
+  };
+  search.oninput = render;
+  scopeFilter.onchange = render;
+  actionFilter.onchange = render;
+  audits = await service.listAudits({ limit: 500 });
+  actionFilter.replaceChildren(el('option', { value: '' }, '全部动作'),
+    el('option', { value: 'approval_decided' }, '审批决定'));
+  render();
 }
 
 function initSettings(provider) {
@@ -400,12 +574,14 @@ function initSettings(provider) {
   void editor.load().catch((error) => report(`无法加载 Provider 设置：${error.message}`));
 }
 
-const READABLE = new Set(['read_file', 'list_files']);
+const SELECTABLE = new Set(['read_file', 'list_files', 'write_file']);
+const APPROVAL_TOOL = new Set(['write_file']);
+const defaultToolSelection = () => ['read_file', 'list_files'];
 
 function initTools(tools) {
   $('tools-title').textContent = '已注册的 Web 工具';
   page.querySelector('.meta').textContent = '来自实际工具注册表；只能通过聊天由 Agent 调用 Web 允许的工具。';
-  page.querySelector('.panel-foot').textContent = '当前限制：仅允许既有只读工具；选择会保存并随下一轮聊天请求发送。';
+  page.querySelector('.panel-foot').textContent = '默认只读；write_file 只有显式启用、并在 Web 审批队列批准后才会执行，拒绝则不执行。';
   const columns = page.querySelector('thead tr');
   columns.deleteCell(2);
   const input = $('tool-search');
@@ -418,13 +594,18 @@ function initTools(tools) {
          const checked = selectedTools().includes(name);
          const toggle = el('label', { class: 'tool-toggle' },
            el('input', { type: 'checkbox', checked, disabled: !selectable, 'aria-label': `${name} 工具开关` }));
-          const status = el('span', { class: 'badge' }, selectable && enabled && checked ? '已启用 · 只读' : selectable ? '未启用' : '受限 · 不可用');
+          const status = el('span', { class: 'badge' },
+            selectable && enabled && checked ? (APPROVAL_TOOL.has(name) ? '已启用 · 需审批' : '已启用 · 只读')
+              : selectable ? (APPROVAL_TOOL.has(name) ? '未启用 · 需审批' : '未启用') : '受限 · 不可用');
           toggle.querySelector('input').onchange = (event) => {
            const current = new Set(selectedTools());
            if (event.target.checked) current.add(name); else current.delete(name);
+           if (!current.size) defaultToolSelection().forEach((item) => current.add(item));
            writeToolPrefs([...current].filter((item) => tools.some(({ schema }) => schema.function.name === item &&
-             schema.function.name && READABLE.has(item))));
-            status.textContent = event.target.checked ? '已启用 · 只读' : '未启用';
+             schema.function.name && SELECTABLE.has(item))));
+            status.textContent = event.target.checked
+              ? (APPROVAL_TOOL.has(name) ? '已启用 · 需审批' : '已启用 · 只读')
+              : (APPROVAL_TOOL.has(name) ? '未启用 · 需审批' : '未启用');
          };
          return [name, description ?? '—',
             el('span', {}, toggle, status),
@@ -469,6 +650,8 @@ async function start() {
       if (provider) mode.textContent = provider === 'offline' ? 'Web 模式 · 离线' : 'Web 模式 · 已配置 Provider';
       if (route === 'chat') initChat();
       else if (route === 'sessions') initSessionPage();
+      else if (route === 'approvals') await initApprovals();
+      else if (route === 'audit') await initAudit();
       else if (route === 'tools') initTools(await service.listTools());
       else if (route === 'settings') initSettings(provider);
     }

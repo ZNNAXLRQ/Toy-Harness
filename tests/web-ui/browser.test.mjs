@@ -134,7 +134,7 @@ async function offlineServer(t) {
   } catch (error) {
     throw new Error(`${error.message}\n${(await readFile(logPath, 'utf8')).trim().split(/\r?\n/).slice(-10).join('\n')}`);
   }
-  return origin;
+  return { origin, workspace };
 }
 
 async function until(check, description, attempts = 100) {
@@ -220,7 +220,7 @@ test('browser: real Web lifecycle, search navigation, current-session settings a
 }, async (t) => {
   assert.equal(typeof WebSocket, 'function', 'Browser acceptance requires Node.js 22+');
   const executable = browserExecutable();
-  const origin = await offlineServer(t);
+  const { origin } = await offlineServer(t);
   const { tab, exceptions, requests } = await browser(t, executable);
   const run = await tab();
   const evaluate = (expression) => evaluateIn(run, expression);
@@ -405,6 +405,7 @@ test('browser: real Web lifecycle, search navigation, current-session settings a
       await run('Input.dispatchKeyEvent', { type, key, code, windowsVirtualKeyCode });
     }
   };
+
   await evaluate('document.querySelector(".new-link").focus()');
   await pressKey('Tab', 'Tab', 9);
   assert.equal(await evaluate('document.activeElement.id'), 'global-search');
@@ -432,4 +433,65 @@ test('browser: real Web lifecycle, search navigation, current-session settings a
 
   assert.deepEqual(exceptions, []);
   assert.ok(requests.some(({ url }) => url === `${origin}/api/runtime`));
+});
+
+test('browser: real approval queue survives refresh, resumes once and records denial', {
+  timeout: 90_000,
+}, async (t) => {
+  assert.equal(typeof WebSocket, 'function', 'Browser acceptance requires Node.js 22+');
+  const { origin, workspace } = await offlineServer(t);
+  const { tab, exceptions } = await browser(t, browserExecutable());
+  const run = await tab();
+  const evaluate = (expression) => evaluateIn(run, expression);
+  const text = (selector) => evaluate(`document.querySelector(${JSON.stringify(selector)})?.textContent ?? ''`);
+  const ready = (page) => until(() => evaluate(`document.querySelector('#page[data-page="${page}"]:not([hidden])[aria-busy="false"]') !== null`), page);
+  const navigate = async (path, page) => { await run('Page.navigate', { url: `${origin}${path}` }); await ready(page); };
+  const send = async (prompt) => {
+    await evaluate(`document.querySelector('#message').value = ${JSON.stringify(prompt)};
+      document.querySelector('#composer').requestSubmit()`);
+    await until(() => evaluate('!document.querySelector("#send").disabled'), 'run settled');
+  };
+
+  await navigate('/html/tools.html?mode=web', 'tools');
+  await until(() => evaluate('document.querySelector(\'input[aria-label="write_file 工具开关"]\') !== null'), 'write_file toggle');
+  await evaluate('document.querySelector(\'input[aria-label="write_file 工具开关"]\').click()');
+  assert.equal(await evaluate(`JSON.parse(localStorage.getItem('toy-harness.web.tools.v1')).includes('write_file')`), true);
+
+  await navigate('/html/index.html?mode=web#new-session', 'chat');
+  await send('browser approval request');
+  await until(() => text('#chat-stream').then((value) => value.includes('等待审批')), 'chat reports waiting approval');
+  const sessionId = await evaluate('document.querySelector("#session-history a").dataset.sessionId');
+  assert.ok(sessionId);
+
+  await navigate(`/html/approvals.html?mode=web&session=${encodeURIComponent(sessionId)}`, 'approvals');
+  await until(() => evaluate(`document.querySelectorAll('#approval-list [data-approval-id]').length === 1`), 'approval row');
+  assert.match(await text('#approval-list'), /write_file/);
+  assert.equal(await evaluate('document.querySelector("#approval-list [data-approval-id]").dataset.status'), 'pending');
+
+  // Refresh is a new page load; the real process queue must still be there.
+  await run('Page.reload');
+  await ready('approvals');
+  await until(() => evaluate(`document.querySelectorAll('#approval-list [data-approval-id]').length === 1`), 'approval row after refresh');
+  assert.equal(await evaluate('document.querySelector("#approval-list [data-approval-id]").dataset.status'), 'pending');
+
+  await evaluate('document.querySelector(\'#approval-list [data-decision="approved"]\').click()');
+  await until(() => evaluate(`document.querySelector('#approval-list [data-status="approved"]') !== null`), 'approved row');
+  await until(() => evaluate(`document.querySelectorAll('#approval-audit [data-audit-id]').length === 1`), 'approval audit');
+  assert.match(await text('#approval-audit'), /已批准/);
+  assert.equal(await readFile(join(workspace, 'approval-demo.txt'), 'utf8'), 'Offline approval demonstration.');
+
+  // A second real turn must not execute after a denial; preserve a sentinel to
+  // prove the write tool was never dispatched.
+  await writeFile(join(workspace, 'approval-demo.txt'), 'preserved before denial');
+  await navigate(`/html/index.html?mode=web&session=${encodeURIComponent(sessionId)}`, 'chat');
+  await send('browser denial request');
+  await until(() => text('#chat-stream').then((value) => value.includes('等待审批')), 'second waiting approval');
+  await navigate(`/html/approvals.html?mode=web&session=${encodeURIComponent(sessionId)}`, 'approvals');
+  await until(() => evaluate(`document.querySelectorAll('#approval-list [data-approval-id][data-status="pending"]').length === 1`), 'second approval row');
+  await evaluate('document.querySelector(\'#approval-list [data-approval-id][data-status="pending"] [data-decision="denied"]\').click()');
+  await until(() => evaluate(`document.querySelector('#approval-list [data-status="denied"]') !== null`), 'denied row');
+  await until(() => evaluate(`document.querySelectorAll('#approval-audit [data-audit-id]').length === 2`), 'denial audit');
+  assert.equal(await readFile(join(workspace, 'approval-demo.txt'), 'utf8'), 'preserved before denial');
+  assert.match(await text('#approval-audit'), /已拒绝/);
+  assert.deepEqual(exceptions, []);
 });
