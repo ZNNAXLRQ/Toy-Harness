@@ -3,7 +3,7 @@ import json
 import re
 import time
 from collections.abc import Callable
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 from threading import RLock
@@ -19,6 +19,7 @@ from app.core.loop import (
     WebTurnEngine,
 )
 from app.core.provider import FakeProvider, OpenAIProvider, normalize_base_url
+from app.core.subagent import DELEGATABLE_TOOLS, WorkspaceClaims
 from app.tools.registry import create_builtin_registry, validate_arguments
 from app.tools.workspace import Workspace
 
@@ -28,6 +29,12 @@ from app.web.subagents import DELEGATE_SCHEMA, DELEGATE_TOOL, SubagentService, p
 READ_TOOLS = frozenset({"read_file", "list_files"})
 APPROVAL_TOOLS = frozenset({"write_file"})
 AVAILABLE_TOOLS = READ_TOOLS | APPROVAL_TOOLS | {DELEGATE_TOOL}
+
+_TARGET_FIELDS = {
+    "read_file": "file_path",
+    "write_file": "file_path",
+    "list_files": "directory",
+}
 
 
 
@@ -101,17 +108,20 @@ class ReadOnlyTools:
 
     ``delegate_task`` is a Web-level tool (not a builtin registry tool): it is
     available only when the request explicitly enables it, and it always runs
-    through :class:`app.web.subagents.SubagentService` with the read-only tools
-    enabled in this same turn.
+    through :class:`app.web.subagents.SubagentService` with the tools enabled in
+    this same turn.  Parent and subagent calls on the same normalized workspace
+    path share one ``WorkspaceClaims`` instance, so conflicting reads/writes are
+    serialized by the server rather than by model promises.
     """
 
-    def __init__(self, workspace, enabled=None, *, subagents=None):
+    def __init__(self, workspace, enabled=None, *, subagents=None, claims=None):
         self._lock = RLock()
         self.approved: set[str] = set()
         self.scope = Workspace(workspace)
         self.registry = create_builtin_registry(workspace, approval=_CallGate(self))
         self.private_values = ()
         self.subagents = subagents
+        self.claims = claims if claims is not None else WorkspaceClaims()
         self.delegator = None
         if enabled is None:
             self.enabled = set(READ_TOOLS)
@@ -167,6 +177,26 @@ class ReadOnlyTools:
             return "Tool arguments are invalid for this workspace."
         return None
 
+    def _path_target(self, name, arguments):
+        """Normalized workspace path for path-based tools (``None`` otherwise)."""
+
+        field = _TARGET_FIELDS.get(name)
+        if field is None or not isinstance(arguments, dict):
+            return None
+        value = arguments.get(field)
+        if not isinstance(value, str) or not value:
+            return None
+        try:
+            return str(self.scope.resolve(value))
+        except (OSError, TypeError, ValueError):
+            return None
+
+    @staticmethod
+    def _claim_is_recursive(name):
+        """``list_files`` walks the whole subtree below its directory target."""
+
+        return name == "list_files"
+
     def execute(self, call_id, name, arguments):
         if name not in self.enabled:
             return ToolResult("denied", "Tool is not available in this Web request.", False)
@@ -181,10 +211,17 @@ class ReadOnlyTools:
             with self._lock:
                 if call_id not in self.approved:
                     return ToolResult("denied", "Operation requires approval before dispatch.", False)
+        target = self._path_target(name, arguments)
+        guard = (self.claims.claim(target, subtree=self._claim_is_recursive(name))
+                 if target is not None else nullcontext())
         try:
-            result = self.registry.execute(call_id, name, arguments)
-            if result.status != "error":
-                return ToolResult(result.status, public_data(result.data, self.private_values), result.approved)
+            with guard:
+                result = self.registry.execute(call_id, name, arguments)
+                if result.status != "error":
+                    return ToolResult(result.status, public_data(result.data, self.private_values),
+                                      result.approved)
+        except TimeoutError:
+            return ToolResult("error", "Workspace target is busy; retry after the other operation.")
         except Exception:
             pass
         finally:
@@ -233,7 +270,7 @@ def offline_provider(selected=None):
         responses.append(ModelResponse(
             tool_calls=[ToolCall(
                 "offline-delegate", DELEGATE_TOOL,
-                json.dumps({"prompt": "Review the workspace read-only and summarize what you find."}),
+                json.dumps({"prompt": "Review the workspace and summarize what you find."}),
             )],
             finish_reason="tool_calls",
         ))
@@ -255,11 +292,20 @@ def offline_provider(selected=None):
         content="Offline delegation finished. This is the parent turn summary." if delegating
         else "Offline demonstration finished. This is a scripted response."
     ))
+    if delegating:
+        # The parent joins the finished subagent at its answer boundary; a real
+        # provider would simply be asked again with that result in context.  Keep
+        # the scripted demo on the same path (same summary prefix) instead of
+        # exhausting the script and failing the turn.
+        responses.append(ModelResponse(
+            content="Offline delegation finished. This is the parent turn summary. "
+                    "Subagent: Offline subagent review complete."
+        ))
     return FakeProvider(responses)
 
 
 def offline_subagent_provider():
-    """Scripted read-only subagent turn used by ``--offline`` Web mode."""
+    """Scripted background subagent turn used by ``--offline`` Web mode."""
 
     return FakeProvider([
         ModelResponse(
@@ -267,7 +313,7 @@ def offline_subagent_provider():
             finish_reason="tool_calls",
             tokens=5,
         ),
-        ModelResponse(content="Offline subagent read-only review complete.", tokens=7),
+        ModelResponse(content="Offline subagent review complete.", tokens=7),
     ])
 
 
@@ -275,9 +321,9 @@ def public_events(events, registered_names, private_values=()):
     # Project the in-memory events; never serialize prompts, model drafts, tool arguments/results or errors.
     fields = ("seq", "run_id", "timestamp", "kind", "iteration", "status", "approved", "success",
               "approval_id", "call_id", "decision", "actor", "subagent_run_id", "task_id", "depth",
-              "tokens", "steps", "tools")
+              "tokens", "steps", "tools", "approval_status")
     projected = []
-    for event in events:
+    for event in list(events):
         item = {field: event[field] for field in fields if field in event}
         if "summary" in event:
             item["summary"] = public_text(str(event["summary"] or ""), private_values)
@@ -383,8 +429,10 @@ class Runtime:
         self._uses_default_offline_provider = fake_provider_factory is None
         self.WEB_PROMPT = WEB_PROMPT
         self.approvals = ProcessApprovalStore()
-        self.subagents = SubagentService(self._build_subagent_provider)
-        self.tools = ReadOnlyTools(workspace, subagents=self.subagents)
+        self.claims = WorkspaceClaims()
+        self.subagents = SubagentService(self._build_subagent_provider, approvals=self.approvals,
+                                         claims=self.claims)
+        self.tools = ReadOnlyTools(workspace, subagents=self.subagents, claims=self.claims)
         self._runs: dict[str, WebRun] = {}
         self._active: dict[str, str] = {}
         self._runs_lock = RLock()
@@ -439,11 +487,12 @@ class Runtime:
     def directory_for(tools):
         return [{"schema": schema,
                  "enabled": schema["function"]["name"] in tools.enabled,
-                 "selectable": schema["function"]["name"] in AVAILABLE_TOOLS}
+                 "selectable": schema["function"]["name"] in AVAILABLE_TOOLS,
+                 "delegatable": schema["function"]["name"] in DELEGATABLE_TOOLS}
                 for schema in tools.all_schemas]
 
     def tools_for(self, selected):
-        return ReadOnlyTools(self.workspace, selected, subagents=self.subagents)
+        return ReadOnlyTools(self.workspace, selected, subagents=self.subagents, claims=self.claims)
 
     @staticmethod
     def public_text(text, private_values=()):
@@ -461,6 +510,12 @@ class Runtime:
     def subagent_row(self, run_id):
         row = self.subagents.get_row(run_id)
         return public_subagent(row, self._private_values_for(row.session_id)) if row is not None else None
+
+    def cancel_subagent(self, run_id):
+        """Request cancellation of one process-local subagent run."""
+
+        row = self.subagents.cancel(run_id)
+        return public_subagent(row, self._private_values_for(row.session_id))
 
     def directory_query(self, tools):
         run_id = uuid4().hex
@@ -538,7 +593,8 @@ class Runtime:
     def run_envelope(self, run):
         envelope = {
             "result": self.public_result(run),
-            "events": public_events(run.engine.trace, run.tools.registered_names, run.private_values),
+            "events": public_events(run.engine.trace_events(), run.tools.registered_names,
+                                    run.private_values),
             "subagents": self.subagent_rows(run.session_id, parent_run_id=run.id),
             "session_id": run.session_id,
             "run_status": run.status,
@@ -572,12 +628,16 @@ class Runtime:
         return self.http_status(run), self.run_envelope(run)
 
     def approval_view(self, approval):
-        return public_approval(approval, self._private_values_for(approval.session_id))
+        view = public_approval(approval, self._private_values_for(approval.session_id))
+        # A subagent approval is released by the background approval gate; only a
+        # parent Web run has a suspended turn that ``/resume`` can continue.
+        with self._runs_lock:
+            view["resume_required"] = approval.run_id in self._runs
+        return view
 
     def list_approvals(self, session_id=None, *, pending_only=False):
         rows = self.approvals.list_pending(session_id) if pending_only else self.approvals.list_all(session_id)
-        private_values = self._private_values_for(session_id)
-        return [public_approval(row, private_values) for row in rows]
+        return [self.approval_view(row) for row in rows]
 
     def _private_values_for(self, session_id):
         with self._runs_lock:
@@ -609,6 +669,7 @@ class Runtime:
                 approvals=self.approvals,
                 system_prompt=WEB_PROMPT,
                 on_event=on_event,
+                subagents=self.subagents,
             )
             now = int(time.time() * 1000)
             run = WebRun(run_id, session_id, prompt, tools, engine, provider, client,
@@ -728,7 +789,8 @@ class Runtime:
                 "updated_at": run.updated_at,
             },
             "result": self.public_result(run),
-            "events": public_events(run.engine.trace, run.tools.registered_names, run.private_values),
+            "events": public_events(run.engine.trace_events(), run.tools.registered_names,
+                                    run.private_values),
             "subagents": self.subagent_rows(run.session_id, parent_run_id=run.id),
             "approvals": self.list_approvals(run.session_id),
             "audits": self.list_audits(run.session_id),

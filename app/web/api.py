@@ -8,6 +8,7 @@ from fastapi.responses import JSONResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 
+from app.common.exception import NotFoundError
 from app.web.provider_settings import ProviderSettingsError, read_settings, write_settings
 from app.web.run_stream import stream_resume, stream_runtime
 from app.web.runtime import (
@@ -104,7 +105,7 @@ def create_app(workspace, *, offline=False, fake_provider_factory=None, provider
                 "single_turn": True, "tool_policy": "read_only",
                 "event_delivery": "with_result", "session_resume": False,
                 "approval_queue": True, "approval_resume": True, "audit": True,
-                "subagents": True,
+                "subagents": True, "subagent_write": True, "subagent_background": True,
             },
         }
 
@@ -191,6 +192,13 @@ def create_app(workspace, *, offline=False, fake_provider_factory=None, provider
         if row is None:
             return reject(404, "not_found")
         return {"subagent": row}
+
+    @app.post("/api/subagents/{run_id}/cancel")
+    def cancel_subagent(run_id: str):
+        try:
+            return {"subagent": runtime.cancel_subagent(run_id)}
+        except NotFoundError:
+            return reject(404, "not_found")
 
     @app.get("/api/runs/{run_id}/subagents")
     def run_subagents(run_id: str):

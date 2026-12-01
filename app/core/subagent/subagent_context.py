@@ -2,9 +2,9 @@
 
 子代理**不写主会话**：它的消息列表只存在内存里（``subagent_runs`` 只记录 brief 与
 结果，完整 transcript 不落库）。因此这里是一个纯粹的对话容器，不做持久化、
-不做摘要（预算内有界）。
+不做摘要（预算内由迭代上限约束）。
 
-它在进程内的生命周期 = 一次 ``spawn``；父会话的 ``messages`` / ``tool_calls`` 不会
+它在进程内的生命周期 = 一次后台运行；父会话的 ``messages`` / ``tool_calls`` 不会
 被它改写，这是「独立上下文」的硬要求。
 """
 
@@ -19,11 +19,12 @@ from app.common.model.runtime import ModelResponse, ToolResult
 class SubagentContext:
     task: SubagentTask
     max_iterations: int
-    token_budget: int
     messages: list[dict[str, Any]] = field(default_factory=list)
     tokens: int = 0
     steps: int = 0
     tool_statuses: list[dict[str, str]] = field(default_factory=list)
+    approval_id: str | None = None
+    approval_status: str | None = None
 
     def __post_init__(self) -> None:
         self.messages.append({"role": "user", "content": self.task.prompt})
@@ -56,9 +57,6 @@ class SubagentContext:
             if message.get("role") == "assistant" and message.get("content"):
                 return message["content"]
         return None
-
-    def budget_exceeded(self) -> bool:
-        return self.tokens > self.token_budget
 
     def iteration_exhausted(self) -> bool:
         return self.steps >= self.max_iterations

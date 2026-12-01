@@ -26,7 +26,15 @@ from app.common.security import redact, redact_values
 PENDING = "pending"
 APPROVED = "approved"
 DENIED = "denied"
+# A background subagent approval can end without a human decision: the run was
+# cancelled, or the gate waited longer than its approval timeout.  Those states
+# are terminal exactly like approved/denied, so a late decision must not win.
+EXPIRED = "expired"
+CANCELLED = "cancelled"
 DECISIONS = frozenset({APPROVED, DENIED})
+# Terminal states written by the subagent gate when a pending write can no longer
+# be approved (the run was cancelled, or the human decision window expired).
+CLOSURES = frozenset({EXPIRED, CANCELLED})
 
 
 def now_ms() -> int:
@@ -154,6 +162,62 @@ class ProcessApprovalStore:
                 action="approval_decided",
                 detail=json.dumps(detail, ensure_ascii=False),
                 created_at=decided_at,
+            ))
+            self._approvals[approval.id] = updated
+            return updated
+
+    def close(
+        self,
+        approval_id: str,
+        *,
+        status: str,
+        actor: str = "system",
+        reason: str | None = None,
+    ) -> ProcessApproval:
+        """Atomically end a still-pending approval without a human decision.
+
+        The conversion and its audit entry happen under the same lock as
+        :meth:`decide`, so exactly one terminal state wins: once the row is
+        ``expired``/``cancelled`` a late ``decide`` raises ``ApprovalConflict``
+        and the row is no longer listed as pending.  Closing an already-closed
+        row is idempotent (the cancellation and timeout paths may race); any
+        other terminal state is a conflict.
+        """
+
+        if status not in CLOSURES:
+            raise ValueError("Unsupported approval close status")
+        actor = redact(actor or "system")
+        with self._lock:
+            approval = self._approvals.get(approval_id)
+            if approval is None:
+                raise ApprovalNotFound(approval_id)
+            if approval.status == status:
+                return approval
+            if approval.status != PENDING:
+                raise ApprovalConflict(approval_id)
+            closed_at = now_ms()
+            updated = replace(
+                approval,
+                status=status,
+                decided_by=actor,
+                decided_at=closed_at,
+            )
+            detail = redact_values({
+                "approval_id": updated.id,
+                "session_id": updated.session_id,
+                "run_id": updated.run_id,
+                "call_id": updated.call_id,
+                "tool_name": updated.tool_name,
+                "decision": status,
+                "reason": reason,
+            })
+            self._audits.append(ProcessAudit(
+                id=uuid4().hex,
+                session_id=updated.session_id,
+                actor=actor,
+                action=f"approval_{status}",
+                detail=json.dumps(detail, ensure_ascii=False),
+                created_at=closed_at,
             ))
             self._approvals[approval.id] = updated
             return updated
