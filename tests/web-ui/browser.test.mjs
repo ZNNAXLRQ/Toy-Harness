@@ -1274,3 +1274,296 @@ test('browser: refresh restores the latest round and queue deep links target ope
   assert.match(await text('#operation-notice'), /找不到该历史操作/);
   assert.deepEqual(exceptions, []);
 });
+
+test('browser: shared rounded selects keep labels, change events, keyboard, disabled state and narrow-screen popups', {
+  timeout: 240_000,
+}, async (t) => {
+  assert.equal(typeof WebSocket, 'function', 'Browser acceptance requires Node.js 22+');
+  const { origin } = await offlineServer(t);
+  const { tab, exceptions } = await browser(t, browserExecutable());
+  const run = await tab();
+  const evaluate = (expression) => evaluateIn(run, expression);
+  const text = (selector) => evaluate(`document.querySelector(${JSON.stringify(selector)})?.textContent ?? ''`);
+  const ready = (page) => until(() => evaluate(`document.querySelector('#page[data-page="${page}"]:not([hidden])[aria-busy="false"]') !== null`), page);
+  const navigate = async (path, page) => { await run('Page.navigate', { url: `${origin}${path}` }); await ready(page); };
+  const pressKey = async (key, code, windowsVirtualKeyCode) => {
+    for (const type of ['rawKeyDown', 'keyUp']) {
+      await run('Input.dispatchKeyEvent', { type, key, code, windowsVirtualKeyCode });
+    }
+  };
+  // A real text-bearing key event is what makes Chrome's native select perform
+  // typeahead; rawKeyDown alone never exercises that default action.
+  const typeKey = async (text, windowsVirtualKeyCode) => {
+    const code = `Key${text.toUpperCase()}`;
+    await run('Input.dispatchKeyEvent', { type: 'keyDown', key: text, code, windowsVirtualKeyCode, text });
+    await run('Input.dispatchKeyEvent', { type: 'keyUp', key: text, code, windowsVirtualKeyCode });
+  };
+
+  const center = (selector) => evaluate(`(() => {
+    const node = document.querySelector(${JSON.stringify(selector)});
+    if (!node) return null;
+    node.scrollIntoView?.({ block: 'center', inline: 'nearest' });
+    const rect = node.getBoundingClientRect();
+    return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+  })()`);
+  const clickPoint = async ({ x, y }) => {
+    await run('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, button: 'none', buttons: 0 });
+    await run('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', buttons: 1, clickCount: 1 });
+    await run('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', buttons: 0, clickCount: 1 });
+  };
+  const click = async (selector) => {
+    const point = await center(selector);
+    assert.ok(point, `clickable ${selector}`);
+    await clickPoint(point);
+  };
+  const expanded = (selector) => evaluate(`document.querySelector(${JSON.stringify(selector)})?.getAttribute('aria-expanded') === 'true'`);
+  const menuState = (selector) => evaluate(`(() => {
+    const select = document.querySelector(${JSON.stringify(selector)});
+    const menu = select && document.getElementById(select.getAttribute('aria-controls'));
+    if (!menu) return null;
+    const rect = menu.getBoundingClientRect();
+    return { hidden: menu.hidden, radius: getComputedStyle(menu).borderRadius,
+      optionRadius: menu.querySelector('[role="option"]') && getComputedStyle(menu.querySelector('[role="option"]')).borderRadius,
+      name: menu.getAttribute('aria-label'), options: menu.querySelectorAll('[role="option"]').length,
+      selected: [...menu.querySelectorAll('[aria-selected="true"]')].map((node) => node.textContent.trim()),
+      rect: { left: rect.left, right: rect.right, top: rect.top, bottom: rect.bottom },
+      viewport: { width: innerWidth, height: innerHeight } };
+  })()`);
+  const openMenu = async (selector) => {
+    await click(selector);
+    await until(() => expanded(selector), `${selector} opens shared listbox`);
+    return menuState(selector);
+  };
+  const clickOption = async (selector, label) => {
+    const point = await evaluate(`(() => {
+      const select = document.querySelector(${JSON.stringify(selector)});
+      const menu = document.getElementById(select.getAttribute('aria-controls'));
+      const node = [...menu.querySelectorAll('[role="option"]')]
+        .find((item) => item.textContent.trim() === ${JSON.stringify(label)});
+      if (!node) return null;
+      const rect = node.getBoundingClientRect();
+      return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+    })()`);
+    assert.ok(point, `${selector} option ${label}`);
+    await clickPoint(point);
+  };
+
+  // Settings mounts one of its selects dynamically, so this page also proves
+  // the shared enhancement reaches controls created after initial parsing.
+  await navigate('/html/settings.html?mode=web', 'settings');
+  await until(() => evaluate('document.querySelector(\'[name="model"]\').options.length > 0'), 'model options');
+  const rounded = await evaluate(`[...document.querySelectorAll('select')].map((select) => ({
+    enhanced: select.dataset.selectEnhanced === 'true',
+    wrapped: select.parentElement?.classList.contains('select-control'),
+    radius: getComputedStyle(select).borderRadius,
+    menu: select.getAttribute('aria-controls'),
+    disabled: select.disabled,
+  }))`);
+  assert.ok(rounded.length >= 3, JSON.stringify(rounded));
+  assert.ok(rounded.every((row) => row.enhanced && row.wrapped && row.radius === '999px' && row.menu),
+    JSON.stringify(rounded));
+
+  const providerMenu = await openMenu('[name="provider"]');
+  assert.equal(providerMenu.hidden, false);
+  assert.equal(providerMenu.radius, '16px');
+  assert.equal(providerMenu.optionRadius, '999px');
+  assert.equal(providerMenu.name, '提供商');
+  assert.deepEqual(providerMenu.selected, ['OpenAI-compatible']);
+  await clickOption('[name="provider"]', '自定义兼容网关');
+  assert.equal(await evaluate('document.querySelector(\'[name="provider"]\').value'), 'custom-gateway');
+  assert.equal(await expanded('[name="provider"]'), false);
+  assert.equal(await evaluate('document.activeElement === document.querySelector(\'[name="provider"]\')'), true,
+    'mouse commit keeps focus on the native select');
+
+  // Closed ArrowDown opens the shared listbox; ArrowDown/Enter commits like the
+  // platform select and keeps the control focused.
+  await evaluate('document.querySelector(\'[name="provider"]\').focus()');
+  await pressKey('ArrowDown', 'ArrowDown', 40);
+  await until(() => expanded('[name="provider"]'), 'ArrowDown opens provider listbox');
+  await pressKey('ArrowDown', 'ArrowDown', 40);
+  await pressKey('Enter', 'Enter', 13);
+  assert.equal(await evaluate('document.querySelector(\'[name="provider"]\').value'), 'openai-compatible');
+  assert.equal(await expanded('[name="provider"]'), false);
+  assert.equal(await evaluate('document.activeElement === document.querySelector(\'[name="provider"]\')'), true,
+    'keyboard commit keeps focus on the native select');
+
+  // Escape closes without changing the value, and the listbox mirrors the
+  // dynamically loaded model options (including the hand-typed sentinel).
+  await evaluate('document.querySelector(\'[name="model"]\').focus()');
+  const modelValue = await evaluate('document.querySelector(\'[name="model"]\').value');
+  await pressKey('ArrowDown', 'ArrowDown', 40);
+  await until(() => expanded('[name="model"]'), 'model listbox');
+  await pressKey('Escape', 'Escape', 27);
+  assert.equal(await expanded('[name="model"]'), false);
+  assert.equal(await evaluate('document.querySelector(\'[name="model"]\').value'), modelValue);
+  assert.equal(await evaluate('document.activeElement === document.querySelector(\'[name="model"]\')'), true,
+    'Escape keeps focus on the native select');
+  const modelOptions = await evaluate('document.querySelector(\'[name="model"]\').options.length');
+  const modelMenu = await openMenu('[name="model"]');
+  assert.equal(modelMenu.options, modelOptions, 'listbox mirrors dynamic options');
+  await clickOption('[name="model"]', '手填模型');
+  assert.equal(await evaluate('document.querySelector(\'[name="model"]\').value'), '__custom__');
+  assert.equal(await evaluate('document.querySelector(\'[name="custom_model"]\').hidden'), false,
+    'the select change event still drives the form');
+
+  // No browser session history in this tab, so the header session selector is
+  // really disabled: neither pointer nor keyboard may open or change it.
+  await navigate('/html/approvals.html?mode=web', 'approvals');
+  assert.equal(await evaluate('document.querySelector("#session-select").disabled'), true);
+  const disabledValue = await evaluate('document.querySelector("#session-select").value');
+  await click('#session-select');
+  assert.equal(await expanded('#session-select'), false);
+  assert.equal(await evaluate('document.querySelector("#session-select").value'), disabledValue);
+  await evaluate('document.querySelector("#session-select").focus()');
+  await pressKey('ArrowDown', 'ArrowDown', 40);
+  await pressKey('Enter', 'Enter', 13);
+  assert.equal(await expanded('#session-select'), false);
+  assert.equal(await evaluate('document.querySelector("#session-select").value'), disabledValue);
+
+  // The shared menu owns letter typeahead: a real text key must not commit the
+  // native select, so Escape can cancel, while Enter commits exactly once.
+  await evaluate(`(() => {
+    const select = document.createElement('select');
+    select.id = 'rounded-dynamic';
+    select.setAttribute('aria-label', 'Dynamic providers');
+    const group = document.createElement('optgroup');
+    group.label = 'Locked';
+    group.disabled = true;
+    group.append(new Option('Disabled child', 'disabled'));
+    const gamma = new Option('Gamma', 'gamma');
+    gamma.disabled = true;
+    select.append(new Option('Alpha', 'alpha', true, true), group, new Option('Beta', 'beta'), gamma);
+    window.__roundedChanges = 0;
+    select.addEventListener('change', () => { window.__roundedChanges += 1; });
+    document.body.append(select);
+    return true;
+  })()`);
+  await until(() => evaluate('document.querySelector("#rounded-dynamic")?.dataset.selectEnhanced === "true"'),
+    'dynamically mounted select is enhanced');
+  const dynamicValue = () => evaluate('document.querySelector("#rounded-dynamic").value');
+  const dynamicChanges = () => evaluate('window.__roundedChanges');
+  await evaluate('document.querySelector("#rounded-dynamic").focus()');
+  await typeKey('b', 66);
+  await until(() => expanded('#rounded-dynamic'), 'letter opens the shared listbox');
+  assert.equal(await evaluate('document.activeElement?.id'), 'rounded-dynamic');
+  assert.equal(await dynamicValue(), 'alpha', 'typeahead highlights without committing');
+  assert.equal(await dynamicChanges(), 0);
+  await pressKey('Escape', 'Escape', 27);
+  assert.equal(await expanded('#rounded-dynamic'), false);
+  assert.equal(await dynamicValue(), 'alpha', 'Escape cancels letter typeahead');
+  assert.equal(await dynamicChanges(), 0);
+
+  // Closing the menu ends the typeahead session: an immediately reopened menu
+  // must search the fresh letter on its own instead of joining it to the
+  // canceled query, which would match nothing and leave the old value.
+  await typeKey('b', 66);
+  await until(() => expanded('#rounded-dynamic'), 'letter reopens the shared listbox');
+  assert.equal(await evaluate(`(() => {
+    const select = document.querySelector('#rounded-dynamic');
+    const active = document.getElementById(select.getAttribute('aria-activedescendant'));
+    return active?.textContent.trim() ?? null;
+  })()`), 'Beta', 'a fresh letter after Escape highlights Beta');
+  await pressKey('Enter', 'Enter', 13);
+  assert.equal(await dynamicValue(), 'beta');
+  assert.equal(await dynamicChanges(), 1, 'Enter commits typeahead exactly once');
+  assert.equal(await expanded('#rounded-dynamic'), false);
+
+  // A disabled <optgroup> marks its children unavailable for pointer and
+  // keyboard alike, while a bare disabled <option> is skipped too.
+  await evaluate('document.querySelector("#rounded-dynamic").value = "alpha"');
+  await openMenu('#rounded-dynamic');
+  const dynamicOptions = await evaluate(`(() => {
+    const select = document.querySelector('#rounded-dynamic');
+    const menu = document.getElementById(select.getAttribute('aria-controls'));
+    return [...menu.querySelectorAll('[role="option"]')]
+      .map((node) => [node.textContent.trim(), node.getAttribute('aria-disabled')]);
+  })()`);
+  assert.deepEqual(dynamicOptions, [
+    ['Alpha', null], ['Disabled child', 'true'], ['Beta', null], ['Gamma', 'true'],
+  ], JSON.stringify(dynamicOptions));
+  await clickOption('#rounded-dynamic', 'Disabled child');
+  assert.equal(await dynamicValue(), 'alpha', 'pointer cannot commit a disabled group child');
+  assert.equal(await expanded('#rounded-dynamic'), true);
+  assert.equal(await dynamicChanges(), 1);
+  await pressKey('ArrowDown', 'ArrowDown', 40);
+  assert.equal(await evaluate(`(() => {
+    const select = document.querySelector('#rounded-dynamic');
+    const active = document.getElementById(select.getAttribute('aria-activedescendant'));
+    return active?.textContent.trim() ?? null;
+  })()`), 'Beta', 'ArrowDown skips disabled group children and options');
+  await pressKey('Enter', 'Enter', 13);
+  assert.equal(await dynamicValue(), 'beta');
+  assert.equal(await dynamicChanges(), 2);
+
+  // Enabling the optgroup later makes its child selectable and still fires one
+  // change event, because the menu re-renders from live option state.
+  await evaluate(`(() => {
+    const select = document.querySelector('#rounded-dynamic');
+    select.querySelector('optgroup').disabled = false;
+    return true;
+  })()`);
+  await openMenu('#rounded-dynamic');
+  assert.equal(await evaluate(`(() => {
+    const select = document.querySelector('#rounded-dynamic');
+    const menu = document.getElementById(select.getAttribute('aria-controls'));
+    return menu.querySelectorAll('[role="option"]')[1].getAttribute('aria-disabled');
+  })()`), null, 'dynamically enabled group child is available');
+  await clickOption('#rounded-dynamic', 'Disabled child');
+  assert.equal(await dynamicValue(), 'disabled');
+  assert.equal(await dynamicChanges(), 3, 'dynamic group selection fires exactly one change');
+  assert.equal(await expanded('#rounded-dynamic'), false);
+
+  // The approval filter (a real page filter with static options) selects by
+  // pointer, updates the native value, and closes the popup.
+  const approvalMenu = await openMenu('#approval-filter');
+  assert.equal(approvalMenu.name, '审批状态');
+  assert.equal(approvalMenu.options, 6);
+  await clickOption('#approval-filter', '待决定');
+  assert.equal(await evaluate('document.querySelector("#approval-filter").value'), 'pending');
+  assert.equal(await expanded('#approval-filter'), false);
+
+  // Outside click closes the popup without changing the value.
+  await openMenu('#approval-filter');
+  await click('#page-title');
+  assert.equal(await expanded('#approval-filter'), false);
+  assert.equal(await evaluate('document.querySelector("#approval-filter").value'), 'pending');
+
+  // 320px: the page and an open popup both stay inside the viewport.
+  await run('Emulation.setDeviceMetricsOverride', { width: 320, height: 820, deviceScaleFactor: 1, mobile: false });
+  await navigate('/html/tasks.html?mode=web', 'tasks');
+  const narrow = await evaluate(`({
+    fits: document.documentElement.scrollWidth <= innerWidth,
+    offenders: [...document.querySelectorAll('body *')].filter((node) => {
+      const rect = node.getBoundingClientRect();
+      return rect.width > 0 && rect.right > innerWidth + 0.5;
+    }).slice(0, 5).map((node) => node.className || node.tagName),
+  })`);
+  assert.equal(narrow.fits, true, JSON.stringify(narrow));
+  assert.deepEqual(narrow.offenders, []);
+  const narrowMenu = await openMenu('#operation-status');
+  assert.ok(narrowMenu.rect.left >= 0 && narrowMenu.rect.right <= narrowMenu.viewport.width + 0.5,
+    JSON.stringify(narrowMenu));
+  assert.ok(narrowMenu.rect.top >= 0 && narrowMenu.rect.bottom <= narrowMenu.viewport.height + 0.5,
+    JSON.stringify(narrowMenu));
+  assert.equal(await evaluate('document.documentElement.scrollWidth <= innerWidth'), true,
+    'an open popup does not add horizontal overflow at 320px');
+  await clickOption('#operation-status', '全部状态');
+  assert.equal(await expanded('#operation-status'), false);
+
+  // The header session select sits at the right edge; its popup is clamped too.
+  await evaluate(`sessionStorage.setItem('toy-harness.web.sessions.v3', JSON.stringify({ web: [
+    { id: 'web-rounded-narrow', title: 'Narrow viewport session with a long title',
+      created_at: Date.now(), updated_at: Date.now(), turns: [] }] }))`);
+  await run('Page.reload');
+  await ready('tasks');
+  const headerMenu = await openMenu('#session-select');
+  assert.ok(headerMenu.rect.left >= 0 && headerMenu.rect.right <= headerMenu.viewport.width + 0.5,
+    JSON.stringify(headerMenu));
+  assert.ok(headerMenu.rect.top >= 0 && headerMenu.rect.bottom <= headerMenu.viewport.height + 0.5,
+    JSON.stringify(headerMenu));
+  await pressKey('Escape', 'Escape', 27);
+  assert.equal(await expanded('#session-select'), false);
+  await run('Emulation.clearDeviceMetricsOverride');
+
+  assert.deepEqual(exceptions, []);
+});

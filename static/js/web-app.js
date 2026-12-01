@@ -1,4 +1,5 @@
 import { mountSidebar } from './sidebar.js';
+import { mountSelectControls } from './select-control.js';
 import { code, el, kv, table } from './views.js';
 import { createWebService } from './web-service.js';
 import { operationApprovalId, operationLink, operationRoute, projectArchivedOperations, projectHistoryOperations, projectTurnOperations, resolveOperationTarget } from './operation-model.js';
@@ -246,6 +247,7 @@ function sortToolsByName(tools) {
 
 function initChrome() {
   document.body.dataset.mode = 'web';
+  mountSelectControls();
   mode.textContent = 'Web 模式';
   document.querySelector('.header-tools .workspace').hidden = true;
   intro.textContent = '通过同源 HTTP 连接本机 Harness。';
