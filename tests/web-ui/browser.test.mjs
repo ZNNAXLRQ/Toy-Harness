@@ -113,14 +113,16 @@ async function offlineServer(t) {
   await log.close();
   const stop = async () => {
     if (server.pid && server.exitCode == null && server.signalCode == null) {
-      const exited = once(server, 'exit');
+      const exited = once(server, 'exit').catch(() => undefined);
       if (process.platform === 'win32') {
         // The Windows venv redirector launches a separate Python process.
         const killer = spawn('taskkill.exe', ['/pid', String(server.pid), '/t', '/f'], { stdio: 'ignore' });
-        await once(killer, 'exit');
+        await once(killer, 'exit').catch(() => undefined);
       }
       if (server.exitCode == null && server.signalCode == null) server.kill();
-      await exited;
+      // A server that exited while the killer was starting never emits another
+      // 'exit'; the race keeps cleanup from waiting forever.
+      await Promise.race([exited, sleep(10_000)]);
     }
   };
   t.after(async () => { await stop(); await rm(temp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); });
@@ -130,49 +132,117 @@ async function offlineServer(t) {
       if (launchError) throw launchError;
       if (server.exitCode != null) throw new Error(`Web server exited (${server.exitCode})`);
       return (await fetch(`${origin}/api/runtime`).catch(() => null))?.ok;
-    }, 'offline Web startup', 600);
+    }, 'offline Web startup', { timeoutMs: 60_000 });
   } catch (error) {
     throw new Error(`${error.message}\n${(await readFile(logPath, 'utf8')).trim().split(/\r?\n/).slice(-10).join('\n')}`);
   }
   return { origin, workspace };
 }
 
-async function until(check, description, attempts = 100) {
+const POLL_INTERVAL_MS = 50;
+// A starved renderer can miss a local evaluate for tens of seconds on a loaded
+// host; a minute is long enough to ride that out while still failing a wedged
+// session instead of hanging the acceptance run.
+const COMMAND_TIMEOUT_MS = 60_000;
+// A cold Chrome launch on a busy host (the real browser cases run next to the
+// Python suite) can take far longer than the five seconds a plain 100-attempt
+// budget allows, so the waits below are bounded by wall-clock time instead.
+const DEVTOOLS_STARTUP_TIMEOUT_MS = 60_000;
+
+// ``options`` is either an attempt count (the default budget used by page-level
+// waits) or ``{ attempts, timeoutMs }`` for waits that must survive a slow host.
+async function until(check, description, options = 100) {
+  const attempts = typeof options === 'number' ? options : (options.attempts ?? Number.POSITIVE_INFINITY);
+  const timeoutMs = typeof options === 'number' ? null : options.timeoutMs;
+  const deadline = timeoutMs == null ? Number.POSITIVE_INFINITY : Date.now() + timeoutMs;
   for (let i = 0; i < attempts; i++) {
     const value = await check();
     if (value) return value;
-    await sleep(50);
+    if (Date.now() >= deadline) break;
+    await sleep(POLL_INTERVAL_MS);
   }
   assert.fail(`Timed out: ${description}`);
 }
 
+// Killing only the launcher PID leaves Chrome's renderer/GPU children behind on
+// Windows; those orphan trees keep the next launch slow and hold the profile, so
+// the whole tree is terminated like the offline server above.
+async function terminateProcessTree(child) {
+  if (!child.pid || child.exitCode != null || child.signalCode != null) return;
+  const exited = once(child, 'exit').catch(() => undefined);
+  if (process.platform === 'win32') {
+    try {
+      const killer = spawn('taskkill.exe', ['/pid', String(child.pid), '/t', '/f'], { stdio: 'ignore' });
+      await once(killer, 'exit').catch(() => undefined);
+    } catch {
+      // taskkill is best-effort; the plain kill below is the fallback.
+    }
+  }
+  if (child.exitCode == null && child.signalCode == null) child.kill();
+  await Promise.race([exited, sleep(10_000)]);
+}
+
 async function browser(t, executable) {
   const profile = await mkdtemp(join(tmpdir(), 'toy-harness-browser-'));
-  const process = spawn(executable, ['--headless', '--disable-background-networking', '--no-first-run',
-    '--remote-debugging-port=0', `--user-data-dir=${profile}`, 'about:blank'], { stdio: 'ignore' });
+  const logPath = join(profile, 'chrome-stderr.log');
+  const log = await open(logPath, 'w');
+  const process = spawn(executable, ['--headless', '--disable-gpu', '--disable-background-networking',
+    '--no-first-run', '--remote-debugging-port=0', `--user-data-dir=${profile}`, 'about:blank'],
+  { stdio: ['ignore', 'ignore', log.fd] });
+  await log.close();
   let launchError;
   process.once('error', (error) => { launchError = error; });
   t.after(async () => {
-    if (process.pid && process.exitCode == null && process.signalCode == null) {
-      const exited = once(process, 'exit');
-      process.kill();
-      await exited;
-    }
+    await terminateProcessTree(process);
     await rm(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   });
-  const [port, browserPath] = await until(async () => {
-    if (launchError) throw launchError;
-    const file = await readFile(join(profile, 'DevToolsActivePort'), 'utf8').catch(() => '');
-    const lines = file.trim().split(/\r?\n/);
-    return lines[1] && lines;
-  }, 'Chromium DevTools startup');
+  let started;
+  try {
+    started = await until(async () => {
+      if (launchError) throw launchError;
+      if (process.exitCode != null) throw new Error(`Chromium exited before DevTools was ready (${process.exitCode})`);
+      const file = await readFile(join(profile, 'DevToolsActivePort'), 'utf8').catch(() => '');
+      const lines = file.trim().split(/\r?\n/);
+      return lines[1] && lines;
+    }, 'Chromium DevTools startup', { timeoutMs: DEVTOOLS_STARTUP_TIMEOUT_MS });
+  } catch (error) {
+    // Chrome's own stderr explains launch failures the DevTools wait cannot see.
+    const stderr = await readFile(logPath, 'utf8').catch(() => '');
+    const tail = stderr.trim().split(/\r?\n/).slice(-10).join('\n');
+    throw new Error(tail ? `${error.message}\n${tail}` : error.message);
+  }
+  const [port, browserPath] = started;
   const socket = new WebSocket(`ws://127.0.0.1:${port}${browserPath}`);
   t.after(() => socket.close());
-  await once(socket, 'open');
+  // A socket that never opens would hang the case; bound the handshake too.
+  await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('Chromium DevTools socket did not open')),
+      COMMAND_TIMEOUT_MS);
+    timer.unref?.();
+    const settle = (action) => (event) => {
+      clearTimeout(timer);
+      action(event);
+    };
+    socket.addEventListener('open', settle(() => resolve()), { once: true });
+    socket.addEventListener('error', settle(() => reject(new Error('Chromium DevTools socket failed'))),
+      { once: true });
+    socket.addEventListener('close', settle(() => reject(new Error('Chromium DevTools socket closed before opening'))),
+      { once: true });
+  });
   let id = 0;
   const pending = new Map();
   const exceptions = [];
   const requests = [];
+  // A crashed renderer or a closed DevTools socket would otherwise leave every
+  // outstanding command pending forever and hang the whole acceptance run, so
+  // pending commands are failed loudly instead of waiting on a dead session.
+  const failPending = (reason) => {
+    for (const [, [, reject]] of pending) reject(reason);
+    pending.clear();
+  };
+  socket.addEventListener('close', () => failPending(new Error('Chromium DevTools socket closed')));
+  socket.addEventListener('error', () => failPending(new Error('Chromium DevTools socket failed')));
+  process.once('exit', (code) => failPending(new Error(`Chromium exited during the test (${code})`)));
   socket.addEventListener('message', ({ data }) => {
     const message = JSON.parse(data);
     if (message.method === 'Runtime.exceptionThrown') exceptions.push(message.params.exceptionDetails);
@@ -183,11 +253,30 @@ async function browser(t, executable) {
     if (message.error) reject(new Error(message.error.message));
     else resolve(message.result);
   });
-  const command = (method, params = {}, sessionId) => new Promise((resolve, reject) => {
+  const command = (method, params = {}, sessionId) => {
     const message = { id: ++id, method, params, sessionId };
-    pending.set(id, [resolve, reject]);
-    socket.send(JSON.stringify(message));
-  });
+    // Include the failing expression so a stall names the page wait it hit.
+    const detail = typeof params?.expression === 'string' ? ` ${params.expression.slice(0, 120)}` : '';
+    const promise = new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        if (pending.delete(message.id)) reject(new Error(`DevTools command timed out: ${method}${detail}`));
+      }, COMMAND_TIMEOUT_MS);
+      timer.unref?.();
+      pending.set(message.id, [(value) => { clearTimeout(timer); resolve(value); },
+        (error) => { clearTimeout(timer); reject(error); }]);
+      try {
+        socket.send(JSON.stringify(message));
+      } catch (error) {
+        pending.delete(message.id);
+        clearTimeout(timer);
+        reject(error);
+      }
+    });
+    // A command whose wait was already abandoned must not resurface as a late
+    // unhandled rejection and fail a case that has finished.
+    promise.catch(() => undefined);
+    return promise;
+  };
   const tab = async () => {
     const { targetId } = await command('Target.createTarget', { url: 'about:blank' });
     const { sessionId } = await command('Target.attachToTarget', { targetId, flatten: true });
@@ -216,7 +305,9 @@ test('prepares the locked project environment for the stage Python entry', () =>
 });
 
 test('browser: real Web lifecycle, search navigation, current-session settings and responsive sidebar', {
-  timeout: 60_000,
+  // Server boot plus a cold Chrome launch on a loaded host: both waits are
+  // bounded by their own deadlines, so the case budget has to cover them.
+  timeout: 240_000,
 }, async (t) => {
   assert.equal(typeof WebSocket, 'function', 'Browser acceptance requires Node.js 22+');
   const executable = browserExecutable();
@@ -436,7 +527,9 @@ test('browser: real Web lifecycle, search navigation, current-session settings a
 });
 
 test('browser: real approval queue survives refresh, resumes once and records denial', {
-  timeout: 90_000,
+  // Two approval round trips plus two real chat runs; a loaded host spent 166s
+  // here once, so the case budget stays comfortably above that.
+  timeout: 240_000,
 }, async (t) => {
   assert.equal(typeof WebSocket, 'function', 'Browser acceptance requires Node.js 22+');
   const { origin, workspace } = await offlineServer(t);
@@ -493,5 +586,90 @@ test('browser: real approval queue survives refresh, resumes once and records de
   await until(() => evaluate(`document.querySelectorAll('#approval-audit [data-audit-id]').length === 2`), 'denial audit');
   assert.equal(await readFile(join(workspace, 'approval-demo.txt'), 'utf8'), 'preserved before denial');
   assert.match(await text('#approval-audit'), /已拒绝/);
+  assert.deepEqual(exceptions, []);
+});
+
+test('browser: real subagent delegation streams, shows the summary and re-queries after refresh', {
+  // Two real chat turns (delegating and non-delegating sessions), two page
+  // reloads and the scope switches; slower hosts need well over 90s here.
+  timeout: 240_000,
+}, async (t) => {
+  assert.equal(typeof WebSocket, 'function', 'Browser acceptance requires Node.js 22+');
+  const { origin } = await offlineServer(t);
+  const { tab, exceptions } = await browser(t, browserExecutable());
+  const run = await tab();
+  const evaluate = (expression) => evaluateIn(run, expression);
+  const text = (selector) => evaluate(`document.querySelector(${JSON.stringify(selector)})?.textContent ?? ''`);
+  const ready = (page) => until(() => evaluate(`document.querySelector('#page[data-page="${page}"]:not([hidden])[aria-busy="false"]') !== null`), page);
+  const navigate = async (path, page) => { await run('Page.navigate', { url: `${origin}${path}` }); await ready(page); };
+
+  await navigate('/html/tools.html?mode=web', 'tools');
+  await until(() => evaluate('document.querySelector(\'input[aria-label="delegate_task 工具开关"]\') !== null'), 'delegate toggle');
+  await evaluate('document.querySelector(\'input[aria-label="delegate_task 工具开关"]\').click()');
+  assert.equal(await evaluate(`JSON.parse(localStorage.getItem('toy-harness.web.tools.v1')).includes('delegate_task')`), true);
+
+  await navigate('/html/index.html?mode=web#new-session', 'chat');
+  await evaluate('document.querySelector("#message").value = "delegate a read-only review"; document.querySelector("#composer").requestSubmit()');
+  await until(() => text('#chat-stream').then((value) => value.includes('Offline delegation finished')), 'parent summary rendered');
+  await until(() => evaluate('!document.querySelector("#send").disabled'), 'delegation settled');
+  await until(() => text('#operation-stream').then((value) => value.includes('Offline subagent read-only review complete.')),
+    'subagent summary in operations');
+  const sessionId = await evaluate('document.querySelector("#session-history a").dataset.sessionId');
+  assert.ok(sessionId);
+
+  await navigate(`/html/subagents.html?mode=web&session=${encodeURIComponent(sessionId)}`, 'subagents');
+  await until(() => evaluate('document.querySelectorAll("#subagent-list [data-subagent-run-id]").length === 1'),
+    'subagent run row');
+  assert.equal(await evaluate('document.querySelector("#subagent-list [data-subagent-run-id]").dataset.status'), 'success');
+  assert.match(await text('#subagent-list'), /Review the workspace read-only/);
+  assert.match(await text('#subagent-results'), /Offline subagent read-only review complete\./);
+  await until(() => text('#subagent-detail').then((value) => value.includes('允许工具')), 'selected subagent detail');
+  assert.match(await text('#subagent-detail'), /read_file/);
+  assert.match(await text('#subagent-detail'), /list_files/);
+
+  // Refresh is a new page load; the process-local run must still be queryable.
+  await run('Page.reload');
+  await ready('subagents');
+  await until(() => evaluate('document.querySelectorAll("#subagent-list [data-subagent-run-id]").length === 1'),
+    'subagent row after refresh');
+  assert.equal(await evaluate('document.querySelector("#subagent-list [data-subagent-run-id]").dataset.status'), 'success');
+  // A second session that never delegates must not inherit session A's run when
+  // the scope is switched to the current session: list, results and detail are
+  // all rendered from the same filtered rows.
+  await navigate('/html/tools.html?mode=web', 'tools');
+  await until(() => evaluate('document.querySelector(\'input[aria-label="delegate_task 工具开关"]\') !== null'),
+    'delegate toggle before disabling');
+  await evaluate('document.querySelector(\'input[aria-label="delegate_task 工具开关"]\').click()');
+  assert.equal(await evaluate(`JSON.parse(localStorage.getItem('toy-harness.web.tools.v1')).includes('delegate_task')`), false);
+
+  await navigate('/html/index.html?mode=web#new-session', 'chat');
+  await evaluate('document.querySelector("#message").value = "plain read-only turn"; document.querySelector("#composer").requestSubmit()');
+  await until(() => text('#chat-stream').then((value) => value.includes('Offline demonstration finished')),
+    'second session turn', 200);
+  await until(() => evaluate('!document.querySelector("#send").disabled'), 'second session settled');
+  const otherSessionId = await evaluate('document.querySelector("#session-history a").dataset.sessionId');
+  assert.ok(otherSessionId && otherSessionId !== sessionId);
+
+  await navigate(`/html/subagents.html?mode=web&session=${encodeURIComponent(otherSessionId)}`, 'subagents');
+  await until(() => evaluate('document.querySelectorAll("#subagent-list [data-subagent-run-id]").length === 1'),
+    'workspace-wide run visible from the other session', 200);
+  assert.equal(await evaluate('document.querySelector("#subagent-scope").value'), 'all');
+  assert.match(await text('#subagent-results'), /Offline subagent read-only review complete\./);
+  assert.equal((await text('#subagent-detail')).includes(sessionId), true);
+
+  await evaluate('document.querySelector("#subagent-scope").value = "current"; ' +
+    'document.querySelector("#subagent-scope").dispatchEvent(new Event("change"))');
+  await until(() => text('#subagent-count').then((value) => value === '0 条'), 'current session scope is empty');
+  assert.equal(await evaluate('document.querySelectorAll("#subagent-list [data-subagent-run-id]").length'), 0);
+  assert.doesNotMatch(await text('#subagent-results'), /Offline subagent read-only review complete\./);
+  assert.doesNotMatch(await text('#subagent-list'), /Review the workspace read-only/);
+  assert.equal((await text('#subagent-detail')).includes(sessionId), false);
+  assert.doesNotMatch(await text('#subagent-detail'), /Review the workspace read-only/);
+
+  await evaluate('document.querySelector("#subagent-scope").value = "all"; ' +
+    'document.querySelector("#subagent-scope").dispatchEvent(new Event("change"))');
+  await until(() => text('#subagent-count').then((value) => value === '1 条'), 'workspace scope restores the run');
+  assert.match(await text('#subagent-results'), /Offline subagent read-only review complete\./);
+  assert.match(await text('#subagent-detail'), /允许工具/);
   assert.deepEqual(exceptions, []);
 });

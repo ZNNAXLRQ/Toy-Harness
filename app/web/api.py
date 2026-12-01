@@ -47,8 +47,10 @@ def reject(status, code):
     return JSONResponse({"error": code}, status_code=status, headers={"Cache-Control": "no-store"})
 
 
-def create_app(workspace, *, offline=False, fake_provider_factory=None, provider_env_file=None):
-    runtime = Runtime(workspace, offline, fake_provider_factory, provider_env_file)
+def create_app(workspace, *, offline=False, fake_provider_factory=None, provider_env_file=None,
+               fake_subagent_factory=None):
+    runtime = Runtime(workspace, offline, fake_provider_factory, provider_env_file,
+                      fake_subagent_factory=fake_subagent_factory)
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False)
 
     @app.middleware("http")
@@ -102,6 +104,7 @@ def create_app(workspace, *, offline=False, fake_provider_factory=None, provider
                 "single_turn": True, "tool_policy": "read_only",
                 "event_delivery": "with_result", "session_resume": False,
                 "approval_queue": True, "approval_resume": True, "audit": True,
+                "subagents": True,
             },
         }
 
@@ -164,6 +167,11 @@ def create_app(workspace, *, offline=False, fake_provider_factory=None, provider
         audits = runtime.list_audits(session_id, limit=limit)
         return {"session_id": session_id, "audits": audits, "events": audits}
 
+    @app.get("/api/sessions/{session_id}/subagents")
+    def session_subagents(session_id: str):
+        # Session-scoped read model: another session never sees these rows.
+        return {"session_id": session_id, "subagents": runtime.subagent_rows(session_id)}
+
     @app.get("/api/sessions/{session_id}/{resource}")
     def session_resource(session_id: str, resource: str):
         capabilities = {
@@ -172,6 +180,25 @@ def create_app(workspace, *, offline=False, fake_provider_factory=None, provider
         }
         status, result = runtime.unavailable(capabilities.get(resource, "sessions"))
         return JSONResponse(result, status_code=status)
+
+    @app.get("/api/subagents")
+    def subagents(session_id: str | None = None):
+        return {"subagents": runtime.subagent_rows(session_id)}
+
+    @app.get("/api/subagents/{run_id}")
+    def subagent(run_id: str):
+        row = runtime.subagent_row(run_id)
+        if row is None:
+            return reject(404, "not_found")
+        return {"subagent": row}
+
+    @app.get("/api/runs/{run_id}/subagents")
+    def run_subagents(run_id: str):
+        try:
+            run = runtime.find_run(run_id)
+        except RunNotFound:
+            return reject(404, "not_found")
+        return {"run_id": run_id, "subagents": runtime.subagent_rows(run.session_id, parent_run_id=run.id)}
 
     @app.get("/api/approvals")
     def approvals(session_id: str | None = None, pending: str | None = None):

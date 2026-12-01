@@ -34,7 +34,6 @@ const descriptions = {
   tasks: 'Web 不提供操作队列或服务端会话状态；请在聊天页查看本轮事件。',
   sessions: 'Web 详情使用浏览器本地历史；服务端未提供恢复、检查点或回滚能力。',
   checkpoints: 'Web 不提供检查点或回滚操作。',
-  subagents: 'Web 不提供子代理任务或结果查询。',
   context: 'Web 不提供模型上下文查看或轮次恢复；每次请求只发送当前问题。',
 };
 
@@ -573,9 +572,80 @@ function initSettings(provider) {
     save: service.saveProviderSettings, report });
   void editor.load().catch((error) => report(`无法加载 Provider 设置：${error.message}`));
 }
+const subagentStatusLabels = {
+  running: '运行中', success: '成功', failed: '失败', cancelled: '已取消', unknown: '未知',
+};
 
-const SELECTABLE = new Set(['read_file', 'list_files', 'write_file']);
+async function initSubagents() {
+  heading.textContent = '子代理';
+  intro.textContent = '来自当前 Web 进程的只读子代理运行；刷新可重新查询，服务重启后清空。';
+  const scopeFilter = $('subagent-scope');
+  const list = $('subagent-list');
+  const detail = $('subagent-detail');
+  const results = $('subagent-results');
+  let runs = [];
+  let selectedId = null;
+  const visible = () => runs.filter((row) => scopeFilter.value !== 'current' || row.session_id === currentSessionId);
+  const renderDetail = (row) => {
+    if (!row) {
+      detail.replaceChildren(el('p', { class: 'empty' }, '选择一条子代理运行查看详情。'));
+      return;
+    }
+    detail.replaceChildren(
+      el('div', { class: 'row-head' }, el('strong', {}, row.prompt || row.id),
+        el('span', { class: `badge ${row.status}` }, subagentStatusLabels[row.status] ?? row.status)),
+      kv([
+        ['运行 ID', row.id], ['会话', row.session_id], ['父运行', row.parent_run_id ?? '—'],
+        ['父调用', row.parent_call_id ?? '—'], ['深度', row.depth ?? '—'],
+        ['允许工具', (row.allowed_tools ?? []).join('、') || '无'],
+        ['用量', `${row.tokens} tokens · ${row.steps} 步`], ['创建时间', stamp(row.created_at)],
+      ]),
+      el('p', {}, row.summary || '（无结果摘要）'),
+      el('details', {}, el('summary', {}, '工具执行状态'), code(row.tools ?? [])),
+    );
+  };
+  const render = () => {
+    const rows = visible();
+    // 列表、结果与详情共用同一份 visible() 行：切换会话范围、点击或刷新后，
+    // 其他会话的运行不能继续留在详情区。
+    if (!rows.some((row) => row.id === selectedId)) selectedId = rows[0]?.id ?? null;
+    $('subagent-count').textContent = `${rows.length} 条`;
+    list.replaceChildren(...(rows.length ? rows.map((row) => {
+      const open = el('button', { type: 'button', class: 'button', 'data-open-subagent': row.id }, '查看结果');
+      open.onclick = () => { selectedId = row.id; render(); };
+      return el('article', {
+        class: 'item stack', 'data-subagent-run-id': row.id, 'data-status': row.status,
+        'data-session-id': row.session_id,
+      }, el('div', { class: 'row-head' },
+          el('strong', {}, row.prompt || row.id),
+          el('span', { class: `badge ${row.status}` }, subagentStatusLabels[row.status] ?? row.status)),
+        el('p', { class: 'meta' }, `会话 ${row.session_id} · 父运行 ${row.parent_run_id ?? '—'} · ${stamp(row.created_at)}`),
+        el('p', { class: 'meta' }, `只读工具：${(row.allowed_tools ?? []).join('、') || '无'}`),
+        el('div', { class: 'actions' }, open));
+    }) : [el('p', { class: 'empty' }, '还没有子代理运行；在工具页启用 delegate_task 后由聊天发起委派。')]));
+    results.replaceChildren(...(rows.length ? rows.map((row) => el('article', {
+      class: 'item stack', 'data-subagent-result': row.id,
+    }, el('div', { class: 'row-head' }, el('strong', {}, subagentStatusLabels[row.status] ?? row.status),
+        el('span', { class: `badge ${row.status}` }, `${row.steps} 步`)),
+      el('p', {}, row.summary || '（无结果摘要）'),
+      el('p', { class: 'meta' }, `${row.tokens} tokens · ${row.allowed_tools?.length ?? 0} 个只读工具`)))
+      : [el('p', { class: 'empty' }, '没有结果摘要。')]));
+    renderDetail(rows.find((row) => row.id === selectedId) ?? null);
+    announced(`共 ${rows.length} 条子代理运行。`);
+  };
+  scopeFilter.onchange = render;
+  const refresh = async () => {
+    runs = await service.listSubagents();
+    render();
+  };
+  await refresh();
+}
+
+
+
+const SELECTABLE = new Set(['read_file', 'list_files', 'write_file', 'delegate_task']);
 const APPROVAL_TOOL = new Set(['write_file']);
+const DELEGATION_TOOL = new Set(['delegate_task']);
 const defaultToolSelection = () => ['read_file', 'list_files'];
 
 function initTools(tools) {
@@ -590,22 +660,23 @@ function initTools(tools) {
     const term = input.value.trim().toLowerCase();
     const rows = sortedTools.filter(({ schema: { function: { name, description } } }) =>
       `${name} ${description ?? ''}`.toLowerCase().includes(term))
-       .map(({ schema: { function: { name, description, parameters } }, enabled, selectable }) => {
+       .map(({ schema: { function: { name, description, parameters } }, selectable }) => {
          const checked = selectedTools().includes(name);
+         const label = (on) => APPROVAL_TOOL.has(name)
+           ? (on ? '已启用 · 需审批' : '未启用 · 需审批')
+           : DELEGATION_TOOL.has(name) ? (on ? '已启用 · 委派' : '未启用 · 委派')
+             : (on ? '已启用 · 只读' : '未启用');
          const toggle = el('label', { class: 'tool-toggle' },
            el('input', { type: 'checkbox', checked, disabled: !selectable, 'aria-label': `${name} 工具开关` }));
           const status = el('span', { class: 'badge' },
-            selectable && enabled && checked ? (APPROVAL_TOOL.has(name) ? '已启用 · 需审批' : '已启用 · 只读')
-              : selectable ? (APPROVAL_TOOL.has(name) ? '未启用 · 需审批' : '未启用') : '受限 · 不可用');
+            selectable ? label(checked) : '受限 · 不可用');
           toggle.querySelector('input').onchange = (event) => {
            const current = new Set(selectedTools());
            if (event.target.checked) current.add(name); else current.delete(name);
            if (!current.size) defaultToolSelection().forEach((item) => current.add(item));
            writeToolPrefs([...current].filter((item) => tools.some(({ schema }) => schema.function.name === item &&
              schema.function.name && SELECTABLE.has(item))));
-            status.textContent = event.target.checked
-              ? (APPROVAL_TOOL.has(name) ? '已启用 · 需审批' : '已启用 · 只读')
-              : (APPROVAL_TOOL.has(name) ? '未启用 · 需审批' : '未启用');
+            status.textContent = label(event.target.checked);
          };
          return [name, description ?? '—',
             el('span', {}, toggle, status),
@@ -652,6 +723,7 @@ async function start() {
       else if (route === 'sessions') initSessionPage();
       else if (route === 'approvals') await initApprovals();
       else if (route === 'audit') await initAudit();
+      else if (route === 'subagents') await initSubagents();
       else if (route === 'tools') initTools(await service.listTools());
       else if (route === 'settings') initSettings(provider);
     }

@@ -27,6 +27,9 @@ const query = (values) => {
   return text ? `?${text}` : '';
 };
 
+const subagentRow = (row) => typeof row?.id === 'string' && typeof row?.session_id === 'string' &&
+  typeof row?.status === 'string' && Array.isArray(row.allowed_tools);
+
 export function createWebService(fetcher = globalThis.fetch.bind(globalThis)) {
   async function request(path, { prompt, tools, method, body } = {}) {
     const options = { mode: 'same-origin', redirect: 'error', cache: 'no-store' };
@@ -62,7 +65,8 @@ export function createWebService(fetcher = globalThis.fetch.bind(globalThis)) {
       const { data } = await request('/api/runtime');
       const caps = data.capabilities;
       if (!['offline', 'configured'].includes(data.provider_mode) || caps?.single_turn !== true ||
-          caps.tool_policy !== 'read_only' || caps.event_delivery !== 'with_result' || caps.session_resume !== false) {
+          caps.tool_policy !== 'read_only' || caps.event_delivery !== 'with_result' ||
+          caps.session_resume !== false || caps.subagents !== true) {
         throw new Error('此页面不支持 Web 服务返回的运行能力。');
       }
       return data.provider_mode;
@@ -145,6 +149,16 @@ export function createWebService(fetcher = globalThis.fetch.bind(globalThis)) {
       const { data } = await request(`/api/runs/${encodeURIComponent(runId)}`);
       if (typeof data?.run?.run_id !== 'string') throw invalid();
       return data;
+    },
+    async listSubagents({ session_id = undefined, parent_run_id = undefined } = {}) {
+      const { data } = await request(`/api/subagents${query({ session_id, parent_run_id })}`);
+      if (!Array.isArray(data?.subagents) || !data.subagents.every(subagentRow)) throw invalid();
+      return data.subagents;
+    },
+    async getSubagent(runId) {
+      const { data } = await request(`/api/subagents/${encodeURIComponent(runId)}`);
+      if (!subagentRow(data?.subagent)) throw invalid();
+      return data.subagent;
     },
   };
 }

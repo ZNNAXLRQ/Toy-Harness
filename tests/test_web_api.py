@@ -14,10 +14,12 @@ from app.tools.builtin import BuiltinTools
 from app.tools.registry import create_builtin_registry
 from app.web import runtime
 from app.web.api import create_app
+from app.web.subagents import DELEGATE_SCHEMA, DELEGATE_TOOL
 
 
-def client_for(workspace, factory=None, *, offline=True):
-    return TestClient(create_app(workspace, offline=offline, fake_provider_factory=factory),
+def client_for(workspace, factory=None, *, offline=True, subagent_factory=None):
+    return TestClient(create_app(workspace, offline=offline, fake_provider_factory=factory,
+                                 fake_subagent_factory=subagent_factory),
                       base_url="http://127.0.0.1:8080")
 
 
@@ -38,13 +40,17 @@ def test_static_runtime_and_registry_directory(tmp_path):
             "provider_mode": "offline",
             "capabilities": {"single_turn": True, "tool_policy": "read_only",
                              "event_delivery": "with_result", "session_resume": False,
-                             "approval_queue": True, "approval_resume": True, "audit": True},
+                             "approval_queue": True, "approval_resume": True, "audit": True,
+                             "subagents": True},
         }
         tools = client.get("/api/tools").json()["tools"]
-        assert [item["schema"] for item in tools] == create_builtin_registry(tmp_path).schemas
+        base_schemas = create_builtin_registry(tmp_path).schemas
+        assert [item["schema"] for item in tools] == base_schemas + [DELEGATE_SCHEMA]
         assert {item["schema"]["function"]["name"] for item in tools if item["enabled"]} == {
             "read_file", "list_files",
         }
+        assert next(item for item in tools
+                    if item["schema"]["function"]["name"] == DELEGATE_TOOL)["selectable"] is True
 
 
 @pytest.mark.parametrize("path", [
@@ -747,3 +753,302 @@ def test_approval_queue_redacts_write_body_but_still_executes_it(tmp_path, monke
                               json={"approval_id": approval["id"]})
         assert resumed.status_code == 200 and resumed.json()["result"]["success"] is True
         assert (tmp_path / "secret.txt").read_text(encoding="utf-8") == secret
+
+
+# --- subagent delegation ------------------------------------------------
+
+def delegate_call(prompt="review the workspace", tools=None, call_id="delegate-1"):
+    arguments = {"prompt": prompt}
+    if tools is not None:
+        arguments["tools"] = tools
+    return tool_call(DELEGATE_TOOL, arguments, call_id)
+
+
+def delegation_provider(*, final="parent summary", prompt="review the workspace",
+                        tools=None, call_id="delegate-1"):
+    return FakeProvider([
+        ModelResponse(tool_calls=[delegate_call(prompt, tools, call_id)], finish_reason="tool_calls"),
+        ModelResponse(content=final),
+    ])
+
+
+def test_subagent_delegation_uses_enabled_read_only_tools_and_is_queryable(tmp_path):
+    (tmp_path / "notes.txt").write_text("notes say hi", encoding="utf-8")
+    parent = delegation_provider(final="parent summary from subagent")
+    subagents = []
+
+    def subagent_factory():
+        provider = FakeProvider([
+            ModelResponse(tool_calls=[tool_call("read_file", {"file_path": "notes.txt"}, "sub-read")],
+                          finish_reason="tool_calls", tokens=5),
+            ModelResponse(content="notes say hi", tokens=7),
+        ])
+        subagents.append(provider)
+        return provider
+
+    with client_for(tmp_path, lambda: parent, subagent_factory=subagent_factory) as client:
+        response = client.post("/api/runs", json={
+            "prompt": "delegate the review", "session_id": "delegate-session",
+            "tools": ["read_file", "list_files", DELEGATE_TOOL],
+        })
+        body = response.json()
+        assert response.status_code == 200
+        assert body["result"]["success"] is True
+        assert body["result"]["response"] == "parent summary from subagent"
+
+        finished = [event for event in body["events"] if event["kind"] == "subagent_finished"]
+        assert len(finished) == 1
+        event = finished[0]
+        assert event["run_id"] == body["result"]["run_id"]
+        assert event["status"] == "success" and event["summary"] == "notes say hi"
+        assert event["tokens"] == 12 and event["steps"] == 2
+        assert event["subagent_run_id"] == body["subagents"][0]["id"]
+
+        row = body["subagents"][0]
+        assert row["session_id"] == "delegate-session"
+        assert row["parent_run_id"] == body["result"]["run_id"]
+        assert row["parent_call_id"] == "delegate-1"
+        assert row["prompt"] == "review the workspace"
+        assert row["status"] == "success" and row["depth"] == 1
+        assert row["allowed_tools"] == ["read_file", "list_files"]
+        assert row["summary"] == "notes say hi" and row["tokens"] == 12 and row["steps"] == 2
+        assert row["tools"] == [{"name": "read_file", "status": "success"}]
+
+        # The subagent saw only the parent's enabled read-only tools; delegate_task
+        # itself is never exposed, so recursion is impossible.
+        assert {spec["function"]["name"] for spec in subagents[0].requests[0]["tools"]} == {
+            "read_file", "list_files",
+        }
+        assert subagents[0].requests[0]["messages"][1] == {"role": "user", "content": "review the workspace"}
+        assert DELEGATE_TOOL in {spec["function"]["name"] for spec in parent.requests[0]["tools"]}
+
+        # Same-source, process-local read models (also used after a page refresh).
+        assert client.get("/api/subagents?session_id=delegate-session").json()["subagents"] == body["subagents"]
+        assert client.get("/api/sessions/delegate-session/subagents").json()["subagents"] == body["subagents"]
+        assert client.get(f"/api/runs/{body['result']['run_id']}/subagents").json()["subagents"] == body["subagents"]
+        assert client.get(f"/api/subagents/{row['id']}").json()["subagent"] == row
+        snapshot = client.get(f"/api/runs/{body['result']['run_id']}").json()
+        assert snapshot["subagents"] == body["subagents"]
+
+
+def test_subagent_rejects_tools_outside_the_enabled_read_only_scope(tmp_path, monkeypatch):
+    executions = tracked_writes(monkeypatch)
+    parent = delegation_provider(tools=["write_file"])
+    with client_for(tmp_path, lambda: parent,
+                    subagent_factory=lambda: pytest.fail("Forbidden tools reached the subagent")) as client:
+        response = client.post("/api/runs", json={
+            "prompt": "delegate a write", "session_id": "forbidden-session",
+            "tools": ["read_file", "write_file", DELEGATE_TOOL],
+        })
+        body = response.json()
+        assert response.status_code == 403
+        assert body["result"]["success"] is False and body["result"]["error"] == "tool_denied"
+        assert body["subagents"] == []
+        assert client.get("/api/subagents").json()["subagents"] == []
+        assert not (tmp_path / "created.txt").exists() and executions == []
+
+        missing = delegation_provider(tools=["list_files"], call_id="delegate-2")
+        with client_for(tmp_path, lambda: missing,
+                        subagent_factory=lambda: pytest.fail("Unenabled tools reached the subagent")) as second:
+            response = second.post("/api/runs", json={
+                "prompt": "delegate list", "session_id": "missing-session",
+                "tools": ["read_file", DELEGATE_TOOL],
+            })
+            assert response.status_code == 403
+            assert response.json()["result"]["error"] == "tool_denied"
+            assert second.get("/api/subagents").json()["subagents"] == []
+            assert len(missing.requests) == 1
+    assert len(parent.requests) == 1
+
+
+def test_subagent_workspace_escape_and_recursion_are_contained(tmp_path):
+    outside = tmp_path.parent / f"outside-{tmp_path.name}.txt"
+    outside.write_text("outside secret", encoding="utf-8")
+
+    def escape_factory():
+        return FakeProvider([
+            ModelResponse(tool_calls=[tool_call("read_file", {"file_path": str(outside)}, "escape")],
+                          finish_reason="tool_calls"),
+            ModelResponse(content="escape contained", tokens=2),
+        ])
+
+    with client_for(tmp_path, lambda: delegation_provider(final="escape handled", call_id="delegate-escape"),
+                    subagent_factory=escape_factory) as client:
+        body = client.post("/api/runs", json={
+            "prompt": "delegate an escape", "session_id": "escape-subagent",
+            "tools": ["read_file", DELEGATE_TOOL],
+        }).json()
+        assert body["result"]["success"] is True and body["result"]["response"] == "escape handled"
+        row = body["subagents"][0]
+        assert row["status"] == "success" and row["summary"] == "escape contained"
+        assert row["tools"] == [{"name": "read_file", "status": "error"}]
+        assert "outside secret" not in json.dumps(body)
+
+    nested = []
+
+    def recursive_factory():
+        provider = FakeProvider([
+            ModelResponse(tool_calls=[tool_call(DELEGATE_TOOL, {"prompt": "nested task"}, "nested")],
+                          finish_reason="tool_calls"),
+            ModelResponse(content="must not be requested"),
+        ])
+        nested.append(provider)
+        return provider
+
+    with client_for(tmp_path, lambda: delegation_provider(final="recursion handled", call_id="delegate-recursion"),
+                    subagent_factory=recursive_factory) as client:
+        body = client.post("/api/runs", json={
+            "prompt": "delegate a recursion", "session_id": "recursive-subagent",
+            "tools": ["read_file", DELEGATE_TOOL],
+        }).json()
+        assert body["result"]["success"] is True and body["result"]["response"] == "recursion handled"
+        rows = client.get("/api/subagents?session_id=recursive-subagent").json()["subagents"]
+        assert len(rows) == 1
+        assert rows[0]["status"] == "failed" and rows[0]["summary"] == "subagent tool denied"
+        assert rows[0]["tools"] == [{"name": DELEGATE_TOOL, "status": "denied"}]
+        assert len(nested[0].requests) == 1
+
+
+def test_subagent_budget_failure_is_reported_without_failing_the_parent(tmp_path):
+    def over_budget_factory():
+        return FakeProvider([ModelResponse(content="too expensive", tokens=50_000)])
+
+    with client_for(tmp_path, lambda: delegation_provider(final="budget handled", call_id="delegate-budget"),
+                    subagent_factory=over_budget_factory) as client:
+        body = client.post("/api/runs", json={
+            "prompt": "delegate a big task", "session_id": "budget-subagent",
+            "tools": ["read_file", DELEGATE_TOOL],
+        }).json()
+        assert body["result"]["success"] is True and body["result"]["response"] == "budget handled"
+        rows = body["subagents"]
+        assert len(rows) == 1 and rows[0]["status"] == "failed"
+        assert rows[0]["summary"] == "subagent token budget exceeded"
+        assert rows[0]["tokens"] == 50_000 and rows[0]["steps"] == 1
+        finished = [event for event in body["events"] if event["kind"] == "subagent_finished"]
+        assert finished[0]["status"] == "failed"
+        assert finished[0]["summary"] == "subagent token budget exceeded"
+
+    # 预算恰好耗尽（4000/4000）且响应仍待派发工具：不能再派发工具，也不能
+    # 再请求下一次模型；子代理以预算耗尽失败，父轮照常完成。
+    exact_tool_requests = []
+
+    def exact_budget_tool_factory():
+        provider = FakeProvider([
+            ModelResponse(tool_calls=[tool_call("list_files", {"directory": "."}, "budget-list")],
+                          finish_reason="tool_calls", tokens=4000),
+            ModelResponse(content="must not be requested", tokens=1),
+        ])
+        exact_tool_requests.append(provider)
+        return provider
+
+    with client_for(tmp_path, lambda: delegation_provider(final="exact budget handled", call_id="delegate-exact"),
+                    subagent_factory=exact_budget_tool_factory) as client:
+        body = client.post("/api/runs", json={
+            "prompt": "delegate an exactly exhausted task", "session_id": "exact-budget-subagent",
+            "tools": ["read_file", "list_files", DELEGATE_TOOL],
+        }).json()
+        assert body["result"]["success"] is True
+        assert body["result"]["response"] == "exact budget handled"
+        rows = body["subagents"]
+        assert len(rows) == 1 and rows[0]["status"] == "failed"
+        assert rows[0]["summary"] == "subagent token budget exceeded"
+        assert rows[0]["tokens"] == 4000 and rows[0]["steps"] == 1
+        assert rows[0]["tools"] == []
+        assert len(exact_tool_requests[0].requests) == 1
+        finished = [event for event in body["events"] if event["kind"] == "subagent_finished"]
+        assert finished[0]["status"] == "failed" and finished[0]["tokens"] == 4000
+
+    # 预算恰好耗尽但已经拿到最终答复：成功结束，无需（也不允许）再多请求一次。
+    def exact_budget_answer_factory():
+        return FakeProvider([ModelResponse(content="exactly at budget", tokens=4000)])
+
+    with client_for(tmp_path, lambda: delegation_provider(final="exact answer handled", call_id="delegate-answer"),
+                    subagent_factory=exact_budget_answer_factory) as client:
+        body = client.post("/api/runs", json={
+            "prompt": "delegate an exactly answered task", "session_id": "exact-answer-subagent",
+            "tools": ["read_file", "list_files", DELEGATE_TOOL],
+        }).json()
+        assert body["result"]["success"] is True and body["result"]["response"] == "exact answer handled"
+        rows = body["subagents"]
+        assert len(rows) == 1 and rows[0]["status"] == "success"
+        assert rows[0]["summary"] == "exactly at budget"
+        assert rows[0]["tokens"] == 4000 and rows[0]["steps"] == 1
+
+
+def test_subagent_execution_failure_is_recorded_without_failing_the_parent(tmp_path):
+    class FailingProvider:
+        def complete(self, messages, tools):
+            raise RuntimeError("subagent provider failure")
+
+    with client_for(tmp_path, lambda: delegation_provider(final="failure handled", call_id="delegate-failure"),
+                    subagent_factory=FailingProvider) as client:
+        body = client.post("/api/runs", json={
+            "prompt": "delegate a failing task", "session_id": "failing-subagent",
+            "tools": ["read_file", DELEGATE_TOOL],
+        }).json()
+        assert body["result"]["success"] is True and body["result"]["response"] == "failure handled"
+        rows = body["subagents"]
+        assert len(rows) == 1 and rows[0]["status"] == "failed"
+        assert "RuntimeError" in rows[0]["summary"] and "subagent provider failure" in rows[0]["summary"]
+        finished = [event for event in body["events"] if event["kind"] == "subagent_finished"]
+        assert finished[0]["status"] == "failed"
+        assert "subagent provider failure" in finished[0]["summary"]
+
+
+def test_subagent_stream_emits_started_finished_and_parent_summary(tmp_path):
+    with client_for(tmp_path, lambda: delegation_provider(final="stream parent summary", call_id="delegate-stream"),
+                    subagent_factory=lambda: FakeProvider([
+                        ModelResponse(content="streamed subagent summary", tokens=3),
+                    ])) as client:
+        response = client.post("/api/runs/stream", json={
+            "prompt": "delegate over SSE", "session_id": "stream-subagents",
+            "tools": ["read_file", DELEGATE_TOOL],
+        })
+        assert response.status_code == 200
+        frames = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")]
+        events = [frame["event"] for frame in frames if frame["type"] == "event"]
+        kinds = [event["kind"] for event in events]
+        assert kinds.index("subagent_started") < kinds.index("subagent_finished") < kinds.index("agent_end")
+        finished = next(event for event in events if event["kind"] == "subagent_finished")
+        assert finished["status"] == "success" and finished["summary"] == "streamed subagent summary"
+        assert finished["tokens"] == 3
+        assert {event["run_id"] for event in events} == {frames[-1]["result"]["run_id"]}
+        result = frames[-1]
+        assert result["type"] == "result" and result["result"]["success"] is True
+        assert result["result"]["response"] == "stream parent summary"
+        assert result["subagents"][0]["id"] == finished["subagent_run_id"]
+        assert result["subagents"][0]["summary"] == "streamed subagent summary"
+        assert "streamed subagent summary" in json.dumps(result["events"])
+
+
+def test_subagent_runs_are_session_scoped_and_process_local(tmp_path):
+    parent_factory = lambda: delegation_provider(final="done")
+    subagent_factory = lambda: FakeProvider([ModelResponse(content="subagent done")])
+    app = create_app(tmp_path, offline=True, fake_provider_factory=parent_factory,
+                     fake_subagent_factory=subagent_factory)
+    with TestClient(app, base_url="http://127.0.0.1:8080") as first:
+        one = first.post("/api/runs", json={
+            "prompt": "delegate one", "session_id": "session-a",
+            "tools": ["read_file", DELEGATE_TOOL],
+        }).json()
+        two = first.post("/api/runs", json={
+            "prompt": "delegate two", "session_id": "session-b",
+            "tools": ["read_file", DELEGATE_TOOL],
+        }).json()
+        one_id, two_id = one["subagents"][0]["id"], two["subagents"][0]["id"]
+        assert [row["id"] for row in first.get("/api/sessions/session-a/subagents").json()["subagents"]] == [one_id]
+        assert [row["id"] for row in first.get("/api/sessions/session-b/subagents").json()["subagents"]] == [two_id]
+        assert first.get("/api/sessions/session-other/subagents").json()["subagents"] == []
+        assert {row["id"] for row in first.get("/api/subagents").json()["subagents"]} == {one_id, two_id}
+
+    # A new TestClient simulates a browser refresh: rows stay queryable in-process.
+    with TestClient(app, base_url="http://127.0.0.1:8080") as refreshed:
+        assert {row["id"] for row in refreshed.get("/api/subagents").json()["subagents"]} == {one_id, two_id}
+        assert refreshed.get(f"/api/subagents/{one_id}").json()["subagent"]["session_id"] == "session-a"
+
+    # A new app is a new process state: no persistence and no cross-process recovery.
+    with TestClient(create_app(tmp_path, offline=True, fake_provider_factory=parent_factory,
+                               fake_subagent_factory=subagent_factory),
+                    base_url="http://127.0.0.1:8080") as restarted:
+        assert restarted.get("/api/subagents").json()["subagents"] == []
+        assert restarted.get(f"/api/subagents/{one_id}").status_code == 404
