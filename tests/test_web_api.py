@@ -1,7 +1,8 @@
 import json
+import time
 from concurrent.futures import ThreadPoolExecutor
 from functools import wraps
-from threading import Event
+from threading import Barrier, Event, Lock
 
 import httpx
 import pytest
@@ -27,6 +28,18 @@ def tool_call(name, arguments, call_id="call-1"):
     return ToolCall(call_id, name, json.dumps(arguments))
 
 
+def wait_until(predicate, *, timeout=10.0, message="condition"):
+    """Poll a process-local Web state until it converges (tests only)."""
+
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        value = predicate()
+        if value:
+            return value
+        time.sleep(0.01)
+    raise AssertionError(f"timed out waiting for {message}")
+
+
 def test_static_runtime_and_registry_directory(tmp_path):
     with client_for(tmp_path) as client:
         response = client.get("/")
@@ -41,7 +54,8 @@ def test_static_runtime_and_registry_directory(tmp_path):
             "capabilities": {"single_turn": True, "tool_policy": "read_only",
                              "event_delivery": "with_result", "session_resume": False,
                              "approval_queue": True, "approval_resume": True, "audit": True,
-                             "subagents": True},
+                             "subagents": True, "subagent_write": True,
+                             "subagent_background": True},
         }
         tools = client.get("/api/tools").json()["tools"]
         base_schemas = create_builtin_registry(tmp_path).schemas
@@ -51,6 +65,10 @@ def test_static_runtime_and_registry_directory(tmp_path):
         }
         assert next(item for item in tools
                     if item["schema"]["function"]["name"] == DELEGATE_TOOL)["selectable"] is True
+        # The catalog marks which tools a background subagent may actually receive.
+        assert {item["schema"]["function"]["name"] for item in tools if item["delegatable"]} == {
+            "read_file", "list_files", "write_file",
+        }
 
 
 @pytest.mark.parametrize("path", [
@@ -772,7 +790,7 @@ def delegation_provider(*, final="parent summary", prompt="review the workspace"
     ])
 
 
-def test_subagent_delegation_uses_enabled_read_only_tools_and_is_queryable(tmp_path):
+def test_subagent_delegation_uses_enabled_tools_and_is_queryable(tmp_path):
     (tmp_path / "notes.txt").write_text("notes say hi", encoding="utf-8")
     parent = delegation_provider(final="parent summary from subagent")
     subagents = []
@@ -812,6 +830,7 @@ def test_subagent_delegation_uses_enabled_read_only_tools_and_is_queryable(tmp_p
         assert row["status"] == "success" and row["depth"] == 1
         assert row["allowed_tools"] == ["read_file", "list_files"]
         assert row["summary"] == "notes say hi" and row["tokens"] == 12 and row["steps"] == 2
+        assert row["approval_status"] is None and row["approval_id"] is None
         assert row["tools"] == [{"name": "read_file", "status": "success"}]
 
         # The subagent saw only the parent's enabled read-only tools; delegate_task
@@ -831,13 +850,13 @@ def test_subagent_delegation_uses_enabled_read_only_tools_and_is_queryable(tmp_p
         assert snapshot["subagents"] == body["subagents"]
 
 
-def test_subagent_rejects_tools_outside_the_enabled_read_only_scope(tmp_path, monkeypatch):
+def test_subagent_rejects_tools_outside_the_parent_enabled_scope(tmp_path, monkeypatch):
     executions = tracked_writes(monkeypatch)
-    parent = delegation_provider(tools=["write_file"])
+    parent = delegation_provider(tools=["execute_command"])
     with client_for(tmp_path, lambda: parent,
                     subagent_factory=lambda: pytest.fail("Forbidden tools reached the subagent")) as client:
         response = client.post("/api/runs", json={
-            "prompt": "delegate a write", "session_id": "forbidden-session",
+            "prompt": "delegate a command", "session_id": "forbidden-session",
             "tools": ["read_file", "write_file", DELEGATE_TOOL],
         })
         body = response.json()
@@ -847,17 +866,17 @@ def test_subagent_rejects_tools_outside_the_enabled_read_only_scope(tmp_path, mo
         assert client.get("/api/subagents").json()["subagents"] == []
         assert not (tmp_path / "created.txt").exists() and executions == []
 
-        missing = delegation_provider(tools=["list_files"], call_id="delegate-2")
-        with client_for(tmp_path, lambda: missing,
-                        subagent_factory=lambda: pytest.fail("Unenabled tools reached the subagent")) as second:
-            response = second.post("/api/runs", json={
-                "prompt": "delegate list", "session_id": "missing-session",
-                "tools": ["read_file", DELEGATE_TOOL],
-            })
-            assert response.status_code == 403
-            assert response.json()["result"]["error"] == "tool_denied"
-            assert second.get("/api/subagents").json()["subagents"] == []
-            assert len(missing.requests) == 1
+    missing = delegation_provider(tools=["write_file"], call_id="delegate-2")
+    with client_for(tmp_path, lambda: missing,
+                    subagent_factory=lambda: pytest.fail("Unenabled tools reached the subagent")) as second:
+        response = second.post("/api/runs", json={
+            "prompt": "delegate a write", "session_id": "missing-session",
+            "tools": ["read_file", DELEGATE_TOOL],
+        })
+        assert response.status_code == 403
+        assert response.json()["result"]["error"] == "tool_denied"
+        assert second.get("/api/subagents").json()["subagents"] == []
+        assert len(missing.requests) == 1
     assert len(parent.requests) == 1
 
 
@@ -880,8 +899,8 @@ def test_subagent_workspace_escape_and_recursion_are_contained(tmp_path):
         }).json()
         assert body["result"]["success"] is True and body["result"]["response"] == "escape handled"
         row = body["subagents"][0]
-        assert row["status"] == "success" and row["summary"] == "escape contained"
-        assert row["tools"] == [{"name": "read_file", "status": "error"}]
+        assert row["status"] == "failed" and row["summary"] == "subagent tool denied"
+        assert row["tools"] == [{"name": "read_file", "status": "denied"}]
         assert "outside secret" not in json.dumps(body)
 
     nested = []
@@ -909,70 +928,31 @@ def test_subagent_workspace_escape_and_recursion_are_contained(tmp_path):
         assert len(nested[0].requests) == 1
 
 
-def test_subagent_budget_failure_is_reported_without_failing_the_parent(tmp_path):
-    def over_budget_factory():
-        return FakeProvider([ModelResponse(content="too expensive", tokens=50_000)])
+def test_subagent_over_4000_tokens_succeeds_and_reports_real_usage(tmp_path):
+    """The old fixed 4000-token abort is gone; usage is still counted exactly."""
 
-    with client_for(tmp_path, lambda: delegation_provider(final="budget handled", call_id="delegate-budget"),
-                    subagent_factory=over_budget_factory) as client:
-        body = client.post("/api/runs", json={
-            "prompt": "delegate a big task", "session_id": "budget-subagent",
-            "tools": ["read_file", DELEGATE_TOOL],
-        }).json()
-        assert body["result"]["success"] is True and body["result"]["response"] == "budget handled"
-        rows = body["subagents"]
-        assert len(rows) == 1 and rows[0]["status"] == "failed"
-        assert rows[0]["summary"] == "subagent token budget exceeded"
-        assert rows[0]["tokens"] == 50_000 and rows[0]["steps"] == 1
-        finished = [event for event in body["events"] if event["kind"] == "subagent_finished"]
-        assert finished[0]["status"] == "failed"
-        assert finished[0]["summary"] == "subagent token budget exceeded"
-
-    # 预算恰好耗尽（4000/4000）且响应仍待派发工具：不能再派发工具，也不能
-    # 再请求下一次模型；子代理以预算耗尽失败，父轮照常完成。
-    exact_tool_requests = []
-
-    def exact_budget_tool_factory():
-        provider = FakeProvider([
-            ModelResponse(tool_calls=[tool_call("list_files", {"directory": "."}, "budget-list")],
-                          finish_reason="tool_calls", tokens=4000),
-            ModelResponse(content="must not be requested", tokens=1),
+    def long_task_factory():
+        return FakeProvider([
+            ModelResponse(tool_calls=[tool_call("list_files", {"directory": "."}, "long-list")],
+                          finish_reason="tool_calls", tokens=4500),
+            ModelResponse(content="long task complete", tokens=5200),
         ])
-        exact_tool_requests.append(provider)
-        return provider
 
-    with client_for(tmp_path, lambda: delegation_provider(final="exact budget handled", call_id="delegate-exact"),
-                    subagent_factory=exact_budget_tool_factory) as client:
+    with client_for(tmp_path, lambda: delegation_provider(final="long task handled", call_id="delegate-long"),
+                    subagent_factory=long_task_factory) as client:
         body = client.post("/api/runs", json={
-            "prompt": "delegate an exactly exhausted task", "session_id": "exact-budget-subagent",
+            "prompt": "delegate a long task", "session_id": "long-subagent",
             "tools": ["read_file", "list_files", DELEGATE_TOOL],
         }).json()
-        assert body["result"]["success"] is True
-        assert body["result"]["response"] == "exact budget handled"
-        rows = body["subagents"]
-        assert len(rows) == 1 and rows[0]["status"] == "failed"
-        assert rows[0]["summary"] == "subagent token budget exceeded"
-        assert rows[0]["tokens"] == 4000 and rows[0]["steps"] == 1
-        assert rows[0]["tools"] == []
-        assert len(exact_tool_requests[0].requests) == 1
-        finished = [event for event in body["events"] if event["kind"] == "subagent_finished"]
-        assert finished[0]["status"] == "failed" and finished[0]["tokens"] == 4000
-
-    # 预算恰好耗尽但已经拿到最终答复：成功结束，无需（也不允许）再多请求一次。
-    def exact_budget_answer_factory():
-        return FakeProvider([ModelResponse(content="exactly at budget", tokens=4000)])
-
-    with client_for(tmp_path, lambda: delegation_provider(final="exact answer handled", call_id="delegate-answer"),
-                    subagent_factory=exact_budget_answer_factory) as client:
-        body = client.post("/api/runs", json={
-            "prompt": "delegate an exactly answered task", "session_id": "exact-answer-subagent",
-            "tools": ["read_file", "list_files", DELEGATE_TOOL],
-        }).json()
-        assert body["result"]["success"] is True and body["result"]["response"] == "exact answer handled"
+        assert body["result"]["success"] is True and body["result"]["response"] == "long task handled"
         rows = body["subagents"]
         assert len(rows) == 1 and rows[0]["status"] == "success"
-        assert rows[0]["summary"] == "exactly at budget"
-        assert rows[0]["tokens"] == 4000 and rows[0]["steps"] == 1
+        assert rows[0]["summary"] == "long task complete"
+        assert rows[0]["tokens"] == 9700 and rows[0]["steps"] == 2
+        assert rows[0]["tools"] == [{"name": "list_files", "status": "success"}]
+        finished = [event for event in body["events"] if event["kind"] == "subagent_finished"]
+        assert finished[0]["status"] == "success"
+        assert finished[0]["tokens"] == 9700 and finished[0]["steps"] == 2
 
 
 def test_subagent_execution_failure_is_recorded_without_failing_the_parent(tmp_path):
@@ -1052,3 +1032,325 @@ def test_subagent_runs_are_session_scoped_and_process_local(tmp_path):
                     base_url="http://127.0.0.1:8080") as restarted:
         assert restarted.get("/api/subagents").json()["subagents"] == []
         assert restarted.get(f"/api/subagents/{one_id}").status_code == 404
+
+
+def test_two_independent_subagents_overlap_and_the_parent_turn_continues(tmp_path):
+    """A second delegate starts while the first is still running; the parent keeps going."""
+
+    barrier = Barrier(2, timeout=10)
+    lock = Lock()
+    providers = []
+
+    class BranchProvider:
+        def __init__(self, index):
+            self.index = index
+
+        def complete(self, messages, tools):
+            # Both branches must be executing at the same time, which is only
+            # possible when the first delegate does not block the parent turn.
+            barrier.wait(timeout=10)
+            return ModelResponse(content=f"branch {self.index} done", tokens=7)
+
+    def subagent_factory():
+        with lock:
+            index = len(providers)
+            providers.append(index)
+        return BranchProvider(index)
+
+    parent = FakeProvider([
+        ModelResponse(tool_calls=[delegate_call("branch a", call_id="delegate-a")],
+                      finish_reason="tool_calls"),
+        ModelResponse(tool_calls=[delegate_call("branch b", call_id="delegate-b")],
+                      finish_reason="tool_calls"),
+        ModelResponse(content="both branches handled"),
+    ])
+    with client_for(tmp_path, lambda: parent, subagent_factory=subagent_factory) as client:
+        body = client.post("/api/runs", json={
+            "prompt": "delegate two independent branches", "session_id": "parallel-subagents",
+            "tools": ["read_file", "list_files", DELEGATE_TOOL],
+        }).json()
+        assert body["result"]["success"] is True
+        assert body["result"]["response"] == "both branches handled"
+        # The parent continued after the first delegate: two delegate calls plus the answer.
+        assert len(parent.requests) == 3
+        assert len(providers) == 2
+        rows = body["subagents"]
+        assert [row["status"] for row in rows] == ["success", "success"]
+        assert [row["tokens"] for row in rows] == [7, 7]
+        first, second = rows
+        assert first["created_at"] <= second["updated_at"]
+        assert second["created_at"] <= first["updated_at"]
+        kinds = [event["kind"] for event in body["events"]]
+        assert kinds.count("subagent_started") == 2
+        assert kinds.count("subagent_finished") == 2
+
+
+
+def test_subagent_same_target_read_and_write_are_serialized(tmp_path, monkeypatch):
+    """Server-side path claims serialize the same target even across parent/subagents."""
+
+    (tmp_path / "shared.txt").write_text("before", encoding="utf-8")
+    state = {"read_entered": Event(), "go": Event(), "write_entered": Event(),
+             "active": 0, "max": 0}
+    counter = Lock()
+    original_read = BuiltinTools.read_file
+    original_write = BuiltinTools.write_file
+
+    def enter():
+        with counter:
+            state["active"] += 1
+            state["max"] = max(state["max"], state["active"])
+
+    def leave():
+        with counter:
+            state["active"] -= 1
+
+    def tracked_read(self, file_path):
+        enter()
+        state["read_entered"].set()
+        try:
+            state["go"].wait(timeout=10)
+            return original_read(self, file_path)
+        finally:
+            leave()
+
+    def tracked_write(self, file_path, content):
+        enter()
+        state["write_entered"].set()
+        try:
+            return original_write(self, file_path, content)
+        finally:
+            leave()
+
+    monkeypatch.setattr(BuiltinTools, "read_file", tracked_read)
+    monkeypatch.setattr(BuiltinTools, "write_file", tracked_write)
+
+    scripts = [
+        [ModelResponse(tool_calls=[tool_call("read_file", {"file_path": "shared.txt"}, "shared-read")],
+                       finish_reason="tool_calls", tokens=3),
+         ModelResponse(content="shared read done", tokens=2)],
+        [ModelResponse(tool_calls=[tool_call("write_file",
+                                             {"file_path": "shared.txt", "content": "after"}, "shared-write")],
+                       finish_reason="tool_calls", tokens=4),
+         ModelResponse(content="shared write done", tokens=2)],
+    ]
+    provider_lock = Lock()
+    created = []
+
+    def subagent_factory():
+        with provider_lock:
+            index = len(created)
+            created.append(index)
+            script = scripts[index]
+        return FakeProvider(script)
+
+    parent = FakeProvider([
+        ModelResponse(tool_calls=[delegate_call("read shared", call_id="delegate-read")],
+                      finish_reason="tool_calls"),
+        ModelResponse(tool_calls=[delegate_call("write shared", call_id="delegate-write")],
+                      finish_reason="tool_calls"),
+        ModelResponse(content="serialized parent answer"),
+    ])
+
+
+    app = create_app(tmp_path, offline=True, fake_provider_factory=lambda: parent,
+                     fake_subagent_factory=subagent_factory)
+    executor = ThreadPoolExecutor(max_workers=1)
+    with TestClient(app, base_url="http://127.0.0.1:8080") as control, \
+            TestClient(app, base_url="http://127.0.0.1:8080") as worker:
+        try:
+            future = executor.submit(lambda: worker.post("/api/runs", json={
+                "prompt": "serialize a shared target", "session_id": "shared-target",
+                "tools": ["read_file", "write_file", DELEGATE_TOOL],
+            }))
+            assert state["read_entered"].wait(timeout=10), "read never started"
+            pending = wait_until(
+                lambda: control.get("/api/approvals?pending=1").json()["approvals"],
+                message="subagent write approval",
+            )
+            write_approval = next(row for row in pending if row["tool_name"] == "write_file")
+            decided = control.post(f"/api/approvals/{write_approval['id']}",
+                                   json={"decision": "approved"})
+            assert decided.status_code == 200
+            time.sleep(0.2)
+            # The approved write must wait for the read holding the same path claim.
+            assert state["write_entered"].is_set() is False
+            state["go"].set()
+            response = future.result(timeout=15)
+        finally:
+            state["go"].set()
+            executor.shutdown(wait=True)
+
+        body = response.json()
+        assert response.status_code == 200 and body["result"]["success"] is True
+        rows = body["subagents"]
+        assert len(rows) == 2 and all(row["status"] == "success" for row in rows)
+        assert state["max"] == 1
+        assert (tmp_path / "shared.txt").read_text(encoding="utf-8") == "after"
+
+        # Refresh/read models only re-query process-local records: no re-dispatch.
+        before = state["max"]
+        with TestClient(app, base_url="http://127.0.0.1:8080") as refreshed:
+            assert len(refreshed.get("/api/subagents").json()["subagents"]) == 2
+            assert len(refreshed.get("/api/sessions/shared-target/subagents").json()["subagents"]) == 2
+        assert state["max"] == before
+
+
+
+def test_subagent_write_approval_dispatches_once_and_refresh_does_not_redispatch(tmp_path, monkeypatch):
+    executions = tracked_writes(monkeypatch)
+    providers = []
+
+    def subagent_factory():
+        provider = FakeProvider([
+            ModelResponse(tool_calls=[tool_call("write_file",
+                                                {"file_path": "approved.txt",
+                                                 "content": "subagent wrote this"},
+                                                "sub-write")],
+                          finish_reason="tool_calls", tokens=9),
+            ModelResponse(content="write complete", tokens=11),
+        ])
+        providers.append(provider)
+        return provider
+
+    parent = delegation_provider(final="write handled", tools=["write_file"], call_id="delegate-write")
+    app = create_app(tmp_path, offline=True, fake_provider_factory=lambda: parent,
+                     fake_subagent_factory=subagent_factory)
+    with TestClient(app, base_url="http://127.0.0.1:8080") as client:
+        body = client.post("/api/runs", json={
+            "prompt": "delegate a write", "session_id": "subagent-write",
+            "tools": ["read_file", "write_file", DELEGATE_TOOL],
+        }).json()
+        assert body["result"]["success"] is True and body["result"]["response"] == "write handled"
+        row = body["subagents"][0]
+        run_id = row["id"]
+        assert row["status"] == "waiting_approval"
+        assert row["allowed_tools"] == ["write_file"]
+        assert row["approval_status"] == "pending" and row["approval_id"]
+        assert executions == [] and not (tmp_path / "approved.txt").exists()
+
+        pending = client.get("/api/approvals?pending=1").json()["approvals"]
+        assert len(pending) == 1
+        approval = pending[0]
+        assert approval["tool_name"] == "write_file"
+        assert approval["run_id"] == run_id
+        assert approval["resume_required"] is False
+        assert approval["arguments"]["file_path"] == "approved.txt"
+        assert approval["arguments"]["content"] == "[REDACTED]"
+
+        decided = client.post(f"/api/approvals/{approval['id']}", json={"decision": "approved"})
+        assert decided.status_code == 200 and decided.json()["approval"]["status"] == "approved"
+        finished = wait_until(
+            lambda: (lambda row: row if row["status"] == "success" else None)(
+                client.get(f"/api/subagents/{run_id}").json()["subagent"]),
+            message="approved subagent write",
+        )
+        assert finished["summary"] == "write complete"
+        assert finished["tokens"] == 20 and finished["steps"] == 2
+        assert finished["approval_status"] == "approved"
+        assert executions == [("approved.txt", "subagent wrote this")]
+        assert (tmp_path / "approved.txt").read_text(encoding="utf-8") == "subagent wrote this"
+
+        # A second decision is a conflict; the approved call is never dispatched again.
+        again = client.post(f"/api/approvals/{approval['id']}", json={"decision": "approved"})
+        assert again.status_code == 409
+        for _ in range(3):
+            client.get("/api/subagents")
+            client.get("/api/subagents?session_id=subagent-write")
+            client.get("/api/sessions/subagent-write/subagents")
+            client.get(f"/api/subagents/{run_id}")
+        assert executions == [("approved.txt", "subagent wrote this")]
+        assert len(providers) == 1
+
+    with TestClient(app, base_url="http://127.0.0.1:8080") as refreshed:
+        rows = refreshed.get("/api/subagents").json()["subagents"]
+        assert len(rows) == 1 and rows[0]["id"] == run_id and rows[0]["status"] == "success"
+        assert executions == [("approved.txt", "subagent wrote this")]
+        assert len(providers) == 1
+
+
+
+def test_denied_subagent_write_is_not_dispatched(tmp_path, monkeypatch):
+    executions = tracked_writes(monkeypatch)
+
+    def subagent_factory():
+        return FakeProvider([
+            ModelResponse(tool_calls=[tool_call("write_file",
+                                                {"file_path": "denied-subagent.txt",
+                                                 "content": "must not exist"},
+                                                "sub-write-denied")],
+                          finish_reason="tool_calls", tokens=5),
+            ModelResponse(content="must not be requested", tokens=1),
+        ])
+
+    parent = delegation_provider(final="denial handled", tools=["write_file"], call_id="delegate-denied")
+    with client_for(tmp_path, lambda: parent, subagent_factory=subagent_factory) as client:
+        body = client.post("/api/runs", json={
+            "prompt": "delegate a denied write", "session_id": "subagent-denied",
+            "tools": ["read_file", "write_file", DELEGATE_TOOL],
+        }).json()
+        row = body["subagents"][0]
+        run_id = row["id"]
+        assert row["status"] == "waiting_approval"
+        approval = client.get("/api/approvals?pending=1").json()["approvals"][0]
+        denied = client.post(f"/api/approvals/{approval['id']}", json={"decision": "denied"})
+        assert denied.status_code == 200 and denied.json()["approval"]["status"] == "denied"
+
+        finished = wait_until(
+            lambda: (lambda row: row if row["status"] == "failed" else None)(
+                client.get(f"/api/subagents/{run_id}").json()["subagent"]),
+            message="denied subagent run",
+        )
+        assert finished["summary"] == "subagent tool denied"
+        assert finished["approval_status"] == "denied"
+        assert finished["tools"] == [{"name": "write_file", "status": "denied"}]
+        assert executions == [] and not (tmp_path / "denied-subagent.txt").exists()
+        assert body["result"]["success"] is True and body["result"]["response"] == "denial handled"
+
+
+
+def test_cancelled_background_subagent_reaches_a_terminal_state(tmp_path):
+    release = Event()
+    started = Event()
+
+    class BlockingProvider:
+        def complete(self, messages, tools):
+            started.set()
+            release.wait(timeout=10)
+            return ModelResponse(content="late answer", tokens=4)
+
+    parent = FakeProvider([
+        ModelResponse(tool_calls=[delegate_call("long branch", call_id="delegate-cancel")],
+                      finish_reason="tool_calls"),
+        ModelResponse(content="cancel handled"),
+    ])
+    app = create_app(tmp_path, offline=True, fake_provider_factory=lambda: parent,
+                     fake_subagent_factory=BlockingProvider)
+    executor = ThreadPoolExecutor(max_workers=1)
+    with TestClient(app, base_url="http://127.0.0.1:8080") as control, \
+            TestClient(app, base_url="http://127.0.0.1:8080") as worker:
+        try:
+            future = executor.submit(lambda: worker.post("/api/runs", json={
+                "prompt": "delegate a cancellable branch", "session_id": "cancel-subagent",
+                "tools": ["read_file", DELEGATE_TOOL],
+            }))
+            assert started.wait(timeout=10)
+            row = wait_until(
+                lambda: (lambda rows: rows[0] if rows else None)(
+                    control.get("/api/subagents?session_id=cancel-subagent").json()["subagents"]),
+                message="running subagent row",
+            )
+            cancelled = control.post(f"/api/subagents/{row['id']}/cancel", json={})
+            assert cancelled.status_code == 200
+            assert cancelled.json()["subagent"]["id"] == row["id"]
+            release.set()
+            body = future.result(timeout=15).json()
+        finally:
+            release.set()
+            executor.shutdown(wait=True)
+
+        assert body["result"]["success"] is True and body["result"]["response"] == "cancel handled"
+        result = body["subagents"][0]
+        assert result["status"] == "cancelled"
+        assert result["tokens"] == 4
+

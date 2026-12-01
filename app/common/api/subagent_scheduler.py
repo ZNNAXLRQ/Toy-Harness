@@ -2,11 +2,12 @@
 
 三条边界，避免子代理变成「第二个不受控的主循环」：
 
-1. **工具白名单**：子代理只能拿到 ``allowed_tools``，默认只读；写操作要么禁止，
-   要么仍然走同一个 ``ApprovalService``（禁止子代理自我批准）。
+1. **工具白名单**：子代理只能拿到 ``allowed_tools``（父轮本次已启用且服务端开放的后台
+   工具）；写操作仍走同一个 ``ApprovalService``（禁止子代理自我批准），并且目标路径
+   必须能规范化到工作区内。
 2. **深度限制**：``max_depth`` 防止子代理再生成子代理形成递归炸弹。
-3. **预算独立**：子代理有自己的 token 预算，用尽即失败并回报，不能无限制消耗
-   父会话的额度。
+3. **独立运行**：并发上限、迭代上限、取消与超时保证任务可结束；用量如实统计，
+   不设固定 token 中止条件。
 
 ## 运行记录与恢复
 
@@ -32,11 +33,13 @@ class SubagentRunStatus(StrEnum):
     """``subagent_runs.status`` 的合法取值。
 
     - ``running``：已落库、执行中；
+    - ``waiting_approval``：子代理发起的敏感工具正在等待父轮审批队列的决定；
     - ``success`` / ``failed`` / ``cancelled``：终态；
     - ``unknown``：进程崩溃遗留的 ``running``，恢复时改判，**不自动重试**。
     """
 
     RUNNING = "running"
+    WAITING_APPROVAL = "waiting_approval"
     SUCCESS = "success"
     FAILED = "failed"
     CANCELLED = "cancelled"
@@ -113,9 +116,10 @@ class SubagentScheduler(Protocol):
     async def spawn(self, task: SubagentTask) -> SubagentResult:
         """执行一个子任务并等它结束；超并发/深度限制抛 ``SubagentError``。
 
-        实现需要：``LLMProvider``、只读的 ``ToolRegistry`` 视图、``ApprovalService``
+        实现需要：``LLMProvider``、受父轮授权约束的工具视图、``ApprovalService``
         （仍需人工批准敏感操作）以及 ``SubagentRunStore``（先落运行记录再执行，
-        结束后更新状态；崩溃时把它留在 unknowns 里由人工处理）。
+        结束后更新状态；崩溃时把它留在 unknowns 里由人工处理）。Web 的进程内实现
+        采用后台线程：``start`` 立即返回，``spawn`` 仅作为同步兼容入口。
         """
         ...
 

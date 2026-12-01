@@ -814,6 +814,13 @@ async function initApprovals() {
 
   const resume = async (row, decision) => {
     await service.decideApproval(row.id, decision, { session_id: row.session_id });
+    if (row.resume_required === false) {
+      // Subagent approvals are released by their background gate; there is no
+      // parent turn to resume, so re-query the process-local records instead.
+      announced(decision === 'denied' ? '已拒绝；子代理未执行该工具。' : '已批准；子代理将继续执行。');
+      await refresh();
+      return;
+    }
     const outcome = await service.resumeRun(row.run_id, row.id);
     commitOutcome(row, outcome);
     if (decision === 'denied') {
@@ -845,7 +852,7 @@ async function initApprovals() {
           catch (error) { report(error.message); approve.disabled = deny.disabled = false; }
         };
         actions.append(approve, deny);
-      } else if (row.status === 'approved') {
+      } else if (row.status === 'approved' && row.resume_required !== false) {
         const continueButton = el('button', { type: 'button', class: 'primary', 'data-action': 'resume' }, '继续执行');
         continueButton.onclick = async () => {
           continueButton.disabled = true;
@@ -993,12 +1000,18 @@ function initSettings(provider) {
   void editor.load().catch((error) => report(`无法加载 Provider 设置：${error.message}`));
 }
 const subagentStatusLabels = {
-  running: '运行中', success: '成功', failed: '失败', cancelled: '已取消', unknown: '未知',
+  running: '运行中', waiting_approval: '等待审批', success: '成功', failed: '失败',
+  cancelled: '已取消', unknown: '未知',
 };
+const subagentApprovalLabels = {
+  pending: '等待审批', approved: '已批准', denied: '已拒绝', timeout: '审批超时',
+  cancelled: '已取消',
+};
+const approvalLabel = (status) => subagentApprovalLabels[status] ?? (status || '无');
 
 async function initSubagents() {
   heading.textContent = '子代理';
-  intro.textContent = '来自当前 Web 进程的只读子代理运行；刷新可重新查询，服务重启后清空。';
+  intro.textContent = '来自当前 Web 进程的后台子代理运行；可使用父轮本次已启用且可委派的工具，写入仍需审批。刷新只重新查询记录，不会重复派发；服务重启后清空。';
   const scopeFilter = $('subagent-scope');
   const list = $('subagent-list');
   const detail = $('subagent-detail');
@@ -1017,8 +1030,10 @@ async function initSubagents() {
       kv([
         ['运行 ID', row.id], ['会话', row.session_id], ['父运行', row.parent_run_id ?? '—'],
         ['父调用', row.parent_call_id ?? '—'], ['深度', row.depth ?? '—'],
-        ['允许工具', (row.allowed_tools ?? []).join('、') || '无'],
-        ['用量', `${row.tokens} tokens · ${row.steps} 步`], ['创建时间', stamp(row.created_at)],
+        ['授权工具', (row.allowed_tools ?? []).join('、') || '无'],
+        ['审批状态', approvalLabel(row.approval_status)],
+        ['审批 ID', row.approval_id ?? '—'],
+        ['真实用量', `${row.tokens} tokens · ${row.steps} 步`], ['创建时间', stamp(row.created_at)],
       ]),
       el('p', {}, row.summary || '（无结果摘要）'),
       el('details', {}, el('summary', {}, '工具执行状态'), code(row.tools ?? [])),
@@ -1040,7 +1055,8 @@ async function initSubagents() {
           el('strong', {}, row.prompt || row.id),
           el('span', { class: `badge ${row.status}` }, subagentStatusLabels[row.status] ?? row.status)),
         el('p', { class: 'meta' }, `会话 ${row.session_id} · 父运行 ${row.parent_run_id ?? '—'} · ${stamp(row.created_at)}`),
-        el('p', { class: 'meta' }, `只读工具：${(row.allowed_tools ?? []).join('、') || '无'}`),
+        el('p', { class: 'meta' }, `授权工具：${(row.allowed_tools ?? []).join('、') || '无'} · 审批：${approvalLabel(row.approval_status)}`),
+        el('p', { class: 'meta' }, `${row.tokens} tokens · ${row.steps} 步`),
         el('div', { class: 'actions' }, open));
     }) : [el('p', { class: 'empty' }, '还没有子代理运行；在工具页启用 delegate_task 后由聊天发起委派。')]));
     results.replaceChildren(...(rows.length ? rows.map((row) => el('article', {
@@ -1048,7 +1064,7 @@ async function initSubagents() {
     }, el('div', { class: 'row-head' }, el('strong', {}, subagentStatusLabels[row.status] ?? row.status),
         el('span', { class: `badge ${row.status}` }, `${row.steps} 步`)),
       el('p', {}, row.summary || '（无结果摘要）'),
-      el('p', { class: 'meta' }, `${row.tokens} tokens · ${row.allowed_tools?.length ?? 0} 个只读工具`)))
+      el('p', { class: 'meta' }, `${row.tokens} tokens · ${(row.allowed_tools ?? []).length} 个授权工具 · 审批 ${approvalLabel(row.approval_status)}`)))
       : [el('p', { class: 'empty' }, '没有结果摘要。')]));
     renderDetail(rows.find((row) => row.id === selectedId) ?? null);
     announced(`共 ${rows.length} 条子代理运行。`);
@@ -1071,7 +1087,7 @@ const defaultToolSelection = () => ['read_file', 'list_files'];
 function initTools(tools) {
   $('tools-title').textContent = '已注册的 Web 工具';
   page.querySelector('.meta').textContent = '来自实际工具注册表；只能通过聊天由 Agent 调用 Web 允许的工具。';
-  page.querySelector('.panel-foot').textContent = '默认只读；write_file 只有显式启用、并在 Web 审批队列批准后才会执行，拒绝则不执行。';
+  page.querySelector('.panel-foot').textContent = '默认只读；write_file 只有显式启用、并在 Web 审批队列批准后才会执行，拒绝则不执行。子代理只拿到父轮本次已启用且可委派的后台工具，写入仍需审批，且不能继续委派。';
   const columns = page.querySelector('thead tr');
   columns.deleteCell(2);
   const input = $('tool-search');
@@ -1080,12 +1096,13 @@ function initTools(tools) {
     const term = input.value.trim().toLowerCase();
     const rows = sortedTools.filter(({ schema: { function: { name, description } } }) =>
       `${name} ${description ?? ''}`.toLowerCase().includes(term))
-       .map(({ schema: { function: { name, description, parameters } }, selectable }) => {
+       .map(({ schema: { function: { name, description, parameters } }, selectable, delegatable }) => {
          const checked = selectedTools().includes(name);
          const label = (on) => APPROVAL_TOOL.has(name)
-           ? (on ? '已启用 · 需审批' : '未启用 · 需审批')
-           : DELEGATION_TOOL.has(name) ? (on ? '已启用 · 委派' : '未启用 · 委派')
-             : (on ? '已启用 · 只读' : '未启用');
+           ? (on ? '已启用 · 写入（需审批 · 可委派）' : '未启用 · 写入（需审批）')
+           : DELEGATION_TOOL.has(name) ? (on ? '已启用 · 委派（仅父轮）' : '未启用 · 委派（仅父轮）')
+             : delegatable ? (on ? '已启用 · 可委派' : '未启用 · 可委派')
+               : (on ? '已启用 · 只读' : '未启用');
          const toggle = el('label', { class: 'tool-toggle' },
            el('input', { type: 'checkbox', checked, disabled: !selectable, 'aria-label': `${name} 工具开关` }));
           const status = el('span', { class: 'badge' },

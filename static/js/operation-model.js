@@ -233,9 +233,9 @@ export function projectOperations(snapshot = {}, { descending = true } = {}) {
       if (parent) current = rows.get(parent);
       else current = activeTurn;
       continue;
-    } else if (hasDemoTurns && (kind === 'subagent_started' || kind === 'subagent_finished')) {
+    } else if (hasDemoTurns && (kind === 'subagent_started' || kind === 'subagent_waiting_approval' || kind === 'subagent_finished')) {
       const run = asString(payload.run_id) ?? `run:${index}`;
-      current = activeTurn ?? ensure(event, 'subagent', payload.status ?? (kind === 'subagent_started' ? 'running' : 'success'),
+      current = activeTurn ?? ensure(event, 'subagent', payload.status ?? (kind === 'subagent_finished' ? 'success' : 'running'),
         payload.prompt ?? run, eventTime(event), run);
       eventRows.push({ event, row: current, index });
     } else if (publicEvents) {
@@ -271,8 +271,9 @@ export function projectOperations(snapshot = {}, { descending = true } = {}) {
       if (kind === 'turn_failed') { current.status = 'failed'; if (current === activeTurn) activeTurn = null; }
       if (kind === 'approval_required') current.approval_status = 'pending';
       if (kind === 'approval_decided') current.approval_status = payload.decision ?? payload.status;
-      if (kind === 'subagent_started' || kind === 'subagent_finished') current.subagent_summary = {
-        run_id: payload.run_id, status: payload.status ?? (kind === 'subagent_started' ? 'running' : 'success'),
+      if (kind === 'subagent_started' || kind === 'subagent_waiting_approval' || kind === 'subagent_finished') current.subagent_summary = {
+        run_id: payload.subagent_run_id ?? payload.run_id,
+        status: payload.status ?? (kind === 'subagent_finished' ? 'success' : 'running'),
         summary: payload.summary ?? null, tokens: payload.tokens ?? 0, steps: payload.steps ?? 0,
       };
     }

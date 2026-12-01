@@ -1,25 +1,31 @@
-"""委派策略：工具白名单、深度上限、并发上限、token/迭代预算。
+"""委派策略：工具白名单、深度上限、并发上限、取消/审批超时。
 
 策略是**纯数据 + 校验**，不含 I/O；调度器在执行前后调用它，违规一律抛
 ``SubagentError``（失败要响亮，而不是让子代理悄悄降级成「什么都能干」）。
 
-三条安全边界（沿用 ``web-backend-integration`` 的端口语义）：
+边界（Web 入口）：
 
-1. **子代理只读是硬编码的**：只有 ``READ_ONLY_TOOLS`` 里的工具能在策略里出现；
-   ``write_file`` / ``execute_command`` / ``run_python`` 不能通过配置
-   ``allowed_tools`` 打开。子代理没有审批通道，放开写工具就等于「无审批写入」。
-2. **不能自我批准**：子代理不能消费父会话的批准；敏感工具在子代理语境下一律拒绝。
-3. **深度有限**：``depth`` 从 1 开始，超过 ``max_depth`` 直接拒绝，防止递归炸开。
-   Web 入口使用 ``max_depth=1``，并且子代理的工具视图里根本没有
-   ``delegate_task``，两层都阻断递归。
+1. **工具来自父轮本轮的实际授权**：子代理只能使用「父轮本次已启用 ∩ 服务端已开放 ∩
+   适合后台执行」的工具（``DELEGATABLE_TOOLS``）。``execute_command`` / ``run_python``
+   不在 Web 的开放范围内，``delegate_task`` 也不可再委派（防止递归）。
+2. **写入仍走审批**：``write_file`` 可以委派，但子代理没有自我批准通道；它复用父轮的
+   审批队列，一次批准只派发一次，拒绝则不派发。目标路径必须能被 ``Workspace.resolve``
+   规范化到工作区内，否则直接拒绝。
+3. **深度有限**：``depth`` 从 1 开始，超过 ``max_depth`` 直接拒绝。Web 使用
+   ``max_depth=1``，并且子代理的工具视图里根本没有 ``delegate_task``，两层都阻断递归。
+4. **可结束**：没有固定 token 预算中止（正常长任务可以完成并如实统计用量），但保留
+   迭代上限、并发上限、取消与审批/汇合超时。
 """
 
 from dataclasses import dataclass
+from math import isfinite
 from typing import Sequence
 
 from app.common.exception import SubagentError
 
 READ_ONLY_TOOLS = frozenset({"read_file", "list_files"})
+WRITE_TOOLS = frozenset({"write_file"})
+DELEGATABLE_TOOLS = READ_ONLY_TOOLS | WRITE_TOOLS
 DEFAULT_ALLOWED_TOOLS = READ_ONLY_TOOLS
 
 
@@ -29,22 +35,28 @@ class DelegationPolicy:
     max_depth: int = 2
     max_concurrency: int = 2
     max_iterations: int = 8
-    token_budget: int = 8000
+    approval_timeout_seconds: float = 600.0
+    join_timeout_seconds: float = 10.0
+    claim_timeout_seconds: float = 30.0
 
     def __post_init__(self) -> None:
         if not self.allowed_tools:
             raise SubagentError("subagent allowed_tools must not be empty")
-        writable = set(self.allowed_tools) - READ_ONLY_TOOLS
-        if writable:
+        forbidden = set(self.allowed_tools) - DELEGATABLE_TOOLS
+        if forbidden:
             raise SubagentError(
-                "subagents are read-only; these tools cannot be enabled: "
-                f"{sorted(writable)}",
-                detail={"requested": sorted(self.allowed_tools), "read_only": sorted(READ_ONLY_TOOLS)},
+                f"tool(s) cannot be delegated to a subagent: {sorted(forbidden)}",
+                detail={"forbidden": sorted(forbidden), "delegatable": sorted(DELEGATABLE_TOOLS)},
             )
-        for name in ("max_depth", "max_concurrency", "max_iterations", "token_budget"):
+        for name in ("max_depth", "max_concurrency", "max_iterations"):
             value = getattr(self, name)
             if not isinstance(value, int) or isinstance(value, bool) or value < 1:
                 raise ValueError(f"{name} must be a positive integer")
+        for name in ("approval_timeout_seconds", "join_timeout_seconds", "claim_timeout_seconds"):
+            value = getattr(self, name)
+            if (not isinstance(value, (int, float)) or isinstance(value, bool)
+                    or not isfinite(float(value)) or value <= 0):
+                raise ValueError(f"{name} must be a positive finite number")
 
     def check_depth(self, depth: int) -> None:
         if depth < 1:
@@ -59,7 +71,7 @@ class DelegationPolicy:
         """把「任务请求的工具」与「策略允许的工具」与「本轮实际可用的工具」求交。
 
         任务没有显式请求工具时，取「策略允许 ∩ 本轮可用」；显式请求时才要求请求
-        的工具必须全部在策略内且在本轮可用（父轮未启用的只读工具同样不可用）。
+        的工具必须全部在策略内且在本轮可用（父轮未启用的工具同样不可用）。
         """
 
         available_set = set(available)
@@ -93,6 +105,3 @@ class DelegationPolicy:
         if not isinstance(requested, int) or isinstance(requested, bool) or requested < 1:
             raise ValueError("max_iterations must be a positive integer")
         return min(requested, self.max_iterations)
-
-    def budget_exceeded(self, tokens: int) -> bool:
-        return tokens > self.token_budget

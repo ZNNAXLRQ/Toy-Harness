@@ -31,14 +31,14 @@ uv run python -m app.web --workspace "C:\path\to\readable-workspace"
 
 在浏览器打开 `http://127.0.0.1:8080/`；服务会跳转到 `/html/index.html`。也可直接打开其他页面地址；Web 服务不可用时页面报错，不切换到其他运行模式。
 
- Web 模式已接入聊天、最近一次请求的事件摘要、工具目录、审批队列、审批审计、只读子代理和设置页的公开运行能力。每次发送只提交当前问题，模型不会收到前几轮；聊天记录只保留在当前页面内存中，刷新、离开页面或关标签页后不可恢复。审批状态、待办队列、`approval_decided` 审计以及子代理运行记录都保存在当前 Web 进程内，刷新页面可重新查询，服务重启后清空（不写 SQLite，也没有跨进程恢复）；会话详情只读取当前标签页的浏览器本地历史，检查点/回滚与上下文的旧地址会回到会话详情，不再提供永久禁用的入口。设置页仅通过同源本机 API 读写固定项目 `.env` 的管理键，不显示或写入密钥到浏览器存储；显式进程变量覆盖时保存不会覆盖进程变量。
+ Web 模式已接入聊天、最近一次请求的事件摘要、工具目录、审批队列、审批审计、后台子代理和设置页的公开运行能力。每次发送只提交当前问题，模型不会收到前几轮；聊天记录只保留在当前页面内存中，刷新、离开页面或关标签页后不可恢复。审批状态、待办队列、`approval_decided` 审计以及子代理运行记录都保存在当前 Web 进程内，刷新页面可重新查询，服务重启后清空（不写 SQLite，也没有跨进程恢复）；子代理运行记录包含授权工具、审批状态和真实 token/步数用量。会话详情只读取当前标签页的浏览器本地历史，检查点/回滚与上下文的旧地址会回到会话详情，不再提供永久禁用的入口。设置页仅通过同源本机 API 读写固定项目 `.env` 的管理键，不显示或写入密钥到浏览器存储；显式进程变量覆盖时保存不会覆盖进程变量。
 
-- `GET /api/runtime` 返回 Provider 模式及单轮、只读、事件随结果返回的能力，并声明 `approval_queue`、`approval_resume`、`audit`、`subagents`；`GET /api/tools` 从实际注册表返回工具 `schema` 和 `enabled`，并列出可选但默认关闭的 `delegate_task`。默认只有 `read_file`、`list_files` 可执行；显式选择 `write_file` 时它仍是审批工具，未批准前不会派发。`delegate_task` 只能在显式启用后由模型调用，子代理工具集限定为本轮已启用的服务端只读工具，不能写入、审批或继续委派。
+- `GET /api/runtime` 返回 Provider 模式及单轮、只读、事件随结果返回的能力，并声明 `approval_queue`、`approval_resume`、`audit`、`subagents`、`subagent_write`、`subagent_background`；`GET /api/tools` 从实际注册表返回工具 `schema`、`enabled`、`selectable` 和 `delegatable`，并列出可选但默认关闭的 `delegate_task`。默认只有 `read_file`、`list_files` 可执行；显式选择 `write_file` 时它仍是审批工具，未批准前不会派发。`delegate_task` 只能在显式启用后由模型调用；子代理工具集 = 父轮本轮已启用 ∩ 服务端可委派工具（`read_file`、`list_files`、`write_file`），`execute_command` / `run_python` 不在 Web 开放范围，`delegate_task` 也不能递归委派。子代理的 `write_file` 复用同一审批队列：批准后只派发一次，拒绝不派发，目标路径必须规范化到工作区内。
 - `POST /api/runs` 仅接受 `application/json` 和 `{"prompt":"…"}`（去掉首尾空白后 1–8192 字符），可选 `tools`（请求级工具范围）和 `session_id`；不接受查询参数、工作区覆盖、密钥或模型端点配置。浏览器请求限同源；本机命令行客户端可不发送 `Origin`。
 - 每轮返回 `result`（运行 ID、成败、最终答复、统计及错误代码）和本轮已产生的脱敏 `events` 摘要；不包含原始历史、工具输入输出或内部诊断。需要审批时以 `run_status="waiting_approval"`、`result.error="approval_required"` 和 `pending_approval` 暂停，本轮不执行工具；决定后调用 `POST /api/runs/{run_id}/resume` 继续同一轮。出错时只提供稳定代码：`tool_denied`（403）、`run_failed`（502）随本轮结果返回；校验失败（422）、Provider 初始化失败（503）和入口内部失败（500）等在未能返回轮次结果时只提供顶层 `error`。
 - 审批：`GET /api/approvals?pending=1`、`GET /api/sessions/{session_id}/approvals?pending=1`、`POST /api/sessions/{session_id}/approvals/{approval_id}`（`{"decision":"approved"|"denied","actor":"…"}`）只记录决定与审计；继续执行仍走 `POST /api/runs/{run_id}/resume`（或会话级 `POST /api/sessions/{session_id}/resume`）。同一调用只有一个审批记录，重复决定或并发继续返回 409，批准后的工具只派发一次，拒绝不派发。`GET /api/audit` 和 `/api/runs/{run_id}/resume/stream` 分别提供审计查询与增量继续。
-- 子代理：父轮 SSE 与最终结果会带上 `subagent_started`、`subagent_finished`（含运行 ID、状态、摘要、用量）以及 `subagents` 汇总；`GET /api/subagents`、`GET /api/sessions/{session_id}/subagents`、`GET /api/runs/{run_id}/subagents` 和 `GET /api/subagents/{run_id}` 查询当前进程的运行、终态与结果。越界工具、父轮未启用的工具、递归委派和越界路径都会被拒绝；每次运行有独立上下文、token 预算和迭代上限，失败不会拖垮父轮。这些记录只在当前 Web 进程内，刷新仍可查，服务重启后清空。
-- 离线模式默认脚本只列目录；在工具页显式启用 `write_file` 后，离线脚本会先请求写入 `approval-demo.txt`，用于验证真实的挂起、批准/拒绝、继续和审计流程。显式启用 `delegate_task` 后，离线脚本会发起一次只读委派（子代理列出工作区），父轮收到并展示子代理摘要。
+- 子代理：`delegate_task` 立即返回并在后台线程执行，父轮继续；父轮 SSE 与最终结果会带上 `subagent_started`、`subagent_waiting_approval`、`subagent_finished`（含运行 ID、状态、摘要、真实 token/步数）以及 `subagents` 汇总；`GET /api/subagents`、`GET /api/sessions/{session_id}/subagents`、`GET /api/runs/{run_id}/subagents` 和 `GET /api/subagents/{run_id}` 查询当前进程的运行、终态、授权工具、审批状态与结果，`POST /api/subagents/{run_id}/cancel`（JSON `{}`）请求取消。独立分支可真实并发；父轮与子代理对同一规范化工作区路径的读写由服务端路径声明串行化，未知/越界目标直接拒绝，冲突等待超时则交还父轮。子代理写入等待审批时父轮仍返回，批准后只派发一次；越界工具、父轮未启用的工具、递归委派和越界路径都会被拒绝。每次运行有独立上下文与迭代上限，不再有固定 4000-token 中止；失败不会拖垮父轮。这些记录只在当前 Web 进程内，刷新只重新查询、不会重复派发，服务重启后清空。委派原则：目标明确、可独立验收且不阻塞主线的子任务才委派；存在上下游依赖、共享可变目标或主线立即需要的工作留给主代理或按依赖顺序执行，不因父轮继续或刷新重复派发同一子任务。
+- 离线模式默认脚本只列目录；在工具页显式启用 `write_file` 后，离线脚本会先请求写入 `approval-demo.txt`，用于验证真实的挂起、批准/拒绝、继续和审计流程。显式启用 `delegate_task` 后，离线脚本会发起一次后台只读委派（子代理列出工作区），父轮收到并展示子代理摘要。
 
 ```powershell
 Invoke-RestMethod http://127.0.0.1:8080/api/runs -Method Post -ContentType application/json -Body '{"prompt":"List my workspace"}'
@@ -66,13 +66,13 @@ python -m http.server 8765 --bind 127.0.0.1 --directory static
 | `/html/approvals.html` | `ApprovalService.ApprovalRequest` 与决定、对应工具调用 |
 | `/html/sessions.html` | `StateStore.SessionView` 的浏览器本地对应：会话详情、名称与工作区浏览器偏好 |
 | `/html/checkpoints.html` | `RollbackService.Checkpoint`/`RollbackResult`、可补偿调用状态 |
-| `/html/subagents.html` | `SubagentScheduler.SubagentTask`/`SubagentResult` |
+| `/html/subagents.html` | `SubagentScheduler.SubagentTask`/`SubagentResult`，含授权工具、审批状态与真实用量 |
 | `/html/tools.html` | `ToolRegistry.schemas` 的函数 Schema，只读 |
 | `/html/audit.html` | `AuditService.AuditEntry`，支持按会话范围与动作筛选 |
 | `/html/context.html` | `ContextManager.PreparedContext`、`AgentsMdLoader.AgentsDocument`、`StateStore.TurnState`；Web 中仅保留跳转到会话详情 |
 | `/html/settings.html` | 本机 Provider 管理键与运行环境能力；密钥仅显示存在标识 |
 
-审批页、审计页和子代理页读取当前 Web 进程的真实队列、决定与运行记录，可在刷新后继续操作；服务重启后这些进程内记录清空。检查点和上下文页不再出现在导航中，旧地址会回到会话详情。工具目录来自实际注册表并包含 `delegate_task`。会话详情与设置页显示当前会话的 ID、名称、名称来源和轮次，并支持修改名称；两页也提供仅浏览器的工作区默认值与当前会话覆盖，界面区分已保存偏好和 Web 启动时的实际运行目录。
+审批页、审计页和子代理页读取当前 Web 进程的真实队列、决定与运行记录，可在刷新后继续操作；服务重启后这些进程内记录清空。检查点和上下文页不再出现在导航中，旧地址会回到会话详情。工具目录来自实际注册表并包含 `delegate_task`，并标出哪些工具可委派给后台子代理。子代理页显示父轮、授权工具、审批状态、真实 token/步数用量和结果，不再把所有任务标为只读。会话详情与设置页显示当前会话的 ID、名称、名称来源和轮次，并支持修改名称；两页也提供仅浏览器的工作区默认值与当前会话覆盖，界面区分已保存偏好和 Web 启动时的实际运行目录。
 
 点击侧栏设置入口进入配置页，用左右方向键或 Home / End 切换「模型配置」和「运行环境」，Tab 进入当前面板。窄窗口下侧栏导航和聊天/事件改为纵向布局。
 

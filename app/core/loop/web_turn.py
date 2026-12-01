@@ -26,6 +26,7 @@ from __future__ import annotations
 import json
 import time
 from dataclasses import dataclass
+from threading import RLock
 from typing import Any, Callable
 
 from app.common.model.runtime import ModelResponse, ToolResult
@@ -80,6 +81,7 @@ class WebTurnEngine:
         system_prompt: str,
         on_event: Callable[[dict], None] | None = None,
         max_iterations: int = 15,
+        subagents=None,
     ) -> None:
         if not isinstance(max_iterations, int) or isinstance(max_iterations, bool) or max_iterations < 1:
             raise ValueError("max_iterations must be a positive integer")
@@ -91,6 +93,7 @@ class WebTurnEngine:
         self.system_prompt = system_prompt
         self.on_event = on_event
         self.max_iterations = max_iterations
+        self.subagents = subagents
         self.messages: list[dict] = []
         self.trace: list[dict] = []
         self.tokens = 0
@@ -100,6 +103,8 @@ class WebTurnEngine:
         self.status = "idle"
         self.pending: _Pending | None = None
         self.consumed_approval_ids: set[str] = set()
+        self._emit_lock = RLock()
+        self._joined_subagents = False
 
     # --- public entry points ------------------------------------------
     def start(self, prompt: str) -> TurnOutcome:
@@ -169,6 +174,7 @@ class WebTurnEngine:
         try:
             for iteration in range(self.iteration + 1, self.max_iterations + 1):
                 self.iteration = iteration
+                self._merge_subagent_results()
                 response = self.provider.complete(self.messages, self.tools.schemas)
                 self.tokens += response.tokens
                 serial_calls = [call.to_message() for call in response.tool_calls]
@@ -275,22 +281,66 @@ class WebTurnEngine:
             self.emit("tool_skipped", call_id=call.id, name=call.name, status=result.status)
             self.messages.append({"role": "tool", "content": result.to_content(), "tool_call_id": call.id})
 
+    # --- subagent result merging --------------------------------------
+    def _merge_subagent_results(self) -> None:
+        """Append newly finished background results to the model input.
+
+        Results are merged once per run: a refresh just re-reads the process-local
+        records, so it can never re-dispatch a subagent.
+        """
+
+        if self.subagents is None:
+            return
+        try:
+            observations = self.subagents.take_finished(self.run_id)
+        except Exception:  # noqa: BLE001 - 汇合失败不能拖垮父轮
+            return
+        for observation in observations:
+            self.messages.append({
+                "role": "system",
+                "content": "Background subagent result: " + observation,
+            })
+
+    def _join_subagents(self) -> None:
+        """Bounded wait for background runs before the parent turn finalizes.
+
+        ``waiting_approval`` runs are suspended and intentionally not joined: the
+        parent must return so the approval can be decided from the Web queue.
+        """
+
+        if self.subagents is None or self._joined_subagents:
+            return
+        self._joined_subagents = True
+        try:
+            self.subagents.wait_for_parent(self.run_id)
+        except Exception:  # noqa: BLE001 - 汇合失败不能拖垮父轮
+            return
+        self._merge_subagent_results()
+
+    def trace_events(self) -> list[dict]:
+        """Snapshot the event trace; a background subagent may emit concurrently."""
+
+        with self._emit_lock:
+            return list(self.trace)
+
     # --- events / finish ----------------------------------------------
     def emit(self, kind: str, **details) -> None:
-        event = redact_value({
-            "seq": len(self.trace) + 1,
-            "run_id": self.run_id,
-            "timestamp": time.time(),
-            "kind": kind,
-            **details,
-        })
-        self.trace.append(event)
-        if self.on_event is not None:
-            self.on_event(event)
+        with self._emit_lock:
+            event = redact_value({
+                "seq": len(self.trace) + 1,
+                "run_id": self.run_id,
+                "timestamp": time.time(),
+                "kind": kind,
+                **details,
+            })
+            self.trace.append(event)
+            if self.on_event is not None:
+                self.on_event(event)
 
     def _finish(self, success: bool, content: str, error: str | None = None) -> TurnOutcome:
         self.status = COMPLETED if success else FAILED
         self.pending = None
+        self._join_subagents()
         try:
             self.emit("agent_end", success=success, content=content, error=error)
         except Exception as sink_error:
