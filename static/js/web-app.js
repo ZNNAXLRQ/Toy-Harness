@@ -3,7 +3,7 @@ import { mountSelectControls } from './select-control.js';
 import { code, el, kv, table } from './views.js';
 import { createWebService } from './web-service.js';
 import { operationApprovalId, operationLink, operationRoute, projectArchivedOperations, projectHistoryOperations, projectTurnOperations, resolveOperationTarget } from './operation-model.js';
-import { mountProviderSettings } from './settings-provider.js';
+import { mountProviderSettings, mountModelProfiles } from './settings-provider.js';
 import { autoNameBrowserSession, createBrowserSession, findBrowserSession, latestTurn, loadSessionHistory, renameBrowserSession, saveSessionHistory, stableTurnId, turnAnchor, turnForRun } from './session-history.js';
 import { searchBrowserSessions, searchHref, sessionTurnMatches } from './session-search.js';
 import { renderMarkdown } from './markdown.js';
@@ -32,6 +32,25 @@ function writeToolPrefs(value) {
 function selectedTools() { return readToolPrefs() ?? ['read_file', 'list_files']; }
 function requestTools() { return readToolPrefs() ?? undefined; }
 const WORKSPACE_PREFS = 'toy-harness.web.workspace.v1';
+const MODEL_PROFILE_PREF = 'toy-harness.web.model-profile.v1';
+const ATTACHMENT_LIMITS = { files: 5, file: 32 * 1024, total: 128 * 1024 };
+const TEXT_ATTACHMENT_EXTENSIONS = new Set([
+  'txt', 'text', 'md', 'markdown', 'rst', 'log', 'csv', 'tsv',
+  'py', 'pyi', 'js', 'mjs', 'cjs', 'jsx', 'ts', 'tsx', 'json', 'jsonl', 'map',
+  'html', 'htm', 'css', 'scss', 'less', 'xml', 'svg', 'yaml', 'yml', 'toml',
+  'ini', 'cfg', 'conf', 'properties', 'env', 'sql', 'graphql', 'gql',
+  'sh', 'bash', 'zsh', 'ps1', 'bat', 'cmd', 'c', 'h', 'cc', 'cpp', 'hpp',
+  'cs', 'java', 'kt', 'kts', 'go', 'rs', 'rb', 'php', 'pl', 'lua', 'swift',
+  'scala', 'r', 'm', 'dart', 'ex', 'exs', 'vue', 'svelte',
+]);
+const TEXT_ATTACHMENT_MEDIA = new Set([
+  'application/json', 'application/ld+json', 'application/xml', 'application/xhtml+xml',
+  'application/javascript', 'application/ecmascript', 'application/x-yaml',
+  'application/yaml', 'application/toml', 'application/x-sh', 'application/sql',
+]);
+const PERMISSION_LABELS = {
+  read_only: '只读（默认）', workspace_write: '工作区内放权', full_access: '完全权限',
+};
 
 function report(message = '') {
   $('error').textContent = message;
@@ -277,7 +296,7 @@ function initSidebar(sidebar) {
   settings.querySelector('small').textContent = '运行能力';
 }
 
-function initChat() {
+async function initChat(runtimeInfo) {
   heading.textContent = '聊天与本轮事件';
   intro.textContent = '聊天按 Web 模式保存在本浏览器；每次请求仍只发送当前问题。';
   const draft = location.hash === '#new-session';
@@ -293,6 +312,110 @@ function initChat() {
   input.removeAttribute('maxlength'); // The API limits Unicode code points, not UTF-16 units.
   input.placeholder = '输入单轮问题…';
   messages.setAttribute('aria-label', '当前页面的聊天记录');
+  const attachButton = $('attach');
+  const fileInput = $('attachment-input');
+  const attachmentList = $('attachment-list');
+  const attachmentHint = $('attachment-hint');
+  const modelSelect = $('model-select');
+  const permissionSelect = $('permission-select');
+  const permissionNote = $('permission-note');
+  const capabilities = runtimeInfo?.capabilities ?? {};
+  const authorization = capabilities.authorization ?? {};
+  const permissionRows = Array.isArray(capabilities.permissions) && capabilities.permissions.length
+    ? capabilities.permissions
+    : Object.entries(PERMISSION_LABELS).map(([id, label]) => ({ id, label }));
+  permissionSelect.replaceChildren(...permissionRows.map((row) =>
+    new Option(row.label ?? PERMISSION_LABELS[row.id] ?? row.id, row.id)));
+  permissionSelect.value = 'read_only';
+  let profiles = [];
+  try {
+    profiles = (await service.listModelProfiles()).profiles ?? [];
+  } catch (error) {
+    report(`无法加载模型配置：${error.message}`);
+  }
+  if (!profiles.length) {
+    profiles = [{ id: 'default', label: '默认模型配置', model: '默认模型', default: true }];
+  }
+  let savedProfile = null;
+  try { savedProfile = localStorage.getItem(MODEL_PROFILE_PREF); }
+  catch { $('storage-warning').hidden = false; }
+  modelSelect.replaceChildren(...profiles.map((profile) =>
+    new Option(`${profile.label} · ${profile.model}`, profile.id)));
+  modelSelect.value = profiles.some((profile) => profile.id === savedProfile) ? savedProfile
+    : (profiles.find((profile) => profile.default)?.id ?? profiles[0].id);
+  modelSelect.disabled = profiles.length === 0;
+  const currentProfile = () => profiles.find((profile) => profile.id === modelSelect.value) ?? null;
+  const renderSelection = () => {
+    const profile = currentProfile();
+    $('chat-model').textContent = profile ? `模型：${profile.label} · ${profile.model}` : '模型：未配置';
+    const row = permissionRows.find((item) => item.id === permissionSelect.value);
+    const description = row?.description ?? '只读：读取直接执行，写入等操作需要审批。';
+    const extra = authorization.note ?? '当前服务仅授权启动时的工作区根目录，区外路径始终拒绝。';
+    permissionNote.textContent = `${description}${permissionSelect.value === 'full_access'
+      ? ' 完全权限只作用于本轮已启用、服务端已授权范围内的工具，不会打开 execute_command / run_python。'
+      : ''} ${extra}`;
+  };
+  modelSelect.onchange = () => {
+    try { localStorage.setItem(MODEL_PROFILE_PREF, modelSelect.value); }
+    catch { $('storage-warning').hidden = false; }
+    renderSelection();
+  };
+  permissionSelect.onchange = renderSelection;
+  renderSelection();
+  let attachments = [];
+  const formatSize = (bytes) => bytes < 1024 ? `${bytes} B` : `${(bytes / 1024).toFixed(1)} KB`;
+  const renderAttachments = () => {
+    attachmentList.replaceChildren(...attachments.map((item) => {
+      const remove = el('button', { type: 'button', class: 'icon-button', 'aria-label': `移除附件 ${item.name}` }, '×');
+      remove.onclick = () => { attachments = attachments.filter((row) => row.id !== item.id); renderAttachments(); };
+      return el('li', { class: 'attachment-chip', 'data-attachment-id': item.id, 'data-status': item.status },
+        el('span', { class: 'attachment-name', title: item.name }, item.name),
+        el('span', { class: 'meta' }, `${formatSize(item.size)} · ${item.status === 'sending' ? '发送中' : '待发送'}`),
+        remove);
+    }));
+    attachmentList.hidden = attachments.length === 0;
+    attachmentHint.textContent = `文本/代码 · ${attachments.length}/${ATTACHMENT_LIMITS.files} · 每个 ≤ 32 KB`;
+  };
+  renderAttachments();
+  const attachmentError = (name, reason) => report(`未添加 ${name}：${reason}`);
+  const addFiles = async (files) => {
+    report();
+    for (const file of files) {
+      if (attachments.length >= ATTACHMENT_LIMITS.files) {
+        report(`最多添加 ${ATTACHMENT_LIMITS.files} 个附件。`); break;
+      }
+      if (!file.name || file.name.length > 160 || /[\\/\r\n]/.test(file.name)) {
+        attachmentError(file.name || '未命名文件', '名称无效或超过 160 个字符。');
+        continue;
+      }
+      const media = (file.type || '').toLowerCase();
+      const suffix = file.name.includes('.') ? file.name.split('.').pop().toLowerCase() : '';
+      if (!media.startsWith('text/') && !TEXT_ATTACHMENT_MEDIA.has(media)
+          && !TEXT_ATTACHMENT_EXTENSIONS.has(suffix)) {
+        attachmentError(file.name, '当前 Provider 不支持该类型（仅文本/代码，媒体不会外连）。');
+        continue;
+      }
+      if (file.size > ATTACHMENT_LIMITS.file) { attachmentError(file.name, '单个附件超过 32 KB。'); continue; }
+      let content;
+      try { content = await file.text(); }
+      catch { attachmentError(file.name, '无法读取文本内容。'); continue; }
+      if (!content || content.includes('\0')) { attachmentError(file.name, '内容为空或不是可发送的文本。'); continue; }
+      const size = new TextEncoder().encode(content).length;
+      if (size > ATTACHMENT_LIMITS.file) { attachmentError(file.name, '单个附件超过 32 KB。'); continue; }
+      const total = attachments.reduce((sum, item) => sum + item.size, 0) + size;
+      if (total > ATTACHMENT_LIMITS.total) { attachmentError(file.name, '附件总大小超过 128 KB。'); continue; }
+      attachments.push({
+        id: globalThis.crypto?.randomUUID?.() ?? `a-${Date.now()}-${attachments.length}`,
+        name: file.name, media_type: media || 'text/plain', size, content, status: 'ready',
+      });
+    }
+    renderAttachments();
+  };
+  attachButton.onclick = () => fileInput.click();
+  fileInput.onchange = async () => {
+    await addFiles([...(fileInput.files ?? [])]);
+    fileInput.value = '';
+  };
   const emptyChat = el('p', { class: 'empty' }, '还没有发送问题。');
   messages.append(emptyChat);
   // Web renders each event incrementally as it arrives. Keep the legacy
@@ -376,7 +499,13 @@ function initChat() {
   const turnNodes = (turn, region) => {
     const attributes = { 'data-turn-id': turn.id, 'data-turn-region': region, tabindex: '-1' };
     const nodes = [el('article', { ...attributes, class: 'message', id: turnAnchor(session.id, turn) },
-      el('strong', {}, '你'), el('p', { class: 'message-text' }, turn.prompt))];
+      el('strong', {}, '你'), el('p', { class: 'message-text' }, turn.prompt),
+      turn.attachments?.length && el('p', { class: 'meta turn-attachments' },
+        `附件：${turn.attachments.map((item) => `${item.name}（${item.size} B）`).join('、')}`),
+      (turn.model || turn.permission) && el('p', { class: 'meta turn-selection' },
+        [turn.model && `模型：${turn.model.label ?? turn.model.profile_id} · ${turn.model.model ?? ''}`,
+          turn.permission && `权限：${PERMISSION_LABELS[turn.permission] ?? turn.permission}`]
+          .filter(Boolean).join(' · ')))];
     if (turn.response) {
       const article = el('article', { ...attributes, class: 'message update' }, el('strong', {}, 'Harness'));
       const body = el('div', { class: 'message-text' });
@@ -433,18 +562,36 @@ function initChat() {
     events.scrollTop = 0;
   };
   let busy = false;
+  const setBusy = (state) => {
+    busy = state;
+    send.disabled = state;
+    input.readOnly = state;
+    attachButton.disabled = state;
+    permissionSelect.disabled = state;
+    modelSelect.disabled = state || profiles.length === 0;
+  };
   $('composer').onsubmit = async (event) => {
     event.preventDefault();
     if (busy) return;
     const prompt = input.value.trim();
+    const selection = currentProfile();
+    const profileId = modelSelect.value || undefined;
+    const permission = permissionSelect.value;
+    // The explicit per-round snapshot: only these attachments travel with this
+    // request.  Filenames stay display labels; nothing is written to disk.
+    const sending = attachments.map((item) => ({
+      name: item.name, media_type: item.media_type, size: item.size, content: item.content,
+    }));
     report();
     if (!prompt || Array.from(prompt).length > 8192) {
       report('请输入 1–8192 个字符。');
       input.focus();
       return;
     }
-    busy = send.disabled = input.readOnly = true;
+    setBusy(true);
     send.textContent = '等待结果…';
+    attachments = attachments.map((item) => ({ ...item, status: 'sending' }));
+    renderAttachments();
     announced('正在运行本轮。');
     currentOperations = [];
     renderOperations(currentOperations);
@@ -462,11 +609,16 @@ function initChat() {
     renderNavigation();
     $('chat-session').textContent = `会话 · ${session.title}`;
     const ownerId = currentSessionId;
-    const turn = { id: stableTurnId(), prompt, response: '', events: [], created_at: Date.now(), status: 'running' };
+    const turn = {
+      id: stableTurnId(), prompt, response: '', events: [], created_at: Date.now(), status: 'running',
+      attachments: sending.map(({ name, media_type, size }) => ({ name, media_type, size })),
+      model: selection ? { profile_id: selection.id, label: selection.label, model: selection.model }
+        : { profile_id: profileId },
+      permission,
+    };
     session.turns.push(turn); session.updated_at = Date.now(); saveSessionHistory(sessions); renderHistory();
     // A new round turns the previous one into archived history in both regions.
     renderOperationHistory();
-    input.value = '';
     const streamEvents = [];
     const owner = { id: ownerId, title: session.title };
     const projectLive = (runId) => projectTurnOperations(owner,
@@ -483,8 +635,10 @@ function initChat() {
           streamResult = result;
           if (Array.isArray(rows) && rows.length) streamEvents.splice(0, streamEvents.length, ...rows);
         },
-      }, requestTools(), { sessionId: ownerId });
+      }, requestTools(), { sessionId: ownerId, profileId, permission,
+        attachments: sending.map(({ name, media_type, content }) => ({ name, media_type, content })) });
       const result = streamResult;
+      if (!result) throw new Error('未收到本轮结果。');
       const rows = streamEvents;
       const waiting = result.error === 'approval_required';
       const error = waiting ? null : result.error
@@ -501,6 +655,11 @@ function initChat() {
         report(error);
       }
       turn.events = rows; session.updated_at = Date.now(); saveSessionHistory(sessions);
+      // The server accepted this round, so the explicit attachment snapshot and
+      // the draft are consumed together.  Approval resume reuses this snapshot.
+      input.value = '';
+      attachments = [];
+      renderAttachments();
       currentOperations = projectTurnOperations(owner, turn, { turnId: turn.id });
       renderOperations(currentOperations);
       eventNote(waiting ? '本轮已暂停，等待审批。' : '本轮事件已归入对应操作。');
@@ -508,6 +667,10 @@ function initChat() {
       announced(result.success ? '已收到本轮答复和事件。'
         : waiting ? '本轮已暂停，等待审批。' : '本轮失败，已显示服务端返回的事件。');
     } catch (cause) {
+      // A rejected or interrupted request keeps the draft and the unsent
+      // attachments so the user can correct and send again.
+      attachments = attachments.map((item) => ({ ...item, status: 'ready' }));
+      renderAttachments();
       turn.events = streamEvents;
       turn.run_id = streamEvents[0]?.run_id ?? turn.run_id ?? null;
       turn.status = 'failed';
@@ -524,9 +687,9 @@ function initChat() {
       saveSessionHistory(sessions);
       if (ownerId === currentSessionId) renderHistory();
       report(cause.message);
-      announced('未收到本轮结果。');
+      announced('未收到本轮结果；草稿和附件已保留。');
     } finally {
-      busy = send.disabled = input.readOnly = false;
+      setBusy(false);
       send.textContent = '发送消息';
     }
   };
@@ -941,7 +1104,11 @@ async function initAudit() {
   render();
 }
 
-function initSettings(provider) {
+function initSettings(runtimeInfo) {
+  const provider = runtimeInfo?.provider_mode ?? null;
+  const capabilities = runtimeInfo?.capabilities ?? {};
+  const authorization = capabilities.authorization ?? {};
+  const attachments = capabilities.attachments ?? {};
   const tabs = [...document.querySelectorAll('[role="tab"]')];
   const activate = (index, focus = false) => {
     tabs.forEach((tab, i) => {
@@ -963,7 +1130,10 @@ function initSettings(provider) {
   });
   $('runtime-config').replaceChildren(...kv([
     ['Provider 模式', provider === 'offline' ? '离线 FakeProvider（脚本化回放）' : '服务端配置的 Provider'],
-    ['聊天', '单轮'], ['工具策略', '只读'], ['事件返回', '增量事件与最终结果'], ['会话恢复', '不支持'],
+    ['聊天', '单轮'], ['默认工具策略', '只读'], ['发送时可选择', '只读 / 工作区内放权 / 完全权限'],
+    ['路径授权', authorization.note ?? '仅服务端启动参数指定的工作区根目录；区外路径始终拒绝。'],
+    ['附件', `${attachments.note ?? '仅文本/代码附件。'} 上限 ${attachments.max_files ?? 5} 个、单个 ${attachments.max_file_bytes ?? 32768} 字节。`],
+    ['事件返回', '增量事件与最终结果'], ['会话恢复', '不支持'],
   ]).childNodes);
   const current = () => sessions.find((row) => row.id === currentSessionId) ?? null;
   const renderCurrent = () => {
@@ -998,6 +1168,15 @@ function initSettings(provider) {
   const editor = mountProviderSettings({ get: service.getProviderSettings,
     save: service.saveProviderSettings, report });
   void editor.load().catch((error) => report(`无法加载 Provider 设置：${error.message}`));
+  const profiles = mountModelProfiles({
+    list: service.listModelProfiles,
+    create: service.createModelProfile,
+    update: service.updateModelProfile,
+    remove: service.deleteModelProfile,
+    report,
+    offline: provider === 'offline',
+  });
+  void profiles.load().catch((error) => report(`无法加载模型配置：${error.message}`));
 }
 const subagentStatusLabels = {
   running: '运行中', waiting_approval: '等待审批', success: '成功', failed: '失败',
@@ -1159,16 +1338,17 @@ async function start() {
       initSidebar(sidebar);
     }
     renderNavigation();
-    const provider = route === 'sessions' ? null : await service.getRuntime();
+    const runtimeInfo = route === 'sessions' ? null : await service.getRuntimeInfo();
+    const provider = runtimeInfo?.provider_mode ?? null;
     if (provider) mode.textContent = provider === 'offline' ? 'Web 模式 · 离线' : 'Web 模式 · 已配置 Provider';
-    if (route === 'chat') initChat();
+    if (route === 'chat') await initChat(runtimeInfo);
     else if (route === 'sessions') initSessionPage();
     else if (route === 'tasks') initTasks();
     else if (route === 'approvals') await initApprovals();
     else if (route === 'audit') await initAudit();
     else if (route === 'subagents') await initSubagents();
     else if (route === 'tools') initTools(await service.listTools());
-    else if (route === 'settings') initSettings(provider);
+    else if (route === 'settings') initSettings(runtimeInfo);
     page.hidden = false;
   } catch (cause) {
     report(`无法加载 Web 页面：${cause.message}`);

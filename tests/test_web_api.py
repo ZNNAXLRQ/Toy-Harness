@@ -50,14 +50,26 @@ def test_static_runtime_and_registry_directory(tmp_path):
             assert client.get(resource).status_code == 200
         for resource in ("/README.md", "/.env", "/static/html/index.html", "/html/../README.md"):
             assert client.get(resource).status_code == 404
-        assert client.get("/api/runtime").json() == {
-            "provider_mode": "offline",
-            "capabilities": {"single_turn": True, "tool_policy": "read_only",
-                             "event_delivery": "with_result", "session_resume": False,
-                             "approval_queue": True, "approval_resume": True, "audit": True,
-                             "subagents": True, "subagent_write": True,
-                             "subagent_background": True},
+        runtime_info = client.get("/api/runtime").json()
+        assert runtime_info["provider_mode"] == "offline"
+        capabilities = runtime_info["capabilities"]
+        assert {key: capabilities[key] for key in (
+            "single_turn", "tool_policy", "event_delivery", "session_resume", "approval_queue",
+            "approval_resume", "audit", "subagents", "subagent_write", "subagent_background",
+            "model_profiles")} == {
+            "single_turn": True, "tool_policy": "read_only",
+            "event_delivery": "with_result", "session_resume": False,
+            "approval_queue": True, "approval_resume": True, "audit": True,
+            "subagents": True, "subagent_write": True, "subagent_background": True,
+            "model_profiles": True,
         }
+        assert [row["id"] for row in capabilities["permissions"]] == [
+            "read_only", "workspace_write", "full_access"]
+        assert capabilities["permissions"][0]["default"] is True
+        assert capabilities["authorization"]["outside_workspace"] == "rejected"
+        assert capabilities["authorization"]["extra_directories"] == []
+        assert capabilities["attachments"]["max_files"] == 5
+        assert capabilities["attachments"]["media_types"] == []
         tools = client.get("/api/tools").json()["tools"]
         base_schemas = create_builtin_registry(tmp_path).schemas
         assert [item["schema"] for item in tools] == base_schemas + [DELEGATE_SCHEMA]

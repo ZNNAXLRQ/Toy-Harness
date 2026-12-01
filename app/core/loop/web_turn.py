@@ -234,6 +234,28 @@ class WebTurnEngine:
                 result = ToolResult("error", f"Tool error ({type(error).__name__}): {error}")
                 self._record_result(call, None, result, started)
                 continue
+            decide = getattr(self.tools, "approval_decision", None)
+            decision = (decide(call.name, arguments) if callable(decide)
+                        else ("approval" if call.name in self.tools.approval_tools
+                              and call.name in self.tools.enabled else "direct"))
+            if decision == "deny":
+                # An unavailable tool or an unauthorized target.  The registry
+                # never sees it and no approval is queued, whatever the
+                # permission mode selected for this turn.
+                self.emit("tool_start", iteration=self.iteration, call_id=call.id,
+                          name=call.name, raw_arguments=call.arguments)
+                started = time.monotonic()
+                self.tool_calls += 1
+                result = ToolResult(
+                    "denied",
+                    "Tool target is not available or outside the server-authorized workspace; "
+                    "the operation was refused.",
+                    False,
+                )
+                self._record_result(call, arguments, result, started)
+                self._skip_remaining(response, index)
+                return self._finish(False, "Operation refused; the turn was stopped without using another tool.",
+                                    "Tool approval denied")
             if call.name in self.tools.approval_tools and call.name in self.tools.enabled:
                 problem = self.tools.validate(call.name, arguments)
                 if problem is not None:
@@ -243,27 +265,34 @@ class WebTurnEngine:
                     self.tool_calls += 1
                     self._record_result(call, arguments, ToolResult("error", problem), started)
                     continue
-                approval = self.approvals.request(
-                    session_id=self.session_id,
-                    run_id=self.run_id,
-                    call_id=call.id,
-                    tool_name=call.name,
-                    arguments=call.arguments,
-                    description=(f"{call.name}: {arguments.get('file_path', '')}"
-                                 if isinstance(arguments.get("file_path"), str) else call.name),
-                )
-                self.pending = _Pending(response, index, arguments, approval)
-                self.status = WAITING_APPROVAL
-                self.emit("approval_required", iteration=self.iteration, call_id=call.id,
-                          name=call.name, approval_id=approval.id, status=PENDING)
-                return TurnOutcome(
-                    status=WAITING_APPROVAL,
-                    tokens=self.tokens,
-                    tool_calls=self.tool_calls,
-                    iterations=self.iteration,
-                    pending_call_id=call.id,
-                    pending_approval_id=approval.id,
-                )
+                if decision == "approval":
+                    approval = self.approvals.request(
+                        session_id=self.session_id,
+                        run_id=self.run_id,
+                        call_id=call.id,
+                        tool_name=call.name,
+                        arguments=call.arguments,
+                        description=(f"{call.name}: {arguments.get('file_path', '')}"
+                                     if isinstance(arguments.get("file_path"), str) else call.name),
+                    )
+                    self.pending = _Pending(response, index, arguments, approval)
+                    self.status = WAITING_APPROVAL
+                    self.emit("approval_required", iteration=self.iteration, call_id=call.id,
+                              name=call.name, approval_id=approval.id, status=PENDING)
+                    return TurnOutcome(
+                        status=WAITING_APPROVAL,
+                        tokens=self.tokens,
+                        tool_calls=self.tool_calls,
+                        iterations=self.iteration,
+                        pending_call_id=call.id,
+                        pending_approval_id=approval.id,
+                    )
+                # The selected permission policy releases this tool for this
+                # enabled, authorized, canonical-workspace call only.  The
+                # registry still needs the exact call id marked once.
+                approve = getattr(self.tools, "approve_call", None)
+                if callable(approve):
+                    approve(call.id)
             self.emit("tool_start", iteration=self.iteration, call_id=call.id,
                       name=call.name, raw_arguments=call.arguments)
             started = time.monotonic()

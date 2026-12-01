@@ -26,15 +26,23 @@
       <div id="page" data-page="chat" aria-busy="true" hidden>
         <div class="grid split">
           <section class="card chat-panel" aria-labelledby="messages-title">
-            <div class="section-head"><div><h2 id="messages-title">当前对话</h2><p id="chat-session" class="meta"></p></div><span id="session-status"></span></div>
+            <div class="section-head"><div><h2 id="messages-title">当前对话</h2><p id="chat-session" class="meta"></p><p id="chat-model" class="meta">模型：加载中…</p></div><span id="session-status"></span></div>
             <div class="filters conversation-search"><label class="field grow" for="conversation-search"><span class="sr-only">搜索当前会话</span><input id="conversation-search" type="search" placeholder="搜索当前会话内容"></label><span id="conversation-results" class="meta" role="status"></span></div>
             <div id="chat-stream" class="chat-stream" tabindex="0" aria-label="消息历史"></div>
             <div id="recovery" class="composer actions" hidden><span id="recovery-action"></span><a href="sessions.html#context" data-current-session>会话详情与上下文</a></div>
             <form id="composer" class="composer stack">
               <label class="field" for="message"><span class="sr-only">消息</span><textarea id="message" rows="1" maxlength="4000" placeholder="输入消息…" required></textarea></label>
-              <div class="actions">
+              <div id="attachment-list" class="attachment-list" aria-live="polite"></div>
+              <input id="attachment-input" class="sr-only" type="file" multiple tabindex="-1" aria-hidden="true">
+              <div class="composer-toolbar" role="toolbar" aria-label="消息工具栏">
+                <button type="button" id="attach" class="button capsule" aria-controls="attachment-input">添加附件</button>
+                <span id="attachment-hint" class="meta">文本/代码 · 最多 5 个</span>
+                <span class="composer-spacer" aria-hidden="true"></span>
+                <label class="field compact" for="model-select"><span>模型</span><select id="model-select" disabled><option>加载中…</option></select></label>
+                <label class="field compact" for="permission-select"><span>权限</span><select id="permission-select"><option value="read_only">只读（默认）</option><option value="workspace_write">工作区内放权</option><option value="full_access">完全权限</option></select></label>
                 <button type="submit" id="send" class="primary" data-focus="send">发送消息</button>
               </div>
+              <p id="permission-note" class="meta composer-note">只读：读取直接执行，写入等操作需要审批。当前服务仅授权启动时的工作区根目录，区外路径始终拒绝。</p>
             </form>
           </section>
           <section class="card panel event-panel" aria-labelledby="operations-title">

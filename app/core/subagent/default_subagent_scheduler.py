@@ -143,6 +143,14 @@ class ScopedTools:
         if callable(approve):
             approve(self._scoped_id(call_id))
 
+    def approval_decision(self, name: str, arguments: Mapping[str, Any]) -> str:
+        """Inherit the parent turn's permission policy; never escalate locally."""
+
+        decide = getattr(self._inner, "approval_decision", None)
+        if callable(decide):
+            return decide(name, dict(arguments))
+        return "approval" if name in self.approval_tools else "direct"
+
     def execute(self, call_id: str, name: str, arguments: Mapping[str, Any]) -> ToolResult:
         if name not in self._allowed_set:
             return ToolResult("denied", _TOOL_DENIED, False)
@@ -194,6 +202,7 @@ class ProcessSubagentScheduler:
         *,
         on_event: Callable[[str, dict[str, Any]], None] | None = None,
         approval_gate: Callable[..., Mapping[str, Any]] | None = None,
+        provider_factory: Callable[[], Any] | None = None,
     ) -> SubagentRunView:
         """Record and start one background run; returns immediately."""
 
@@ -226,7 +235,7 @@ class ProcessSubagentScheduler:
         done = threading.Event()
         thread = threading.Thread(
             target=self._execute,
-            args=(task, scoped, run_id, on_event, approval_gate),
+            args=(task, scoped, run_id, on_event, approval_gate, provider_factory),
             name=f"subagent-{run_id[:8]}",
             daemon=True,
         )
@@ -246,10 +255,12 @@ class ProcessSubagentScheduler:
         *,
         on_event: Callable[[str, dict[str, Any]], None] | None = None,
         approval_gate: Callable[..., Mapping[str, Any]] | None = None,
+        provider_factory: Callable[[], Any] | None = None,
     ) -> SubagentResult:
         """Start a run and wait for it (compatibility for synchronous callers)."""
 
-        view = self.start(task, tools, on_event=on_event, approval_gate=approval_gate)
+        view = self.start(task, tools, on_event=on_event, approval_gate=approval_gate,
+                          provider_factory=provider_factory)
         row = self.wait(view.id)
         if row is None:
             return SubagentResult(view.id, SubagentRunStatus.FAILED.value,
@@ -352,11 +363,11 @@ class ProcessSubagentScheduler:
     # --------------------------------------------------------------- internal
 
     def _execute(self, task: SubagentTask, tools: ScopedTools, run_id: str,
-                 on_event, approval_gate) -> None:
+                 on_event, approval_gate, provider_factory=None) -> None:
         result: SubagentResult | None = None
         try:
             with self._semaphore:
-                result = self._run(task, tools, run_id, on_event, approval_gate)
+                result = self._run(task, tools, run_id, on_event, approval_gate, provider_factory)
         except Exception as error:  # noqa: BLE001 - 子代理失败不能拖垮父循环
             result = SubagentResult(
                 run_id=run_id,
@@ -393,8 +404,8 @@ class ProcessSubagentScheduler:
                     done.set()
 
     def _run(self, task: SubagentTask, tools: ScopedTools, run_id: str,
-             on_event, approval_gate) -> SubagentResult:
-        provider = self.provider_factory()
+             on_event, approval_gate, provider_factory=None) -> SubagentResult:
+        provider = (provider_factory or self.provider_factory)()
         context = SubagentContext(
             task=task,
             max_iterations=self.policy.iter_limit(task.max_iterations),
@@ -459,7 +470,10 @@ class ProcessSubagentScheduler:
         except (OSError, TypeError, ValueError):
             return ToolResult("denied", _TARGET_DENIED, False)
 
-        if call.name in tools.approval_tools:
+        decision = tools.approval_decision(call.name, arguments)
+        if decision == "deny":
+            return ToolResult("denied", _TARGET_DENIED, False)
+        if call.name in tools.approval_tools and decision == "approval":
             if approval_gate is None:
                 return ToolResult("denied", _APPROVAL_DENIED, False)
 
@@ -471,7 +485,7 @@ class ProcessSubagentScheduler:
                               status=WAITING_APPROVAL, approval_id=approval_id,
                               call_id=call.id, name=call.name, approval_status=status)
 
-            decision = approval_gate(
+            decision_value = approval_gate(
                 run_id=run_id,
                 call_id=tools._scoped_id(call.id),
                 tool_name=call.name,
@@ -479,15 +493,19 @@ class ProcessSubagentScheduler:
                 description=f"{call.name}: {arguments.get('file_path', '')}",
                 on_waiting=on_waiting,
             )
-            context.approval_id = decision.get("approval_id") or context.approval_id
-            context.approval_status = str(decision.get("status") or "denied")
+            context.approval_id = decision_value.get("approval_id") or context.approval_id
+            context.approval_status = str(decision_value.get("status") or "denied")
             self._update(run_id, SubagentRunStatus.RUNNING.value, context)
-            if not decision.get("approved"):
+            if not decision_value.get("approved"):
                 return ToolResult(
                     "denied",
-                    str(decision.get("message") or "Subagent operation denied by the approver."),
+                    str(decision_value.get("message") or "Subagent operation denied by the approver."),
                     False,
                 )
+        if call.name in tools.approval_tools:
+            # Auto-approved by the parent's permission policy, or by the
+            # approval gate above; either way the registry needs this exact
+            # scoped call id marked for exactly one dispatch.
             tools.authorize(call.id)
         return tools.execute(call.id, call.name, arguments)
 

@@ -1576,4 +1576,228 @@ test('browser: shared rounded selects keep labels, change events, keyboard, disa
   await run('Emulation.clearDeviceMetricsOverride');
 
   assert.deepEqual(exceptions, []);
+
+test('browser: composer attachments, model profiles, permissions and 320px toolbar', {
+  timeout: 240_000,
+}, async (t) => {
+  assert.equal(typeof WebSocket, 'function', 'Browser acceptance requires Node.js 22+');
+  const executable = browserExecutable();
+  const { origin } = await offlineServer(t);
+  const { tab, exceptions } = await browser(t, executable);
+  const run = await tab();
+  const evaluate = (expression) => evaluateIn(run, expression);
+  const text = (selector) => evaluate(`document.querySelector(${JSON.stringify(selector)})?.textContent ?? ''`);
+  const ready = (page) => until(() => evaluate(`document.querySelector('#page[data-page="${page}"]:not([hidden])[aria-busy="false"]') !== null`), page);
+  const navigate = async (path, page) => { await run('Page.navigate', { url: `${origin}${path}` }); await ready(page); };
+  const settled = () => until(() => evaluate('!document.querySelector("#send").disabled'), 'run settled');
+  const chipCount = () => evaluate('document.querySelectorAll("#attachment-list .attachment-chip").length');
+  const addFile = async (name, content, type = 'text/x-python') => {
+    await evaluate(`(() => {
+      const input = document.querySelector('#attachment-input');
+      const data = new DataTransfer();
+      data.items.add(new File([${JSON.stringify(content)}], ${JSON.stringify(name)}, { type: ${JSON.stringify(type)} }));
+      input.files = data.files;
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+      return input.files.length;
+    })()`);
+    await until(async () => (await chipCount()) > 0, `${name} chip`);
+  };
+
+  await navigate('/html/index.html?mode=web#new-session', 'chat');
+  await until(() => evaluate('document.querySelector("#model-select") && !document.querySelector("#model-select").disabled'), 'model select');
+
+  const layout = await evaluate(`(() => {
+    const composer = document.querySelector('#composer');
+    const textarea = composer.querySelector('textarea');
+    const toolbar = composer.querySelector('.composer-toolbar');
+    return {
+      below: Boolean(textarea.compareDocumentPosition(toolbar) & Node.DOCUMENT_POSITION_FOLLOWING),
+      controls: [...toolbar.children].map((node) => node.id || node.tagName).filter(Boolean),
+      model: Boolean(toolbar.querySelector('#model-select')),
+      permission: Boolean(toolbar.querySelector('#permission-select')),
+      permissions: [...document.querySelector('#permission-select').options].map((option) => option.value),
+    };
+  })()`);
+  assert.equal(layout.below, true);
+  assert.ok(layout.controls.includes('attach') && layout.controls.includes('send') &&
+    layout.model && layout.permission, JSON.stringify(layout));
+  assert.deepEqual(layout.permissions, ['read_only', 'workspace_write', 'full_access']);
+  assert.match(await text('#permission-note'), /区外路径始终拒绝/);
+
+  const enter = (options) => evaluate(`(() => {
+    const input = document.querySelector('#message');
+    const event = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true, ...${JSON.stringify(options)} });
+    input.dispatchEvent(event);
+    return event.defaultPrevented;
+  })()`);
+  assert.equal(await enter({}), true);
+  assert.equal(await enter({ shiftKey: true }), false);
+  assert.equal(await enter({ isComposing: true }), false);
+  await until(() => evaluate('!document.querySelector("#send").disabled'), 'empty submit settles');
+
+  await addFile('note.py', "print('from attachment')\n");
+  assert.match(await text('#attachment-list'), /note\.py/);
+  assert.match(await text('#attachment-list'), /待发送/);
+  assert.match(await text('#attachment-list'), /\d+ B/);
+  await evaluate('document.querySelector("#attachment-list .icon-button").click()');
+  await until(async () => (await chipCount()) === 0, 'attachment removed');
+  assert.equal(await evaluate('document.querySelector("#attachment-list").hidden'), true);
+
+  await evaluate(`(() => {
+    const input = document.querySelector('#attachment-input');
+    const data = new DataTransfer();
+    data.items.add(new File(['binary'], 'photo.png', { type: 'image/png' }));
+    input.files = data.files;
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+  })()`);
+  await until(() => text('#error').then((value) => value.includes('不支持该类型')), 'media rejection');
+  assert.equal(await chipCount(), 0);
+
+  await addFile('note.py', "print('from attachment')\n");
+  await evaluate(`document.querySelector('#message').value = 'use the attachment';
+    document.querySelector('#composer').requestSubmit()`);
+  await settled();
+  await until(() => text('#chat-stream').then((value) => value.includes('附件：note.py')), 'attachment in turn');
+  await until(() => text('#chat-stream').then((value) => value.includes('Offline demonstration finished')), 'attachment round answer');
+  assert.equal(await chipCount(), 0);
+});
+
+});
+
+
+test('browser: model profile add/edit/select and permission choice with narrow toolbar', {
+  timeout: 240_000,
+}, async (t) => {
+  assert.equal(typeof WebSocket, 'function', 'Browser acceptance requires Node.js 22+');
+  const executable = browserExecutable();
+  const { origin } = await offlineServer(t);
+  const { tab, exceptions } = await browser(t, executable);
+  const run = await tab();
+  const evaluate = (expression) => evaluateIn(run, expression);
+  const text = (selector) => evaluate(`document.querySelector(${JSON.stringify(selector)})?.textContent ?? ''`);
+  const ready = (page) => until(() => evaluate(`document.querySelector('#page[data-page="${page}"]:not([hidden])[aria-busy="false"]') !== null`), page);
+  const navigate = async (path, page) => { await run('Page.navigate', { url: `${origin}${path}` }); await ready(page); };
+  const settled = () => until(() => evaluate('!document.querySelector("#send").disabled'), 'run settled');
+  const evaluateAsync = async (expression) => {
+    const { result, exceptionDetails } = await run('Runtime.evaluate',
+      { expression, returnByValue: true, awaitPromise: true });
+    assert.ok(!exceptionDetails, exceptionDetails?.exception?.description);
+    return result.value;
+  };
+
+  await navigate('/html/settings.html?mode=web', 'settings');
+  await until(() => evaluate('document.querySelectorAll("#profile-list .profile-item").length >= 1'), 'default profile');
+  // A previous acceptance run may have persisted a profile in this checkout's
+  // managed .env; remove its own leftovers so the add/edit assertions are
+  // deterministic and the test leaves no server-managed residue behind.
+  const removed = await evaluateAsync(`(async () => {
+    const data = await (await fetch('/api/model-profiles')).json();
+    const stale = data.profiles.filter((profile) => !profile.default && profile.label.startsWith('Browser Fake'));
+    for (const profile of stale) {
+      await fetch('/api/model-profiles/' + encodeURIComponent(profile.id), { method: 'DELETE' });
+    }
+    return stale.length;
+  })()`);
+  if (removed) {
+    await run('Page.reload');
+    await ready('settings');
+    await until(() => evaluate('document.querySelectorAll("#profile-list .profile-item").length >= 1'), 'profiles after cleanup');
+  }
+  assert.match(await text('#profile-list'), /默认/);
+  const profileFields = await evaluate(`(() => {
+    const form = document.querySelector('#profile-form');
+    return { provider: Boolean(form.elements.provider), baseUrl: Boolean(form.elements.base_url),
+      apiKey: Boolean(form.elements.api_key) };
+  })()`);
+  assert.deepEqual(profileFields, { provider: true, baseUrl: false, apiKey: false });
+
+  await evaluate('document.querySelector("#profile-add").click()');
+  await evaluate(`document.querySelector('#profile-label').value = 'Browser Fake';
+    document.querySelector('#profile-model').value = 'fake-browser-model';
+    document.querySelector('#profile-form').requestSubmit()`);
+  await until(() => evaluate('document.querySelectorAll("#profile-list .profile-item").length >= 2'), 'added profile');
+  await until(() => text('#profile-list').then((value) => value.includes('fake-browser-model')), 'new model text');
+  assert.match(await text('#profile-list'), /Browser Fake/);
+  await evaluate(`(() => {
+    const row = [...document.querySelectorAll('#profile-list .profile-item')]
+      .find((item) => item.textContent.includes('Browser Fake'));
+    row.querySelector('[data-action="edit"]').click();
+  })()`);
+  await until(() => evaluate('!document.querySelector("#profile-form").hidden'), 'edit form');
+  assert.equal(await evaluate('document.querySelector("#profile-model").value'), 'fake-browser-model');
+  await evaluate(`document.querySelector('#profile-model').value = 'fake-edited-model';
+    document.querySelector('#profile-form').requestSubmit()`);
+  await until(() => text('#profile-list').then((value) => value.includes('fake-edited-model')), 'edited profile');
+  // PROFILE_TEST_CONTINUES
+  await navigate('/html/index.html?mode=web#new-session', 'chat');
+  await until(() => evaluate('[...document.querySelectorAll("#model-select option")].some((option) => option.textContent.includes("Browser Fake"))'), 'profile option');
+  await evaluate(`(() => {
+    const select = document.querySelector('#model-select');
+    const option = [...select.options].find((item) => item.textContent.includes('Browser Fake'));
+    select.value = option.value;
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+  })()`);
+  assert.match(await text('#chat-model'), /Browser Fake/);
+  assert.match(await text('#chat-model'), /fake-edited-model/);
+
+  await evaluate(`(() => {
+    const select = document.querySelector('#permission-select');
+    select.value = 'full_access';
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+  })()`);
+  const note = await text('#permission-note');
+  assert.match(note, /完全权限/);
+  assert.match(note, /不会打开 execute_command/);
+  assert.match(note, /区外路径始终拒绝/);
+  await evaluate(`document.querySelector('#message').value = 'selected model and permission';
+    document.querySelector('#composer').requestSubmit()`);
+  await settled();
+  await until(() => text('#chat-stream').then((value) => value.includes('模型：Browser Fake')), 'turn model label');
+  assert.match(await text('#chat-stream'), /权限：完全权限/);
+
+  await run('Emulation.setDeviceMetricsOverride', { width: 320, height: 820, deviceScaleFactor: 1, mobile: false });
+  await navigate('/html/index.html?mode=web#new-session', 'chat');
+  await evaluate(`(() => {
+    const input = document.querySelector('#attachment-input');
+    const data = new DataTransfer();
+    data.items.add(new File(['narrow content'], 'narrow-name-that-should-truncate.txt', { type: 'text/plain' }));
+    input.files = data.files;
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+  })()`);
+  await until(() => evaluate('document.querySelectorAll("#attachment-list .attachment-chip").length === 1'), 'narrow chip');
+  const narrow = await evaluate(`(() => {
+    const toolbar = document.querySelector('.composer-toolbar');
+    const rects = [...toolbar.children].filter((node) => node.checkVisibility()).map((node) => {
+      const rect = node.getBoundingClientRect();
+      return { left: rect.left, right: rect.right };
+    });
+    const chip = document.querySelector('.attachment-chip').getBoundingClientRect();
+    return {
+      fits: document.documentElement.scrollWidth <= innerWidth,
+      toolbarScroll: toolbar.scrollWidth <= toolbar.clientWidth,
+      controlsInside: rects.every((rect) => rect.left >= -0.5 && rect.right <= innerWidth + 0.5),
+      chipInside: chip.left >= -0.5 && chip.right <= innerWidth + 0.5,
+      attachVisible: document.querySelector('#attach').checkVisibility(),
+      sendVisible: document.querySelector('#send').checkVisibility(),
+    };
+  })()`);
+  assert.equal(narrow.fits, true);
+  assert.equal(narrow.toolbarScroll, true, JSON.stringify(narrow));
+  assert.equal(narrow.controlsInside, true, JSON.stringify(narrow));
+  assert.equal(narrow.chipInside, true, JSON.stringify(narrow));
+  assert.equal(narrow.attachVisible, true);
+  assert.equal(narrow.sendVisible, true);
+  await run('Emulation.clearDeviceMetricsOverride');
+
+  // Leave no server-managed profile behind for the next acceptance run.
+  await navigate('/html/settings.html?mode=web', 'settings');
+  await until(() => evaluate('[...document.querySelectorAll("#profile-list .profile-item")].some((item) => item.textContent.includes("Browser Fake"))'), 'cleanup row');
+  await evaluate(`(() => {
+    const row = [...document.querySelectorAll('#profile-list .profile-item')]
+      .find((item) => item.textContent.includes('Browser Fake'));
+    row.querySelector('[data-action="delete"]').click();
+  })()`);
+  await until(() => text('#profile-list').then((value) => !value.includes('Browser Fake')), 'profile removed');
+
+  assert.deepEqual(exceptions, []);
 });

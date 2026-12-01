@@ -43,3 +43,105 @@ export function mountProviderSettings({ get, save, report }) {
   }
   return { load };
 }
+
+// Server-managed model profiles: add, edit and remove extra items.  The form
+// never carries a Base URL or API key, so a profile cannot redirect a run or
+// leak a secret.
+export function mountModelProfiles({ list, create, update, remove, report, offline = false }) {
+  const host = $('model-profiles');
+  if (!host) return { load: async () => {} };
+  const note = $('profile-note');
+  if (note) {
+    note.textContent = offline
+      ? '离线模式使用进程内 FakeProvider，自定义模型名只用于显示和选择，不会外连；已存在的单条 Provider 配置自动作为默认项。'
+      : '额外模型配置只保存显示名称与模型标识；Base URL 与密钥由服务端管理，不会下发到浏览器。现有单条 Provider 配置自动作为默认项。';
+  }
+  const listNode = $('profile-list');
+  const form = $('profile-form');
+  const status = $('profile-status');
+  const providerLabels = { 'openai-compatible': 'OpenAI-compatible', 'custom-gateway': '自定义兼容网关' };
+  let profiles = [];
+  const setStatus = (message) => { if (status) status.textContent = message; };
+  const closeForm = () => {
+    form.hidden = true;
+    form.reset();
+    form.elements.id.value = '';
+    setStatus('');
+  };
+  const openForm = (profile = null) => {
+    form.hidden = false;
+    form.elements.id.value = profile?.id ?? '';
+    form.elements.label.value = profile?.label ?? '';
+    form.elements.model.value = profile?.model ?? '';
+    form.elements.provider.value = profile?.provider ?? 'openai-compatible';
+    // The legacy default keeps its fixed label; its model/provider stay editable.
+    form.elements.label.readOnly = profile?.default === true;
+    form.elements.label.focus();
+    setStatus(profile ? `正在编辑 ${profile.label}。` : '新配置只保存在服务端受管理配置中。');
+  };
+  const render = () => {
+    listNode.replaceChildren(...profiles.map((profile) => {
+      const edit = document.createElement('button');
+      edit.type = 'button';
+      edit.className = 'button';
+      edit.dataset.action = 'edit';
+      edit.textContent = '编辑';
+      edit.setAttribute('aria-label', `编辑模型配置 ${profile.label}`);
+      edit.onclick = () => openForm(profile);
+      const buttons = [edit];
+      if (!profile.default && typeof remove === 'function') {
+        const del = document.createElement('button');
+        del.type = 'button';
+        del.className = 'button';
+        del.dataset.action = 'delete';
+        del.textContent = '删除';
+        del.setAttribute('aria-label', `删除模型配置 ${profile.label}`);
+        del.onclick = async () => {
+          try {
+            await remove(profile.id);
+            await load();
+            setStatus(`已删除模型配置 ${profile.label}。`);
+          } catch (error) { report(error.message); setStatus(error.message); }
+        };
+        buttons.push(del);
+      }
+      const item = document.createElement('li');
+      item.className = 'profile-item';
+      item.dataset.profileId = profile.id;
+      const badge = document.createElement('span');
+      badge.className = `badge${profile.default ? ' approved' : ''}`;
+      badge.textContent = profile.default ? '默认' : '可选';
+      const title = document.createElement('strong');
+      title.textContent = profile.label;
+      const meta = document.createElement('span');
+      meta.className = 'meta';
+      meta.textContent = `${profile.model} · ${providerLabels[profile.provider] ?? profile.provider}`;
+      item.append(title, badge, meta, ...buttons);
+      return item;
+    }));
+  };
+  $('profile-add').onclick = () => openForm();
+  $('profile-cancel').onclick = closeForm;
+  form.onsubmit = async (event) => {
+    event.preventDefault();
+    const identifier = form.elements.id.value;
+    const payload = {
+      label: form.elements.label.value.trim(),
+      model: form.elements.model.value.trim(),
+      provider: form.elements.provider.value,
+    };
+    if (!payload.label || !payload.model) { setStatus('请填写显示名称和模型标识。'); return; }
+    try {
+      const saved = identifier ? await update(identifier, payload) : await create(payload);
+      closeForm();
+      await load();
+      setStatus(`已保存模型配置 ${saved.label}。`);
+    } catch (error) { report(error.message); setStatus(error.message); }
+  };
+  async function load() {
+    const data = await list();
+    profiles = data.profiles ?? [];
+    render();
+  }
+  return { load };
+}
