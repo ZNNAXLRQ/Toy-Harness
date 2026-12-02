@@ -80,3 +80,80 @@
 .sidebar nav a { border: 1px solid transparent; border-radius: 999px; }
 .sidebar nav a:hover, .sidebar nav a[aria-current] { border-color: var(--line); }
 .sidebar-foot { border-radius: 999px; }
+
+/* One rounded select interaction shared by every real Web page.  The native
+   <select> stays the labelled, focusable control; select-control.js adds the
+   rounded chevron and the rounded popup listbox. */
+.select-control {
+  position: relative;
+  display: inline-block;
+  max-inline-size: 100%;
+  vertical-align: middle;
+}
+.select-control > select {
+  appearance: none;
+  -webkit-appearance: none;
+  inline-size: 100%;
+  max-inline-size: 100%;
+  padding-inline-end: 2.4em;
+  border-radius: 999px;
+  cursor: pointer;
+  text-overflow: ellipsis;
+}
+.select-control > select:disabled { cursor: not-allowed; }
+.select-control::after {
+  content: "";
+  position: absolute;
+  inset-block-start: 50%;
+  inset-inline-end: 15px;
+  inline-size: 7px;
+  block-size: 7px;
+  border-inline-end: 1.6px solid var(--muted, #5d697a);
+  border-block-end: 1.6px solid var(--muted, #5d697a);
+  transform: translateY(-70%) rotate(45deg);
+  pointer-events: none;
+}
+.select-control[data-open="true"]::after { transform: translateY(-25%) rotate(-135deg); }
+.select-control:has(> select:disabled)::after { opacity: .45; }
+label.field:has(> .select-control > select:empty) { display: none; }
+
+.select-menu {
+  position: fixed;
+  z-index: 60;
+  display: grid;
+  gap: 2px;
+  max-inline-size: calc(100vw - 20px);
+  max-block-size: min(320px, 50dvh);
+  margin: 0;
+  padding: 6px;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  border: 1px solid var(--line, #e0e4e9);
+  border-radius: 16px;
+  background: var(--surface, #fff);
+  box-shadow: 0 10px 26px #1f2d3d26, 0 2px 6px #1f2d3d14;
+}
+.select-option {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-block-size: 34px;
+  padding: 6px 14px;
+  border-radius: 999px;
+  color: inherit;
+  cursor: pointer;
+  font-size: 13px;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+.select-option[data-active="true"] { background: var(--neutral, #ecf0f3); }
+.select-option[aria-selected="true"] { font-weight: 700; }
+.select-option[aria-selected="true"]::after { content: "✓"; margin-inline-start: auto; color: var(--primary, #475464); }
+.select-option[aria-selected="true"][data-active="true"] { background: var(--info, #dbe6f5); }
+.select-option[aria-disabled="true"] { opacity: .45; cursor: not-allowed; }
+
+@media (max-width: 380px) {
+  .select-menu { border-radius: 14px; }
+  .select-option { padding-inline: 12px; }
+}

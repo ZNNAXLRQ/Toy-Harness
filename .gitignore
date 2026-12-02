@@ -22,3 +22,7 @@ data/
 # 本地工作流和编辑器配置
 /.local-workflow/
 /.vscode/
+
+# 本机运行产物（验收/测试日志与 PID 文件不进入版本库）
+/*.log
+/*.pid

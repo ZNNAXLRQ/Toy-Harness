@@ -70,6 +70,12 @@ input { border-radius: 12px; } input[type="search"] { background: var(--subtle);
 label.field:has(> select:empty) { display: none; }
 .record-table tbody tr:hover > :is(th, td) { background: #fbfcfd; }
 
+#operation-notice { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
+#operation-notice .button { min-height: 30px; }
+.operation-item[data-focused="true"] { outline: 2px solid #416f9a; outline-offset: 3px; background: var(--surface); }
+.operation-item[data-requires-approval="true"] { border-color: #e4c79a; }
+.operation-item .operation-link { font-weight: 700; }
+
 @media (max-width: 650px) {
   .panel, .chat-panel { padding: 14px; }
   .actions > a:not(.button), #session-list a, .operation-item .row-head > a { min-height: 34px; }

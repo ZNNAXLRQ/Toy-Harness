@@ -182,5 +182,31 @@ label.field:has(> select:empty) { display: none; }
 /* Settings cards keep a readable measure for the provider form. */
 .provider-form, .provider-form .field { max-width: 720px; }
 .provider-form .notice { padding: 10px 14px; border-radius: 12px; }
+/* Workspace preferences are browser-only; they sit beside the runtime facts so
+   the saved preference and the actual startup directory never look equivalent. */
+.workspace-prefs { display: grid; gap: 10px; margin-top: 16px; }
+.workspace-prefs > .section-head { margin-bottom: 0; }
+.workspace-prefs .field.grow { flex: 1 1 220px; }
+.workspace-prefs .notice { padding: 10px 14px; border-radius: 12px; }
+#workspace-precedence { margin-bottom: 0; }
 [role="tab"][aria-selected="true"] { box-shadow: 0 1px 2px #1f2d3d1a; }
 @media (max-width: 650px) { .provider-form, .provider-form .field { max-width: none; } }
+
+/* Selectable model profiles: server-managed names only, no endpoint or key. */
+.model-profiles { display: grid; gap: 10px; margin-top: 18px; padding-top: 14px; border-top: 1px solid var(--line); }
+.model-profiles .section-head { margin-bottom: 0; }
+.profile-list { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
+.profile-item {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0;
+  padding: 9px 12px; border: 1px solid var(--line); border-radius: 14px; background: var(--subtle);
+}
+.profile-item strong { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.profile-item .meta { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.profile-item .button { margin-inline-start: auto; }
+.profile-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(190px, 100%), 1fr)); gap: 10px; }
+#profile-form { padding: 14px; border: 1px solid var(--line); border-radius: 16px; background: var(--surface); }
+#profile-form .actions { justify-content: flex-start; }
+@media (max-width: 650px) {
+  .profile-item .button { margin-inline-start: 0; }
+  #profile-form { padding: 11px; }
+}

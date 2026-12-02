@@ -8,21 +8,46 @@ from fastapi.responses import JSONResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 
-from app.web.provider_settings import ProviderSettingsError, read_settings, write_settings
+from app.common.exception import NotFoundError
+from app.web.provider_settings import (
+    ProviderSettingsError,
+    add_profile,
+    delete_profile,
+    read_profiles,
+    read_settings,
+    update_profile,
+    write_settings,
+)
 from app.web.run_stream import stream_resume, stream_runtime
 from app.web.runtime import (
+    ATTACHMENT_MAX_FILES,
+    ATTACHMENT_MAX_FILE_BYTES,
+    ATTACHMENT_MAX_TOTAL_BYTES,
+    ATTACHMENT_MEDIA_TYPES,
+    ATTACHMENT_TEXT_SUFFIXES,
+    AttachmentError,
     ApprovalConflict,
     ApprovalNotFound,
+    ModelProfileError,
+    PERMISSIONS,
     ProviderUnavailable,
     RunConflict,
     RunNotFound,
     Runtime,
     ToolSelectionError,
     TurnConflict,
+    validate_attachments,
 )
 
 STATIC = Path(__file__).resolve().parents[2] / "static"
 LOCAL_HOST = re.compile(r"(?:localhost|127\.0\.0\.1|\[::1\])(?::[0-9]{1,5})?", re.IGNORECASE)
+
+
+class AttachmentRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    name: str = Field(min_length=1, max_length=160)
+    media_type: str | None = Field(default=None, max_length=128)
+    content: str = Field(max_length=200_000)
 
 
 class RunRequest(BaseModel):
@@ -30,6 +55,17 @@ class RunRequest(BaseModel):
     prompt: str = Field(min_length=1, max_length=8192)
     tools: list[str] | None = Field(default=None, max_length=32)
     session_id: str | None = Field(default=None, min_length=1, max_length=128)
+    # Stable server-managed profile id only: never a key, endpoint or model name.
+    profile_id: str | None = Field(default=None, min_length=1, max_length=64)
+    permission: Literal["read_only", "workspace_write", "full_access"] | None = None
+    attachments: list[AttachmentRequest] | None = Field(default=None, max_length=32)
+
+
+class ProfileRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, str_strip_whitespace=True)
+    label: str = Field(min_length=1, max_length=80)
+    model: str = Field(min_length=1, max_length=2048)
+    provider: Literal["openai-compatible", "custom-gateway"] | None = None
 
 
 class DecisionRequest(BaseModel):
@@ -83,6 +119,13 @@ def create_app(workspace, *, offline=False, fake_provider_factory=None, provider
                 types = request.headers.getlist("content-type")
                 if len(types) != 1 or types[0].split(";", 1)[0].strip().lower() != "application/json":
                     return reject(415, "json_required")
+            if request.url.path.startswith("/api/model-profiles") and request.method in {"POST", "PUT", "DELETE"}:
+                if origins != [expected_origin]:
+                    return reject(403, "origin_required")
+                if request.method in {"POST", "PUT"}:
+                    types = request.headers.getlist("content-type")
+                    if len(types) != 1 or types[0].split(";", 1)[0].strip().lower() != "application/json":
+                        return reject(415, "json_required")
             response = await call_next(request)
             response.headers["Cache-Control"] = "no-store"
             return response
@@ -104,7 +147,25 @@ def create_app(workspace, *, offline=False, fake_provider_factory=None, provider
                 "single_turn": True, "tool_policy": "read_only",
                 "event_delivery": "with_result", "session_resume": False,
                 "approval_queue": True, "approval_resume": True, "audit": True,
-                "subagents": True,
+                "subagents": True, "subagent_write": True, "subagent_background": True,
+                "model_profiles": True,
+                "permissions": [dict(PERMISSIONS[key]) for key in
+                                ("read_only", "workspace_write", "full_access")],
+                "authorization": {
+                    "scope": "workspace_root",
+                    "extra_directories": [],
+                    "outside_workspace": "rejected",
+                    "note": ("当前 Web 只授权启动参数指定的工作区根目录，没有额外授权目录；"
+                             "区外路径始终拒绝，工作区放权不会扩展到根目录之外。"),
+                },
+                "attachments": {
+                    "max_files": ATTACHMENT_MAX_FILES,
+                    "max_file_bytes": ATTACHMENT_MAX_FILE_BYTES,
+                    "max_total_bytes": ATTACHMENT_MAX_TOTAL_BYTES,
+                    "media_types": list(ATTACHMENT_MEDIA_TYPES),
+                    "text_extensions": sorted(ATTACHMENT_TEXT_SUFFIXES),
+                    "note": "当前 Provider 只接受文本/代码附件；媒体附件会被拒绝，也不会外连。",
+                },
             },
         }
 
@@ -122,6 +183,47 @@ def create_app(workspace, *, offline=False, fake_provider_factory=None, provider
             return write_settings(payload, provider_env_file) if provider_env_file else write_settings(payload)
         except (ProviderSettingsError, ValueError, TypeError):
             return reject(422, "invalid_provider_settings")
+
+    def profiles_path():
+        return provider_env_file
+
+    @app.get("/api/model-profiles")
+    def model_profiles():
+        try:
+            path = profiles_path()
+            return read_profiles(path, offline=runtime.offline) if path else read_profiles(offline=runtime.offline)
+        except (ProviderSettingsError, ValueError, TypeError):
+            return reject(422, "invalid_provider_settings")
+
+    @app.post("/api/model-profiles")
+    def create_model_profile(body: ProfileRequest):
+        try:
+            path = profiles_path()
+            profile = (add_profile(body.model_dump(), path, offline=runtime.offline) if path
+                       else add_profile(body.model_dump(), offline=runtime.offline))
+        except (ProviderSettingsError, ValueError, TypeError):
+            return reject(422, "invalid_model_profile")
+        return {"profile": profile}
+
+    @app.put("/api/model-profiles/{profile_id}")
+    def edit_model_profile(profile_id: str, body: ProfileRequest):
+        try:
+            path = profiles_path()
+            profile = (update_profile(profile_id, body.model_dump(), path, offline=runtime.offline) if path
+                       else update_profile(profile_id, body.model_dump(), offline=runtime.offline))
+        except (ProviderSettingsError, ValueError, TypeError):
+            return reject(422, "invalid_model_profile")
+        return {"profile": profile}
+
+    @app.delete("/api/model-profiles/{profile_id}")
+    def remove_model_profile(profile_id: str):
+        try:
+            path = profiles_path()
+            result = (delete_profile(profile_id, path, offline=runtime.offline) if path
+                      else delete_profile(profile_id, offline=runtime.offline))
+        except (ProviderSettingsError, ValueError, TypeError):
+            return reject(422, "invalid_model_profile")
+        return result
 
     @app.get("/api/tools")
     def tools():
@@ -192,6 +294,13 @@ def create_app(workspace, *, offline=False, fake_provider_factory=None, provider
             return reject(404, "not_found")
         return {"subagent": row}
 
+    @app.post("/api/subagents/{run_id}/cancel")
+    def cancel_subagent(run_id: str):
+        try:
+            return {"subagent": runtime.cancel_subagent(run_id)}
+        except NotFoundError:
+            return reject(404, "not_found")
+
     @app.get("/api/runs/{run_id}/subagents")
     def run_subagents(run_id: str):
         try:
@@ -223,7 +332,8 @@ def create_app(workspace, *, offline=False, fake_provider_factory=None, provider
             return reject(404, "not_found")
         except ApprovalConflict:
             return reject(409, "conflict")
-        return {"approval": runtime.approval_view(approval), "resume_required": True}
+        view = runtime.approval_view(approval)
+        return {"approval": view, "resume_required": view["resume_required"]}
 
     @app.post("/api/sessions/{session_id}/approvals/{approval_id}")
     @app.post("/api/sessions/{session_id}/approvals/{approval_id}/decision")
@@ -235,8 +345,9 @@ def create_app(workspace, *, offline=False, fake_provider_factory=None, provider
             return reject(404, "not_found")
         except ApprovalConflict:
             return reject(409, "conflict")
-        return {"session_id": session_id, "approval": runtime.approval_view(approval),
-                "resume_required": True}
+        view = runtime.approval_view(approval)
+        return {"session_id": session_id, "approval": view,
+                "resume_required": view["resume_required"]}
 
     @app.post("/api/runs/{run_id}/approvals/{approval_id}")
     @app.post("/api/runs/{run_id}/approvals/{approval_id}/decision")
@@ -256,17 +367,28 @@ def create_app(workspace, *, offline=False, fake_provider_factory=None, provider
             return reject(404, "not_found")
         except ApprovalConflict:
             return reject(409, "conflict")
-        return {"run_id": run_id, "approval": runtime.approval_view(approval),
-                "resume_required": True}
+        view = runtime.approval_view(approval)
+        return {"run_id": run_id, "approval": view,
+                "resume_required": view["resume_required"]}
 
     @app.post("/api/runs")
     def run(body: RunRequest):
         # A synchronous route runs the blocking Provider and Agent in a worker thread.
         try:
-            status, result = runtime.run(body.prompt, body.tools, session_id=body.session_id)
+            attachments = validate_attachments(
+                [item.model_dump() for item in body.attachments] if body.attachments else None)
+        except AttachmentError as error:
+            return reject(422, str(error))
+        try:
+            status, result = runtime.run(
+                body.prompt, body.tools, session_id=body.session_id,
+                permission=body.permission or "read_only", profile_id=body.profile_id,
+                attachments=attachments)
             return JSONResponse(result, status_code=status)
         except ProviderUnavailable:
             return reject(503, "provider_unavailable")
+        except ModelProfileError as error:
+            return reject(422, str(error) or "unknown_model_profile")
         except ToolSelectionError:
             return reject(422, "invalid_request")
         except RunConflict:
@@ -277,12 +399,23 @@ def create_app(workspace, *, offline=False, fake_provider_factory=None, provider
     @app.post("/api/runs/stream")
     def run_stream(body: RunRequest):
         try:
-            tools = runtime.tools_for(body.tools)
+            attachments = validate_attachments(
+                [item.model_dump() for item in body.attachments] if body.attachments else None)
+        except AttachmentError as error:
+            return reject(422, str(error))
+        try:
+            permission = body.permission or "read_only"
+            runtime.profile_for(body.profile_id)
+            tools = runtime.tools_for(body.tools, permission)
             return StreamingResponse(
-                stream_runtime(runtime, body.prompt, tools, body.session_id),
+                stream_runtime(runtime, body.prompt, tools, body.session_id,
+                               permission=permission, profile_id=body.profile_id,
+                               attachments=attachments),
                 media_type="text/event-stream",
                 headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
             )
+        except ModelProfileError as error:
+            return reject(422, str(error) or "unknown_model_profile")
         except ToolSelectionError:
             return reject(422, "invalid_request")
         except ProviderUnavailable:

@@ -93,7 +93,7 @@ async function evaluateIn(run, expression) {
   return result.value;
 }
 
-async function offlineServer(t) {
+async function offlineServer(t, { profiles = [] } = {}) {
   ensureProjectEnvironment();
   const reservation = createServer().listen(0, '127.0.0.1');
   await once(reservation, 'listening');
@@ -104,10 +104,20 @@ async function offlineServer(t) {
   const logPath = join(temp, 'server.log');
   await mkdir(workspace);
   await writeFile(join(workspace, 'hello.txt'), 'hello Web UI');
+  // Every test process gets its own managed model settings file.  The browser
+  // cases therefore never read or write the checkout's real .env, and a model
+  // profile created by a run is removed with this temporary directory.
+  const providerEnvFile = join(temp, 'provider.env');
+  const envLines = [`MODEL=${JSON.stringify('fake-default-model')}`];
+  if (profiles.length) {
+    envLines.push(`MODEL_PROFILES=${JSON.stringify(JSON.stringify(profiles))}`);
+  }
+  await writeFile(providerEnvFile, `${envLines.join('\n')}\n`, 'utf8');
   const { command, args: commandArgs } = pythonLauncher();
   const log = await open(logPath, 'w');
   const server = spawn(command, [...commandArgs, 'app.web', '--workspace', workspace,
-    '--offline', '--port', String(port)], { cwd: repo, stdio: ['ignore', log.fd, log.fd] });
+    '--offline', '--port', String(port), '--provider-env-file', providerEnvFile],
+  { cwd: repo, stdio: ['ignore', log.fd, log.fd] });
   let launchError;
   server.once('error', (error) => { launchError = error; });
   await log.close();
@@ -182,6 +192,27 @@ async function terminateProcessTree(child) {
   await Promise.race([exited, sleep(10_000)]);
 }
 
+// Node's `rm` retries a locked path with exponential backoff, so a Chromium
+// profile still holding a memory-mapped spellcheck dictionary burns ~100s and
+// then fails a case whose assertions already passed.  Retry on a short fixed
+// cadence instead, and treat a still-locked temp tree as reclaimable by the OS
+// rather than a test failure.
+const PROFILE_CLEANUP_TIMEOUT_MS = 15_000;
+const PROFILE_CLEANUP_RETRY_MS = 200;
+
+async function removeProfile(dir, { timeoutMs = PROFILE_CLEANUP_TIMEOUT_MS } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    try {
+      await rm(dir, { recursive: true, force: true });
+      return true;
+    } catch {
+      if (Date.now() >= deadline) return false;
+      await sleep(PROFILE_CLEANUP_RETRY_MS);
+    }
+  }
+}
+
 async function browser(t, executable) {
   const profile = await mkdtemp(join(tmpdir(), 'toy-harness-browser-'));
   const logPath = join(profile, 'chrome-stderr.log');
@@ -192,9 +223,14 @@ async function browser(t, executable) {
   await log.close();
   let launchError;
   process.once('error', (error) => { launchError = error; });
+  let shutdown;
+  // Shutdown runs in this hook before the socket is closed below, so the
+  // graceful `Browser.close` still has a live DevTools session to use.  A
+  // failed launch never defines it, and then the hard kill is the cleanup.
   t.after(async () => {
+    if (shutdown) { await shutdown(); return; }
     await terminateProcessTree(process);
-    await rm(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    await removeProfile(profile);
   });
   let started;
   try {
@@ -233,6 +269,16 @@ async function browser(t, executable) {
   const pending = new Map();
   const exceptions = [];
   const requests = [];
+  const listeners = new Map();
+  // Session-scoped CDP events (for example Fetch.requestPaused) are delivered
+  // through an explicit listener so a case can intercept one request without
+  // changing the application under test.
+  const on = (method, handler) => {
+    const handlers = listeners.get(method) ?? new Set();
+    handlers.add(handler);
+    listeners.set(method, handlers);
+    return () => handlers.delete(handler);
+  };
   // A crashed renderer or a closed DevTools socket would otherwise leave every
   // outstanding command pending forever and hang the whole acceptance run, so
   // pending commands are failed loudly instead of waiting on a dead session.
@@ -247,6 +293,9 @@ async function browser(t, executable) {
     const message = JSON.parse(data);
     if (message.method === 'Runtime.exceptionThrown') exceptions.push(message.params.exceptionDetails);
     if (message.method === 'Network.requestWillBeSent') requests.push(message.params.request);
+    for (const handler of listeners.get(message.method) ?? []) {
+      Promise.resolve().then(() => handler(message.params)).catch(() => undefined);
+    }
     if (!pending.has(message.id)) return;
     const [resolve, reject] = pending.get(message.id);
     pending.delete(message.id);
@@ -285,7 +334,14 @@ async function browser(t, executable) {
     await run('Network.enable');
     return run;
   };
-  return { tab, exceptions, requests };
+  shutdown = async () => {
+    // Chrome flushes and unmaps its profile (including spellcheck dictionaries)
+    // only on a clean shutdown; the kill below covers a wedged renderer.
+    await Promise.race([command('Browser.close').catch(() => undefined), sleep(5_000)]);
+    await terminateProcessTree(process);
+    await removeProfile(profile);
+  };
+  return { tab, exceptions, requests, on };
 }
 
 test('browser executable resolution honors the explicit path and fails loudly when absent', async (t) => {
@@ -377,6 +433,10 @@ test('browser: real Web lifecycle, search navigation, current-session settings a
   assert.equal(history.web.length, 1);
   assert.equal(history.web[0].id, sessionId);
   assert.equal(history.web[0].turns[0].prompt, 'first real message');
+  // DSH-style first-prompt naming: the browser derives a short title from the
+  // first non-empty user message without a model request.
+  assert.equal(history.web[0].title, 'first real message');
+  assert.equal(history.web[0].title_source, 'auto');
 
   // In-session search filters the rendered turn anchors in place; it must never
   // append a second list of navigation links above the conversation.
@@ -393,6 +453,9 @@ test('browser: real Web lifecycle, search navigation, current-session settings a
   await setConversationQuery('');
   assert.equal(await visibleTurns(), 2);
   assert.equal(await text('#conversation-results'), '');
+  // A later round never renames the session: only the first prompt names it.
+  assert.equal(await evaluate('JSON.parse(sessionStorage.getItem("toy-harness.web.sessions.v3")).web[0].title'),
+    'first real message');
 
   // The shared sidebar keeps markup order for both paint and Tab order, and the
   // workspace search sits under the "工作区" heading, above the history list.
@@ -418,10 +481,13 @@ test('browser: real Web lifecycle, search navigation, current-session settings a
   assert.match(await text('#current-session-summary'), /2/);
   await evaluate('document.querySelector("#current-session-name").value = "renamed session"; document.querySelector("#current-session-form").requestSubmit()');
   await until(() => text('#current-session-summary').then((value) => value.includes('renamed session')), 'session renamed');
+  assert.match(await text('#current-session-summary'), /手动重命名/);
+  assert.equal(await evaluate('JSON.parse(sessionStorage.getItem("toy-harness.web.sessions.v3")).web[0].title_source'), 'manual');
   assert.equal(await evaluate('JSON.parse(sessionStorage.getItem("toy-harness.web.sessions.v3")).web[0].title'), 'renamed session');
   await run('Page.reload');
   await ready('settings');
   assert.match(await text('#current-session-summary'), /renamed session/);
+  assert.match(await text('#current-session-summary'), /手动重命名/);
 
   // Global workspace search uses the compact operation-style result capsule:
   // name, type, status and owning session in one focusable link.
@@ -468,7 +534,7 @@ test('browser: real Web lifecycle, search navigation, current-session settings a
   await ready('settings');
   assert.match(await evaluate('location.search'), new RegExp(`session=${encodeURIComponent(sessionId)}`));
   assert.match(await text('#current-session-summary'), /renamed session/);
-  assert.equal(await evaluate('JSON.parse(sessionStorage.getItem("toy-harness.web.sessions.v3")).web[0].title'), '新会话');
+  assert.equal(await evaluate('JSON.parse(sessionStorage.getItem("toy-harness.web.sessions.v3")).web[0].title'), 'second real message');
   assert.equal(await evaluate('JSON.parse(sessionStorage.getItem("toy-harness.web.sessions.v3")).web[1].title'), 'renamed session');
   assert.doesNotMatch(await text('body'), /demo|演示/i);
 
@@ -524,6 +590,260 @@ test('browser: real Web lifecycle, search navigation, current-session settings a
 
   assert.deepEqual(exceptions, []);
   assert.ok(requests.some(({ url }) => url === `${origin}/api/runtime`));
+});
+
+test('browser: detail history switches sessions, first-prompt titles persist and workspace preferences stay browser-only', {
+  timeout: 240_000,
+}, async (t) => {
+  assert.equal(typeof WebSocket, 'function', 'Browser acceptance requires Node.js 22+');
+  const { origin } = await offlineServer(t);
+  const { tab, exceptions } = await browser(t, browserExecutable());
+  const run = await tab();
+  const evaluate = (expression) => evaluateIn(run, expression);
+  const text = (selector) => evaluate(`document.querySelector(${JSON.stringify(selector)})?.textContent ?? ''`);
+  const json = (value) => JSON.stringify(value);
+  const ready = (page) => until(() => evaluate(`document.querySelector('#page[data-page="${page}"]:not([hidden])[aria-busy="false"]') !== null`), page);
+  const navigate = async (path, page) => { await run('Page.navigate', { url: `${origin}${path}` }); await ready(page); };
+  const settled = () => until(() => evaluate('!document.querySelector("#send").disabled'), 'run settled');
+  const send = async (prompt) => {
+    await evaluate(`document.querySelector('#message').value = ${json(prompt)};
+      document.querySelector('#composer').requestSubmit()`);
+    await settled();
+  };
+  const store = () => evaluate('JSON.parse(sessionStorage.getItem("toy-harness.web.sessions.v3"))');
+
+  // First prompt names the session; a later round never renames it.
+  await navigate('/html/index.html?mode=web#new-session', 'chat');
+  await send('Plan release checklist');
+  await until(() => text('#session-history').then((value) => value.includes('Plan release checklist')), 'auto title in history');
+  const firstId = await evaluate('document.querySelector("#session-history a").dataset.sessionId');
+  let data = await store();
+  assert.equal(data.web[0].title, 'Plan release checklist');
+  assert.equal(data.web[0].title_source, 'auto');
+  await send('and add a follow-up task');
+  data = await store();
+  assert.equal(data.web[0].title, 'Plan release checklist');
+  assert.equal(data.web[0].turns.length, 2);
+
+  // A second session receives its own first-prompt title.
+  await navigate('/html/index.html?mode=web#new-session', 'chat');
+  await send('Triage flaky tests');
+  await until(() => evaluate('document.querySelectorAll("#session-history a").length === 2'), 'two sessions');
+  const secondId = (await evaluate('[...document.querySelectorAll("#session-history a")].map((link) => link.dataset.sessionId)'))
+    .find((id) => id !== firstId);
+  data = await store();
+  assert.equal(data.web.find((session) => session.id === secondId).title, 'Triage flaky tests');
+  assert.equal(data.web.find((session) => session.id === secondId).title_source, 'auto');
+
+  // Without a session parameter the detail page keeps its empty state while the
+  // left history column remains the switcher.
+  await navigate('/html/sessions.html?mode=web', 'sessions');
+  assert.equal(await evaluate('document.querySelector("#session-empty").checkVisibility()'), true);
+  assert.equal(await evaluate('document.querySelector("#session-detail-content").checkVisibility()'), false);
+  assert.equal(await evaluate('document.querySelector("#session-chat-link").checkVisibility()'), false);
+  assert.equal(await evaluate('document.querySelector("#session-history").checkVisibility()'), true);
+  assert.equal(await evaluate('document.querySelectorAll("#session-history a").length'), 2);
+  assert.equal(await evaluate('document.querySelectorAll("#session-history a[aria-current]").length'), 0);
+
+  // Clicking history on the detail page stays on sessions.html and swaps detail.
+  await evaluate(`document.querySelector('#session-history a[data-session-id="${firstId}"]').click()`);
+  await until(() => evaluate(`new URL(location.href).searchParams.get('session') === ${json(firstId)}`), 'detail session url');
+  await ready('sessions');
+  assert.match(await evaluate('location.pathname'), /\/html\/sessions\.html$/);
+  assert.equal(await evaluate('document.querySelector("#session-history a[aria-current=page]").dataset.sessionId'), firstId);
+  assert.match(await text('#session-summary'), /Plan release checklist/);
+  assert.match(await text('#session-summary'), /首条消息自动概括/);
+  const chatHref = await evaluate('document.querySelector("#session-chat-link").href');
+  assert.match(chatHref, /\/html\/index\.html\?/);
+  assert.match(chatHref, new RegExp(`session=${encodeURIComponent(firstId)}`));
+  const layout = await evaluate(`(() => {
+    const head = document.querySelector('.session-detail .section-head');
+    const link = document.querySelector('#session-chat-link');
+    const title = document.querySelector('#sessions-title');
+    const headRect = head.getBoundingClientRect();
+    const linkRect = link.getBoundingClientRect();
+    return {
+      lastChild: head.lastElementChild === link,
+      rightAligned: Math.abs(headRect.right - linkRect.right) <= 1,
+      afterTitle: linkRect.left >= title.getBoundingClientRect().right,
+      contextLink: document.querySelector('a[href="#context"]') !== null,
+      checkpointCard: document.querySelector('#checkpoint-rollback') !== null,
+    };
+  })()`);
+  assert.equal(layout.lastChild, true, 'chat link closes the current-session title row');
+  assert.equal(layout.rightAligned, true, 'chat link sits at the right edge');
+  assert.equal(layout.afterTitle, true, 'chat link follows the title');
+  assert.equal(layout.contextLink, false);
+  assert.equal(layout.checkpointCard, false);
+
+  // Manual rename wins immediately, survives a reload and is never replaced by
+  // the automatic first-message summary.
+  await evaluate('document.querySelector("#session-name").value = "Manual release plan"; document.querySelector("#session-rename-form").requestSubmit()');
+  await until(() => text('#session-rename-status').then((value) => value.includes('已保存会话名称')), 'rename saved');
+  data = await store();
+  assert.equal(data.web.find((session) => session.id === firstId).title, 'Manual release plan');
+  assert.equal(data.web.find((session) => session.id === firstId).title_source, 'manual');
+  assert.match(await text('#session-history'), /Manual release plan/);
+  await run('Page.reload');
+  await ready('sessions');
+  assert.match(await text('#session-summary'), /Manual release plan/);
+  assert.match(await text('#session-summary'), /手动重命名/);
+  assert.equal(await evaluate('document.querySelector("#session-history a[aria-current=page]").dataset.sessionId'), firstId);
+
+  // Switching to the other session from the detail history swaps the card and
+  // keeps that session's own automatic title after a reload.
+  await evaluate(`document.querySelector('#session-history a[data-session-id="${secondId}"]').click()`);
+  await until(() => evaluate(`new URL(location.href).searchParams.get('session') === ${json(secondId)}`), 'second detail session');
+  await ready('sessions');
+  assert.match(await text('#session-summary'), /Triage flaky tests/);
+  assert.equal(await evaluate('document.querySelector("#session-history a[aria-current=page]").dataset.sessionId'), secondId);
+  assert.doesNotMatch(await text('#session-summary'), /Manual release plan/);
+  await run('Page.reload');
+  await ready('sessions');
+  assert.match(await text('#session-summary'), /Triage flaky tests/);
+  assert.match(await text('#session-summary'), /首条消息自动概括/);
+
+  // A tab upgraded from a build that named every session 「新会话」 already holds
+  // a transcript.  The detail page adopts the title of the earliest non-empty
+  // user message, keeps a typed legacy name, never rewrites the saved
+  // timestamps, and a later round never renames it from its second prompt.
+  const legacyStamp = 1_700_000_000_000;
+  const legacyDefaultId = 'web-legacy-default';
+  const legacyManualId = 'web-legacy-manual';
+  await evaluate(`(() => {
+    const store = JSON.parse(sessionStorage.getItem('toy-harness.web.sessions.v3'));
+    store.web.unshift(
+      { id: ${json(legacyDefaultId)}, title: '新会话', created_at: ${legacyStamp}, updated_at: ${legacyStamp},
+        turns: [
+          { id: 'turn-legacy-1', prompt: 'Review release checklist', response: 'old answer',
+            status: 'completed', events: [] },
+          { id: 'turn-legacy-2', prompt: 'Second prompt', response: 'another answer',
+            status: 'completed', events: [] },
+        ] },
+      { id: ${json(legacyManualId)}, title: 'Legacy manual name', created_at: ${legacyStamp},
+        updated_at: ${legacyStamp}, turns: [
+          { id: 'turn-legacy-3', prompt: 'Unrelated first prompt', response: 'done',
+            status: 'completed', events: [] },
+        ] },
+    );
+    sessionStorage.setItem('toy-harness.web.sessions.v3', JSON.stringify(store));
+  })()`);
+  await navigate(`/html/sessions.html?mode=web&session=${encodeURIComponent(legacyDefaultId)}`, 'sessions');
+  assert.match(await text('#session-summary'), /Review release checklist/);
+  assert.match(await text('#session-summary'), /首条消息自动概括/);
+  assert.doesNotMatch(await text('#session-summary'), /Second prompt/);
+  assert.equal(await evaluate('document.querySelector("#session-name").value'), 'Review release checklist');
+  assert.match(await text('#session-history'), /Review release checklist/);
+  await run('Page.reload');
+  await ready('sessions');
+  assert.match(await text('#session-summary'), /Review release checklist/);
+  assert.match(await text('#session-summary'), /首条消息自动概括/);
+  data = await store();
+  let legacy = data.web.find((session) => session.id === legacyDefaultId);
+  assert.equal(legacy.created_at, legacyStamp);
+  assert.equal(legacy.updated_at, legacyStamp, 'deriving a title must not count as session activity');
+
+  // A legacy typed name still wins; the transcript must not replace it.
+  await navigate(`/html/sessions.html?mode=web&session=${encodeURIComponent(legacyManualId)}`, 'sessions');
+  assert.match(await text('#session-summary'), /Legacy manual name/);
+  assert.match(await text('#session-summary'), /手动重命名/);
+  assert.doesNotMatch(await text('#session-summary'), /Unrelated first prompt/);
+  await run('Page.reload');
+  await ready('sessions');
+  assert.match(await text('#session-summary'), /Legacy manual name/);
+  data = await store();
+  legacy = data.web.find((session) => session.id === legacyManualId);
+  assert.equal(legacy.title, 'Legacy manual name');
+  assert.equal(legacy.updated_at, legacyStamp);
+
+  // Sending the next message keeps the first-message title instead of adopting
+  // the newer prompt, in the UI and in the history written back to storage.
+  await navigate(`/html/index.html?mode=web&session=${encodeURIComponent(legacyDefaultId)}`, 'chat');
+  assert.match(await text('#chat-session'), /Review release checklist/);
+  await send('Third message after upgrade');
+  assert.match(await text('#chat-session'), /Review release checklist/);
+  data = await store();
+  legacy = data.web.find((session) => session.id === legacyDefaultId);
+  assert.equal(legacy.title, 'Review release checklist');
+  assert.equal(legacy.title_source, 'auto');
+  assert.equal(legacy.turns.length, 3);
+
+  // Browser workspace preferences: default plus per-session override, displayed
+  // with the override -> default priority and never claimed to be effective.
+  const defaultPath = 'D:\\projects\\default';
+  const overridePath = 'D:\\projects\\override';
+  await navigate(`/html/sessions.html?mode=web&session=${encodeURIComponent(firstId)}`, 'sessions');
+  assert.equal(await evaluate('document.querySelector("#workspace-session").disabled'), false);
+  await evaluate(`(() => {
+    document.querySelector('#workspace-default').value = ${json(defaultPath)};
+    document.querySelector('#workspace-session').value = ${json(overridePath)};
+    document.querySelector('#workspace-form').requestSubmit();
+  })()`);
+  await until(() => text('#workspace-precedence').then((value) => value.includes(overridePath)), 'workspace preference saved');
+  assert.match(await text('#workspace-precedence'), /当前会话覆盖 → 默认工作区/);
+  assert.match(await text('#workspace-precedence'), /否：浏览器偏好不会提交到运行请求/);
+  assert.match(await text('#workspace-runtime'), /--workspace/);
+  assert.match(await text('#workspace-runtime'), /不会提交到运行或继续请求/);
+  assert.deepEqual(await evaluate('JSON.parse(localStorage.getItem("toy-harness.web.workspace.v1"))'),
+    { default: defaultPath, sessions: { [firstId]: overridePath } });
+  assert.equal(await evaluate('sessionStorage.getItem("toy-harness.web.workspace.v1")'), null);
+
+  await evaluate('document.querySelector("#workspace-clear-session").click()');
+  await until(() => text('#workspace-precedence').then((value) => value.includes(defaultPath) &&
+    !value.includes(overridePath)), 'session override cleared');
+  assert.equal(await evaluate('document.querySelector("#workspace-session").value'), '');
+  assert.match(await text('#workspace-precedence'), /偏好来源默认工作区/);
+  await run('Page.reload');
+  await ready('sessions');
+  assert.equal(await evaluate('document.querySelector("#workspace-default").value'), defaultPath);
+  assert.match(await text('#workspace-precedence'), /偏好来源默认工作区/);
+  await evaluate('document.querySelector("#workspace-clear-default").click()');
+  await until(() => text('#workspace-precedence').then((value) => value.includes('未设置')), 'default workspace cleared');
+  assert.equal(await evaluate('document.querySelector("#workspace-clear-default").disabled'), true);
+
+  // The settings page offers the same browser-only controls beside runtime facts.
+  await navigate(`/html/settings.html?mode=web&session=${encodeURIComponent(firstId)}`, 'settings');
+  await evaluate('document.querySelector("#runtime-tab").click()');
+  await until(() => evaluate('document.querySelector("#runtime-panel").checkVisibility()'), 'runtime tab');
+  const settingsPath = 'D:\\projects\\settings';
+  await evaluate(`(() => {
+    document.querySelector('#workspace-default').value = ${json(settingsPath)};
+    document.querySelector('#workspace-form').requestSubmit();
+  })()`);
+  await until(() => evaluate(`JSON.parse(localStorage.getItem("toy-harness.web.workspace.v1")).default === ${json(settingsPath)}`),
+    'settings workspace preference saved');
+  assert.match(await text('#workspace-precedence'), /偏好来源默认工作区/);
+  assert.match(await text('#workspace-runtime'), /--workspace/);
+  assert.match(await text('#workspace-precedence'), /否：浏览器偏好不会提交到运行请求/);
+
+  // A saved preference does not rename an existing session.
+  await navigate(`/html/index.html?mode=web&session=${encodeURIComponent(firstId)}`, 'chat');
+  await send('message after saving preferences');
+  data = await store();
+  assert.equal(data.web.find((session) => session.id === firstId).title, 'Manual release plan');
+
+  // The detail page still fits a narrow viewport with the history column, the
+  // title-row chat link and the workspace card all reachable.
+  await navigate(`/html/sessions.html?mode=web&session=${encodeURIComponent(firstId)}`, 'sessions');
+  await run('Emulation.setDeviceMetricsOverride', { width: 320, height: 820, deviceScaleFactor: 1, mobile: false });
+  const narrow = await evaluate(`({
+    fits: document.documentElement.scrollWidth <= innerWidth,
+    history: document.querySelector('#session-history').checkVisibility(),
+    chatLink: document.querySelector('#session-chat-link').checkVisibility(),
+    workspace: document.querySelector('#workspace-form').checkVisibility(),
+    offenders: [...document.querySelectorAll('#page *')].filter((node) => {
+      const rect = node.getBoundingClientRect();
+      return rect.width > 0 && rect.right > innerWidth + 0.5;
+    }).slice(0, 5).map((node) => node.className || node.tagName),
+  })`);
+  assert.equal(narrow.fits, true);
+  assert.equal(narrow.history, true);
+  assert.equal(narrow.chatLink, true);
+  assert.equal(narrow.workspace, true);
+  assert.deepEqual(narrow.offenders, []);
+  await run('Emulation.clearDeviceMetricsOverride');
+
+  assert.deepEqual(exceptions, []);
 });
 
 test('browser: real approval queue survives refresh, resumes once and records denial', {
@@ -586,6 +906,37 @@ test('browser: real approval queue survives refresh, resumes once and records de
   await until(() => evaluate(`document.querySelectorAll('#approval-audit [data-audit-id]').length === 2`), 'denial audit');
   assert.equal(await readFile(join(workspace, 'approval-demo.txt'), 'utf8'), 'preserved before denial');
   assert.match(await text('#approval-audit'), /已拒绝/);
+
+  // The demo reuses one call id in both rounds.  A link from an older build only
+  // carries that call id, so it cannot pick a round: keep both candidates
+  // visible, claim nothing and focus nothing.
+  const decided = await evaluate(`[...document.querySelectorAll('#approval-list [data-approval-id]')]
+    .map((row) => ({ id: row.dataset.approvalId, status: row.dataset.status,
+      run: row.dataset.runId, call: row.dataset.callId }))`);
+  assert.equal(decided.length, 2, 'both decided approvals stay in the queue');
+  assert.deepEqual([...new Set(decided.map(({ call }) => call))], ['offline-write-approval']);
+  assert.deepEqual(decided.map(({ status }) => status).sort(), ['approved', 'denied']);
+  assert.equal(new Set(decided.map(({ run }) => run)).size, 2, 'the reused call id belongs to two runs');
+  await navigate(`/html/approvals.html?mode=web&session=${encodeURIComponent(sessionId)}` +
+    '&operation=offline-write-approval#review', 'approvals');
+  await until(() => evaluate(`document.querySelectorAll('#approval-list [data-approval-id]').length === 2`),
+    'ambiguous old link keeps both candidates');
+  assert.doesNotMatch(await text('#approval-notice'), /已定位审批/);
+  assert.match(await text('#approval-notice'), /多个轮次/);
+  assert.equal(await evaluate('document.querySelector("[data-focused=true]") === null'), true,
+    'an ambiguous old link marks no row as located');
+  assert.equal(await evaluate('document.querySelector("#approval-list [aria-current]") === null'), true);
+  assert.equal(await evaluate('document.activeElement?.dataset.approvalId ?? null'), null);
+  // The real approval id disambiguates the same call id and focuses exactly it.
+  const chosen = decided.find(({ status }) => status === 'denied');
+  await navigate(`/html/approvals.html?mode=web&session=${encodeURIComponent(sessionId)}` +
+    `&operation=${encodeURIComponent(chosen.call)}&approval=${encodeURIComponent(chosen.id)}#review`, 'approvals');
+  await until(() => evaluate(`document.querySelectorAll('#approval-list [data-approval-id]').length === 1`),
+    'real approval id isolates one row');
+  await until(() => evaluate(`document.activeElement?.dataset.approvalId === ${JSON.stringify(chosen.id)}`),
+    'isolated approval focused');
+  assert.equal(await text('#approval-notice').then((value) => value.includes(chosen.id)), true);
+  assert.equal(await evaluate('document.querySelector("[data-focused=true]")?.dataset.approvalId'), chosen.id);
   assert.deepEqual(exceptions, []);
 });
 
@@ -605,14 +956,16 @@ test('browser: real subagent delegation streams, shows the summary and re-querie
 
   await navigate('/html/tools.html?mode=web', 'tools');
   await until(() => evaluate('document.querySelector(\'input[aria-label="delegate_task 工具开关"]\') !== null'), 'delegate toggle');
+  assert.match(await text('#tool-list'), /可委派/);
+  assert.match(await text('#tool-list'), /仅父轮/);
   await evaluate('document.querySelector(\'input[aria-label="delegate_task 工具开关"]\').click()');
   assert.equal(await evaluate(`JSON.parse(localStorage.getItem('toy-harness.web.tools.v1')).includes('delegate_task')`), true);
 
   await navigate('/html/index.html?mode=web#new-session', 'chat');
-  await evaluate('document.querySelector("#message").value = "delegate a read-only review"; document.querySelector("#composer").requestSubmit()');
+  await evaluate('document.querySelector("#message").value = "delegate a background review"; document.querySelector("#composer").requestSubmit()');
   await until(() => text('#chat-stream').then((value) => value.includes('Offline delegation finished')), 'parent summary rendered');
   await until(() => evaluate('!document.querySelector("#send").disabled'), 'delegation settled');
-  await until(() => text('#operation-stream').then((value) => value.includes('Offline subagent read-only review complete.')),
+  await until(() => text('#operation-stream').then((value) => value.includes('Offline subagent review complete.')),
     'subagent summary in operations');
   const sessionId = await evaluate('document.querySelector("#session-history a").dataset.sessionId');
   assert.ok(sessionId);
@@ -620,18 +973,26 @@ test('browser: real subagent delegation streams, shows the summary and re-querie
   await navigate(`/html/subagents.html?mode=web&session=${encodeURIComponent(sessionId)}`, 'subagents');
   await until(() => evaluate('document.querySelectorAll("#subagent-list [data-subagent-run-id]").length === 1'),
     'subagent run row');
+  const runId = await evaluate('document.querySelector("#subagent-list [data-subagent-run-id]").dataset.subagentRunId');
+  assert.ok(runId);
   assert.equal(await evaluate('document.querySelector("#subagent-list [data-subagent-run-id]").dataset.status'), 'success');
-  assert.match(await text('#subagent-list'), /Review the workspace read-only/);
-  assert.match(await text('#subagent-results'), /Offline subagent read-only review complete\./);
-  await until(() => text('#subagent-detail').then((value) => value.includes('允许工具')), 'selected subagent detail');
+  assert.match(await text('#subagent-list'), /Review the workspace/);
+  assert.match(await text('#subagent-list'), /授权工具：read_file、list_files/);
+  assert.match(await text('#subagent-list'), /12 tokens · 2 步/);
+  assert.match(await text('#subagent-results'), /Offline subagent review complete\./);
+  await until(() => text('#subagent-detail').then((value) => value.includes('授权工具')), 'selected subagent detail');
   assert.match(await text('#subagent-detail'), /read_file/);
   assert.match(await text('#subagent-detail'), /list_files/);
+  assert.match(await text('#subagent-detail'), /审批状态/);
+  assert.match(await text('#subagent-detail'), /真实用量/);
 
-  // Refresh is a new page load; the process-local run must still be queryable.
+  // Refresh is a new page load; the process-local run must still be queryable
+  // and must not be dispatched a second time.
   await run('Page.reload');
   await ready('subagents');
   await until(() => evaluate('document.querySelectorAll("#subagent-list [data-subagent-run-id]").length === 1'),
     'subagent row after refresh');
+  assert.equal(await evaluate('document.querySelector("#subagent-list [data-subagent-run-id]").dataset.subagentRunId'), runId);
   assert.equal(await evaluate('document.querySelector("#subagent-list [data-subagent-run-id]").dataset.status'), 'success');
   // A second session that never delegates must not inherit session A's run when
   // the scope is switched to the current session: list, results and detail are
@@ -643,7 +1004,7 @@ test('browser: real subagent delegation streams, shows the summary and re-querie
   assert.equal(await evaluate(`JSON.parse(localStorage.getItem('toy-harness.web.tools.v1')).includes('delegate_task')`), false);
 
   await navigate('/html/index.html?mode=web#new-session', 'chat');
-  await evaluate('document.querySelector("#message").value = "plain read-only turn"; document.querySelector("#composer").requestSubmit()');
+  await evaluate('document.querySelector("#message").value = "plain turn"; document.querySelector("#composer").requestSubmit()');
   await until(() => text('#chat-stream').then((value) => value.includes('Offline demonstration finished')),
     'second session turn', 200);
   await until(() => evaluate('!document.querySelector("#send").disabled'), 'second session settled');
@@ -654,22 +1015,931 @@ test('browser: real subagent delegation streams, shows the summary and re-querie
   await until(() => evaluate('document.querySelectorAll("#subagent-list [data-subagent-run-id]").length === 1'),
     'workspace-wide run visible from the other session', 200);
   assert.equal(await evaluate('document.querySelector("#subagent-scope").value'), 'all');
-  assert.match(await text('#subagent-results'), /Offline subagent read-only review complete\./);
+  assert.match(await text('#subagent-results'), /Offline subagent review complete\./);
   assert.equal((await text('#subagent-detail')).includes(sessionId), true);
 
   await evaluate('document.querySelector("#subagent-scope").value = "current"; ' +
     'document.querySelector("#subagent-scope").dispatchEvent(new Event("change"))');
   await until(() => text('#subagent-count').then((value) => value === '0 条'), 'current session scope is empty');
   assert.equal(await evaluate('document.querySelectorAll("#subagent-list [data-subagent-run-id]").length'), 0);
-  assert.doesNotMatch(await text('#subagent-results'), /Offline subagent read-only review complete\./);
-  assert.doesNotMatch(await text('#subagent-list'), /Review the workspace read-only/);
+  assert.doesNotMatch(await text('#subagent-results'), /Offline subagent review complete\./);
+  assert.doesNotMatch(await text('#subagent-list'), /Review the workspace/);
   assert.equal((await text('#subagent-detail')).includes(sessionId), false);
-  assert.doesNotMatch(await text('#subagent-detail'), /Review the workspace read-only/);
+  assert.doesNotMatch(await text('#subagent-detail'), /Review the workspace/);
 
   await evaluate('document.querySelector("#subagent-scope").value = "all"; ' +
     'document.querySelector("#subagent-scope").dispatchEvent(new Event("change"))');
   await until(() => text('#subagent-count').then((value) => value === '1 条'), 'workspace scope restores the run');
-  assert.match(await text('#subagent-results'), /Offline subagent read-only review complete\./);
-  assert.match(await text('#subagent-detail'), /允许工具/);
+  assert.match(await text('#subagent-results'), /Offline subagent review complete\./);
+  assert.match(await text('#subagent-detail'), /授权工具/);
+  assert.deepEqual(exceptions, []);
+});
+
+test('browser: refresh restores the latest round and queue deep links target operations and approvals', {
+  timeout: 300_000,
+}, async (t) => {
+  assert.equal(typeof WebSocket, 'function', 'Browser acceptance requires Node.js 22+');
+  const { origin } = await offlineServer(t);
+  const { tab, exceptions } = await browser(t, browserExecutable());
+  const run = await tab();
+  const evaluate = (expression) => evaluateIn(run, expression);
+  const text = (selector) => evaluate(`document.querySelector(${JSON.stringify(selector)})?.textContent ?? ''`);
+  const ready = (page) => until(() => evaluate(`document.querySelector('#page[data-page="${page}"]:not([hidden])[aria-busy="false"]') !== null`), page);
+  const navigate = async (path, page) => { await run('Page.navigate', { url: `${origin}${path}` }); await ready(page); };
+  const settled = () => until(() => evaluate('!document.querySelector("#send").disabled'), 'run settled');
+  const send = async (prompt) => {
+    await evaluate(`document.querySelector('#message').value = ${JSON.stringify(prompt)};
+      document.querySelector('#composer').requestSubmit()`);
+    await settled();
+  };
+
+  await navigate('/html/index.html?mode=web#new-session', 'chat');
+  await send('first ordinary round');
+  await until(() => text('#chat-stream').then((value) => value.includes('Offline demonstration finished')), 'first round answer');
+  const sessionId = await evaluate('document.querySelector("#session-history a").dataset.sessionId');
+  assert.ok(sessionId);
+  const firstTurnId = await evaluate(`JSON.parse(sessionStorage.getItem('toy-harness.web.sessions.v3'))
+    .web.find((session) => session.id === ${JSON.stringify(sessionId)}).turns[0].id`);
+  const firstCallIds = await evaluate(`(() => {
+    const turn = JSON.parse(sessionStorage.getItem('toy-harness.web.sessions.v3'))
+      .web.find((session) => session.id === ${JSON.stringify(sessionId)}).turns[0];
+    return [...new Set(turn.events.map((event) => event.call_id).filter(Boolean))];
+  })()`);
+  assert.ok(firstTurnId && firstCallIds.length, 'the first round persisted its turn and call ids');
+
+  // Enable the approval-gated tool only after the ordinary round.
+  await navigate('/html/tools.html?mode=web', 'tools');
+  await until(() => evaluate('document.querySelector(\'input[aria-label="write_file 工具开关"]\') !== null'), 'write toggle');
+  await evaluate('document.querySelector(\'input[aria-label="write_file 工具开关"]\').click()');
+  await navigate(`/html/index.html?mode=web&session=${encodeURIComponent(sessionId)}`, 'chat');
+  await until(() => text('#operation-stream').then((value) => value.includes('list_files')), 'first round operations restored');
+  assert.match(await text('#chat-stream'), /first ordinary round/);
+  assert.equal(await evaluate('document.querySelector("#chat-stream [data-turn-history]") === null'), true, 'one round has no history region yet');
+  // The live round is never duplicated in the archived operation block.
+  assert.equal(await evaluate('document.querySelectorAll("#operation-history [data-operation-id]").length'), 0,
+    'the only round is live, not archived');
+  assert.match(await text('#operation-history'), /还没有历史操作/);
+
+  await send('second approval round');
+  await until(() => text('#chat-stream').then((value) => value.includes('等待审批')), 'second waiting round');
+  const chatLayout = await evaluate(`({
+    current: document.querySelectorAll('#chat-stream [data-turn-region="current"][data-turn-id]').length,
+    history: document.querySelectorAll('#chat-stream [data-turn-history] [data-turn-id]').length,
+    turns: new Set([...document.querySelectorAll('#chat-stream [data-turn-id]')].map((node) => node.dataset.turnId)).size,
+  })`);
+  assert.equal(chatLayout.turns, 2);
+  assert.equal(chatLayout.history, 2, 'previous round has a prompt and an answer in its history region');
+  assert.equal(chatLayout.current, 2, 'the waiting round keeps its prompt and status answer in the current region');
+
+  // The right card archives the previous round under the live one: its links
+  // carry the first round's session, turn and call ids only.
+  const archived = await evaluate(`[...document.querySelectorAll('#operation-history [data-operation-id]')]
+    .map((node) => ({ operation: node.dataset.operationId, session: node.dataset.sessionId,
+      turn: node.dataset.turnId, approval: node.dataset.approvalId,
+      queue: node.dataset.queue, href: node.getAttribute('href') }))`);
+  assert.ok(archived.length > 0, 'the previous round is archived under the current round');
+  assert.equal(archived.every(({ session, turn }) => session === sessionId && turn === firstTurnId), true,
+    'archived links only carry the previous round of this session');
+  assert.equal(archived.every(({ approval }) => approval === ''), true,
+    'the ordinary round archives no approval ids');
+  const firstOperation = archived.find(({ operation, queue }) => queue === 'operation' && firstCallIds.includes(operation));
+  assert.ok(firstOperation, 'a tool call from the first round keeps its own link');
+  assert.match(firstOperation.href, /tasks\.html/);
+  assert.match(firstOperation.href, new RegExp(`turn=${encodeURIComponent(firstTurnId)}`));
+  assert.match(firstOperation.href, new RegExp(`session=${encodeURIComponent(sessionId)}`));
+
+  // A refresh rebuilds the latest round (including its pending approval) while
+  // keeping the previous round under the independent history region.
+  await run('Page.reload');
+  await ready('chat');
+  await until(() => text('#operation-stream').then((value) => value.includes('write_file')), 'restored pending approval operation');
+  assert.match(await text('#chat-stream'), /second approval round/);
+  assert.match(await text('#chat-stream'), /first ordinary round/);
+  assert.equal(await evaluate('document.querySelectorAll("#chat-stream [data-turn-history] [data-turn-id]").length'), 2);
+  // The live round's own link is the approval-queue entry for the real server
+  // approval; the ordinary queue must not expose a second copy of this call.
+  await until(() => evaluate(`document.querySelector('#operation-stream a.operation-link[href*="approvals.html"]') !== null`),
+    'live pending approval link');
+  const pending = await evaluate(`(() => {
+    const link = document.querySelector('#operation-stream a.operation-link[href*="approvals.html"]');
+    const row = link?.closest('[data-operation-id]');
+    return row && { id: row.dataset.operationId, approval: row.dataset.approvalId,
+      href: link.getAttribute('href') };
+  })()`);
+  assert.ok(pending?.approval, 'the live round carries the real approval id');
+  assert.match(pending.href, /approvals\.html/);
+  assert.match(pending.href, new RegExp(`approval=${encodeURIComponent(pending.approval)}`));
+  assert.deepEqual(await evaluate(`[...document.querySelectorAll('#operation-history [data-operation-id]')]
+    .map((node) => [node.dataset.turnId, node.dataset.operationId])`),
+  archived.map(({ turn, operation }) => [turn, operation]), 'refresh rebuilds the same archived history section');
+  const turnIds = await evaluate(`JSON.parse(sessionStorage.getItem('toy-harness.web.sessions.v3'))
+    .web.find((session) => session.id === ${JSON.stringify(sessionId)}).turns.map((turn) => turn.id)`);
+  assert.equal(turnIds.length, 2);
+  // The ordinary queue keeps both rounds but never repeats a call that carries
+  // a real approval id; those calls route to the approval queue instead.
+  await navigate(`/html/tasks.html?mode=web&session=${encodeURIComponent(sessionId)}`, 'tasks');
+  await until(() => evaluate('document.querySelectorAll("#operation-list [data-operation-id]").length > 0'), 'operation rows');
+  assert.equal(await evaluate(`[...document.querySelectorAll('#operation-list [data-operation-id]')]
+    .every((row) => row.dataset.sessionId === ${JSON.stringify(sessionId)})`), true);
+  assert.deepEqual(await evaluate(`[...new Set([...document.querySelectorAll('#operation-list [data-operation-id]')]
+    .map((row) => row.dataset.turnId))].sort()`), turnIds.slice().sort(),
+  'each row belongs to exactly one persisted turn and both turns are represented');
+  assert.equal(await evaluate(`[...document.querySelectorAll('#operation-list [data-operation-id]')]
+    .filter((row) => row.dataset.approvalId !== '').length`), 0,
+  'approval calls are not repeated in the ordinary queue');
+  assert.equal(await evaluate(`[...document.querySelectorAll('#operation-list [data-operation-id]')]
+    .filter((row) => row.dataset.requiresApproval !== 'false').length`), 0,
+  'every ordinary row is a plain operation');
+
+  const ordinary = await evaluate(`(() => {
+    const row = [...document.querySelectorAll('#operation-list [data-operation-id]')]
+      .find((item) => item.dataset.requiresApproval === 'false');
+    return row && { id: row.dataset.operationId, href: row.querySelector('a.operation-link')?.getAttribute('href') ?? '' };
+  })()`);
+  assert.ok(ordinary?.id, 'ordinary operation row');
+  assert.match(ordinary.href, /tasks\.html/);
+  // Keyword search is exclusive: the old substring bug kept every row.
+  await evaluate('document.querySelector("#operation-search").value = "will never match"; ' +
+    'document.querySelector("#operation-search").dispatchEvent(new Event("input"))');
+  await until(() => evaluate('document.querySelectorAll("#operation-list [data-operation-id]").length === 0'),
+    'non-matching keyword hides every row');
+  // A round-unique keyword narrows the queue to that round only.  The turn id is
+  // used instead of the first prompt because that prompt is now the session's
+  // automatic title and the queue search also matches session titles.
+  await evaluate('document.querySelector("#operation-search").value = ' + JSON.stringify(firstTurnId) + '; ' +
+    'document.querySelector("#operation-search").dispatchEvent(new Event("input"))');
+  await until(() => evaluate('document.querySelectorAll("#operation-list [data-operation-id]").length > 0'),
+    'matching keyword restores rows');
+  assert.equal(await evaluate(`[...document.querySelectorAll('#operation-list [data-operation-id]')]
+    .every((row) => row.dataset.turnId === ${JSON.stringify(firstTurnId)})`), true,
+  'a round-unique keyword keeps only the matching round');
+  // Leave the stale keyword behind; the deep link must reset it before focusing.
+  await navigate(ordinary.href.replace(/^.*\/html\//, '/html/'), 'tasks');
+  await until(() => evaluate(`document.activeElement?.dataset.operationId === ${JSON.stringify(ordinary.id)}`), 'ordinary operation focused');
+  assert.equal(await evaluate('document.querySelector("#operation-search").value'), '');
+  assert.equal(await evaluate("document.querySelector('[data-focused=true]')?.dataset.operationId"), ordinary.id);
+  assert.match(await text('#operation-notice'), new RegExp(ordinary.id));
+
+  // A link archived by the chat page focuses exactly that round and operation,
+  // not the newest round's first row.
+  await navigate(firstOperation.href.replace(/^.*\/html\//, '/html/'), 'tasks');
+  await until(() => evaluate(`document.activeElement?.dataset.operationId === ${JSON.stringify(firstOperation.operation)}`),
+    'archived operation focused');
+  assert.equal(await evaluate('document.querySelector("[data-focused=true]")?.dataset.turnId'), firstTurnId);
+  assert.equal(await evaluate("new URLSearchParams(location.search).get('session')"), sessionId);
+  assert.equal(await evaluate("new URLSearchParams(location.search).get('turn')"), firstTurnId);
+  assert.match(await text('#operation-notice'), new RegExp(firstTurnId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+
+  // The live round's approval link lands on the exact server approval and
+  // focuses it; the ordinary queue never offers this call at all.
+  await navigate(`/html/index.html?mode=web&session=${encodeURIComponent(sessionId)}`, 'chat');
+  await until(() => evaluate(`document.querySelector('#operation-stream a.operation-link[href*="approvals.html"]') !== null`),
+    'live approval link');
+  const liveLink = await evaluate(`(() => {
+    const link = document.querySelector('#operation-stream a.operation-link[href*="approvals.html"]');
+    const row = link.closest('[data-operation-id]');
+    return { id: row.dataset.operationId, approval: row.dataset.approvalId, href: link.getAttribute('href') };
+  })()`);
+  assert.equal(liveLink.id, pending.id);
+  assert.equal(liveLink.approval, pending.approval);
+  assert.match(liveLink.href, /approvals\.html/);
+  await evaluate(`document.querySelector('#operation-stream a.operation-link[href*="approvals.html"]').click()`);
+  await ready('approvals');
+  await until(() => evaluate(`document.activeElement?.dataset.approvalId === ${JSON.stringify(pending.approval)}`), 'approval focused');
+  assert.match(await evaluate('location.search'), new RegExp(`approval=${encodeURIComponent(pending.approval)}`));
+  assert.equal(await evaluate('document.querySelector("#approval-filter").value'), '');
+  assert.equal(await evaluate('document.querySelectorAll("#approval-list [data-approval-id]").length'), 1);
+  assert.equal(await text('#approval-notice').then((value) => value.includes(pending.approval)), true);
+  // Approving continues the original run and writes the result back into the
+  // same persisted turn, preserving the session and turn boundary.
+  await evaluate('document.querySelector(\'#approval-list [data-decision="approved"]\').click()');
+  await until(() => evaluate('document.querySelector(\'#approval-list [data-status="approved"]\') !== null'), 'approved row');
+  await until(() => evaluate(`JSON.parse(sessionStorage.getItem('toy-harness.web.sessions.v3'))
+    .web.find((session) => session.id === ${JSON.stringify(sessionId)}).turns.length === 2`), 'two persisted turns');
+  const resumed = await evaluate(`JSON.parse(sessionStorage.getItem('toy-harness.web.sessions.v3'))
+    .web.find((session) => session.id === ${JSON.stringify(sessionId)}).turns[1]`);
+  assert.equal(resumed.id, turnIds[1]);
+  assert.equal(resumed.status, 'completed');
+  assert.match(resumed.response, /Offline demonstration finished/);
+  assert.equal(resumed.run_id, await evaluate('document.querySelector("#approval-list [data-approval-id]").dataset.runId'));
+
+  await navigate(`/html/index.html?mode=web&session=${encodeURIComponent(sessionId)}`, 'chat');
+  assert.match(await text('#chat-stream'), /second approval round/);
+  assert.match(await text('#chat-stream'), /Offline demonstration finished/);
+  assert.equal(await evaluate('document.querySelectorAll("#chat-stream [data-turn-history] [data-turn-id]").length'), 2);
+
+  // With the writer disabled again, a third round archives the approved round;
+  // its archived link must focus the same approval in the approval queue instead
+  // of falling back to the ordinary operation queue.
+  await navigate('/html/tools.html?mode=web', 'tools');
+  await until(() => evaluate('document.querySelector(\'input[aria-label="write_file 工具开关"]\') !== null'), 'write toggle before disable');
+  await evaluate('document.querySelector(\'input[aria-label="write_file 工具开关"]\').click()');
+  assert.equal(await evaluate(`JSON.parse(localStorage.getItem('toy-harness.web.tools.v1')).includes('write_file')`), false);
+  await navigate(`/html/index.html?mode=web&session=${encodeURIComponent(sessionId)}`, 'chat');
+  await send('third ordinary round');
+  await until(() => text('#operation-history').then((value) => value.includes('write_file')), 'approved round archived');
+  const approvalArchive = await evaluate(`(() => {
+    const link = [...document.querySelectorAll('#operation-history [data-operation-id]')]
+      .find((node) => node.dataset.approvalId === ${JSON.stringify(pending.approval)});
+    return link && { operation: link.dataset.operationId, turn: link.dataset.turnId,
+      queue: link.dataset.queue, href: link.getAttribute('href') };
+  })()`);
+  assert.ok(approvalArchive, 'the decided approval keeps its real approval id in the history area');
+  assert.equal(approvalArchive.turn, turnIds[1]);
+  assert.equal(approvalArchive.queue, 'approval');
+  assert.match(approvalArchive.href, /approvals\.html/);
+  assert.match(approvalArchive.href, new RegExp(`approval=${encodeURIComponent(pending.approval)}`));
+  assert.deepEqual(await evaluate(`[...new Set([...document.querySelectorAll('#operation-history [data-turn-id]')]
+    .map((node) => node.dataset.turnId))].sort()`), turnIds.slice().sort(),
+  'both archived rounds stay separate and the live round is not archived');
+  await navigate(approvalArchive.href.replace(/^.*\/html\//, '/html/'), 'approvals');
+  await until(() => evaluate(`document.activeElement?.dataset.approvalId === ${JSON.stringify(pending.approval)}`),
+    'archived approval focused');
+  assert.equal(await evaluate('document.querySelectorAll("#approval-list [data-approval-id]").length'), 1);
+  assert.equal(await text('#approval-notice').then((value) => value.includes(pending.approval)), true);
+
+  // The offline demo reuses the same call id in every round; each round must
+  // keep its own queue row instead of the newest overwriting the older ones.
+  const allTurnIds = await evaluate(`JSON.parse(sessionStorage.getItem('toy-harness.web.sessions.v3'))
+    .web.find((session) => session.id === ${JSON.stringify(sessionId)}).turns.map((turn) => turn.id)`);
+  assert.equal(allTurnIds.length, 3);
+  await navigate(`/html/tasks.html?mode=web&session=${encodeURIComponent(sessionId)}`, 'tasks');
+  await until(() => evaluate('document.querySelectorAll("#operation-list [data-operation-id]").length > 0'), 'three-round rows');
+  assert.deepEqual((await evaluate(`[...document.querySelectorAll('#operation-list [data-operation-id="offline-list"]')]
+    .map((row) => row.dataset.turnId)`)).sort(), allTurnIds.slice().sort(),
+  'a reused call id keeps one queue row per round');
+
+  // A second session keeps its queue rows separate from the first session.
+  await navigate('/html/index.html?mode=web#new-session', 'chat');
+  await send('second session ordinary round');
+  const otherSessionId = await evaluate('document.querySelector("#session-history a").dataset.sessionId');
+  assert.ok(otherSessionId && otherSessionId !== sessionId);
+  // The other session starts its own archive: the first session's two rounds
+  // must not leak into it.
+  await navigate(`/html/index.html?mode=web&session=${encodeURIComponent(otherSessionId)}`, 'chat');
+  assert.equal(await evaluate('document.querySelectorAll("#operation-history [data-operation-id]").length'), 0,
+    'the second session has no archived operations from the first session');
+  assert.match(await text('#operation-history'), /还没有历史操作/);
+  assert.match(await text('#operation-stream'), /Offline demonstration finished|list_files/);
+  await navigate(`/html/tasks.html?mode=web&session=${encodeURIComponent(otherSessionId)}`, 'tasks');
+  await until(() => evaluate('document.querySelectorAll("#operation-list [data-operation-id]").length > 0'), 'second session rows');
+  await evaluate('document.querySelector("#operation-scope").value = "current"; ' +
+    'document.querySelector("#operation-scope").dispatchEvent(new Event("change"))');
+  assert.equal(await evaluate(`[...document.querySelectorAll('#operation-list [data-operation-id]')]
+    .every((row) => row.dataset.sessionId === ${JSON.stringify(otherSessionId)})`), true);
+  assert.equal(await evaluate(`[...document.querySelectorAll('#operation-list [data-operation-id]')]
+    .some((row) => row.dataset.sessionId === ${JSON.stringify(sessionId)})`), false);
+
+  // A link that names a turn but an operation the turn no longer contains is
+  // stale: it must not focus another row of that turn and pass as a match.
+  await navigate(`/html/tasks.html?mode=web&session=${encodeURIComponent(sessionId)}` +
+    `&turn=${encodeURIComponent(allTurnIds[0])}&operation=missing-call`, 'tasks');
+  assert.match(await text('#operation-notice'), /找不到该历史操作/);
+  assert.equal(await evaluate('document.querySelector("[data-focused=true]") === null'), true,
+    'a stale operation link never focuses another row of the same turn');
+  assert.equal(await evaluate('document.activeElement?.dataset.operationId ?? null'), null);
+
+  // Stale queue links from another tab/process show an explicit notice instead
+  // of failing the page or silently showing unrelated data.
+  await navigate('/html/approvals.html?mode=web&session=stale-session&operation=missing-operation&approval=missing-approval', 'approvals');
+  assert.match(await text('#approval-notice'), /找不到该审批记录/);
+  await navigate('/html/tasks.html?mode=web&session=stale-session&operation=missing-operation', 'tasks');
+  assert.match(await text('#operation-notice'), /找不到该历史操作/);
+  assert.deepEqual(exceptions, []);
+});
+
+test('browser: shared rounded selects keep labels, change events, keyboard, disabled state and narrow-screen popups', {
+  timeout: 240_000,
+}, async (t) => {
+  assert.equal(typeof WebSocket, 'function', 'Browser acceptance requires Node.js 22+');
+  const { origin } = await offlineServer(t);
+  const { tab, exceptions } = await browser(t, browserExecutable());
+  const run = await tab();
+  const evaluate = (expression) => evaluateIn(run, expression);
+  const text = (selector) => evaluate(`document.querySelector(${JSON.stringify(selector)})?.textContent ?? ''`);
+  const ready = (page) => until(() => evaluate(`document.querySelector('#page[data-page="${page}"]:not([hidden])[aria-busy="false"]') !== null`), page);
+  const navigate = async (path, page) => { await run('Page.navigate', { url: `${origin}${path}` }); await ready(page); };
+  const pressKey = async (key, code, windowsVirtualKeyCode) => {
+    for (const type of ['rawKeyDown', 'keyUp']) {
+      await run('Input.dispatchKeyEvent', { type, key, code, windowsVirtualKeyCode });
+    }
+  };
+  // A real text-bearing key event is what makes Chrome's native select perform
+  // typeahead; rawKeyDown alone never exercises that default action.
+  const typeKey = async (text, windowsVirtualKeyCode) => {
+    const code = `Key${text.toUpperCase()}`;
+    await run('Input.dispatchKeyEvent', { type: 'keyDown', key: text, code, windowsVirtualKeyCode, text });
+    await run('Input.dispatchKeyEvent', { type: 'keyUp', key: text, code, windowsVirtualKeyCode });
+  };
+
+  const center = (selector) => evaluate(`(() => {
+    const node = document.querySelector(${JSON.stringify(selector)});
+    if (!node) return null;
+    node.scrollIntoView?.({ block: 'center', inline: 'nearest' });
+    const rect = node.getBoundingClientRect();
+    return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+  })()`);
+  const clickPoint = async ({ x, y }) => {
+    await run('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, button: 'none', buttons: 0 });
+    await run('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', buttons: 1, clickCount: 1 });
+    await run('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', buttons: 0, clickCount: 1 });
+  };
+  const click = async (selector) => {
+    const point = await center(selector);
+    assert.ok(point, `clickable ${selector}`);
+    await clickPoint(point);
+  };
+  const expanded = (selector) => evaluate(`document.querySelector(${JSON.stringify(selector)})?.getAttribute('aria-expanded') === 'true'`);
+  const menuState = (selector) => evaluate(`(() => {
+    const select = document.querySelector(${JSON.stringify(selector)});
+    const menu = select && document.getElementById(select.getAttribute('aria-controls'));
+    if (!menu) return null;
+    const rect = menu.getBoundingClientRect();
+    return { hidden: menu.hidden, radius: getComputedStyle(menu).borderRadius,
+      optionRadius: menu.querySelector('[role="option"]') && getComputedStyle(menu.querySelector('[role="option"]')).borderRadius,
+      name: menu.getAttribute('aria-label'), options: menu.querySelectorAll('[role="option"]').length,
+      selected: [...menu.querySelectorAll('[aria-selected="true"]')].map((node) => node.textContent.trim()),
+      rect: { left: rect.left, right: rect.right, top: rect.top, bottom: rect.bottom },
+      viewport: { width: innerWidth, height: innerHeight } };
+  })()`);
+  const openMenu = async (selector) => {
+    await click(selector);
+    await until(() => expanded(selector), `${selector} opens shared listbox`);
+    return menuState(selector);
+  };
+  const clickOption = async (selector, label) => {
+    const point = await evaluate(`(() => {
+      const select = document.querySelector(${JSON.stringify(selector)});
+      const menu = document.getElementById(select.getAttribute('aria-controls'));
+      const node = [...menu.querySelectorAll('[role="option"]')]
+        .find((item) => item.textContent.trim() === ${JSON.stringify(label)});
+      if (!node) return null;
+      const rect = node.getBoundingClientRect();
+      return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+    })()`);
+    assert.ok(point, `${selector} option ${label}`);
+    await clickPoint(point);
+  };
+
+  // Settings mounts one of its selects dynamically, so this page also proves
+  // the shared enhancement reaches controls created after initial parsing.
+  await navigate('/html/settings.html?mode=web', 'settings');
+  await until(() => evaluate('document.querySelector(\'[name="model"]\').options.length > 0'), 'model options');
+  const rounded = await evaluate(`[...document.querySelectorAll('select')].map((select) => ({
+    enhanced: select.dataset.selectEnhanced === 'true',
+    wrapped: select.parentElement?.classList.contains('select-control'),
+    radius: getComputedStyle(select).borderRadius,
+    menu: select.getAttribute('aria-controls'),
+    disabled: select.disabled,
+  }))`);
+  assert.ok(rounded.length >= 3, JSON.stringify(rounded));
+  assert.ok(rounded.every((row) => row.enhanced && row.wrapped && row.radius === '999px' && row.menu),
+    JSON.stringify(rounded));
+
+  const providerMenu = await openMenu('[name="provider"]');
+  assert.equal(providerMenu.hidden, false);
+  assert.equal(providerMenu.radius, '16px');
+  assert.equal(providerMenu.optionRadius, '999px');
+  assert.equal(providerMenu.name, '提供商');
+  assert.deepEqual(providerMenu.selected, ['OpenAI-compatible']);
+  await clickOption('[name="provider"]', '自定义兼容网关');
+  assert.equal(await evaluate('document.querySelector(\'[name="provider"]\').value'), 'custom-gateway');
+  assert.equal(await expanded('[name="provider"]'), false);
+  assert.equal(await evaluate('document.activeElement === document.querySelector(\'[name="provider"]\')'), true,
+    'mouse commit keeps focus on the native select');
+
+  // Closed ArrowDown opens the shared listbox; ArrowDown/Enter commits like the
+  // platform select and keeps the control focused.
+  await evaluate('document.querySelector(\'[name="provider"]\').focus()');
+  await pressKey('ArrowDown', 'ArrowDown', 40);
+  await until(() => expanded('[name="provider"]'), 'ArrowDown opens provider listbox');
+  await pressKey('ArrowDown', 'ArrowDown', 40);
+  await pressKey('Enter', 'Enter', 13);
+  assert.equal(await evaluate('document.querySelector(\'[name="provider"]\').value'), 'openai-compatible');
+  assert.equal(await expanded('[name="provider"]'), false);
+  assert.equal(await evaluate('document.activeElement === document.querySelector(\'[name="provider"]\')'), true,
+    'keyboard commit keeps focus on the native select');
+
+  // Escape closes without changing the value, and the listbox mirrors the
+  // dynamically loaded model options (including the hand-typed sentinel).
+  await evaluate('document.querySelector(\'[name="model"]\').focus()');
+  const modelValue = await evaluate('document.querySelector(\'[name="model"]\').value');
+  await pressKey('ArrowDown', 'ArrowDown', 40);
+  await until(() => expanded('[name="model"]'), 'model listbox');
+  await pressKey('Escape', 'Escape', 27);
+  assert.equal(await expanded('[name="model"]'), false);
+  assert.equal(await evaluate('document.querySelector(\'[name="model"]\').value'), modelValue);
+  assert.equal(await evaluate('document.activeElement === document.querySelector(\'[name="model"]\')'), true,
+    'Escape keeps focus on the native select');
+  const modelOptions = await evaluate('document.querySelector(\'[name="model"]\').options.length');
+  const modelMenu = await openMenu('[name="model"]');
+  assert.equal(modelMenu.options, modelOptions, 'listbox mirrors dynamic options');
+  await clickOption('[name="model"]', '手填模型');
+  assert.equal(await evaluate('document.querySelector(\'[name="model"]\').value'), '__custom__');
+  assert.equal(await evaluate('document.querySelector(\'[name="custom_model"]\').hidden'), false,
+    'the select change event still drives the form');
+
+  // No browser session history in this tab, so the header session selector is
+  // really disabled: neither pointer nor keyboard may open or change it.
+  await navigate('/html/approvals.html?mode=web', 'approvals');
+  assert.equal(await evaluate('document.querySelector("#session-select").disabled'), true);
+  const disabledValue = await evaluate('document.querySelector("#session-select").value');
+  await click('#session-select');
+  assert.equal(await expanded('#session-select'), false);
+  assert.equal(await evaluate('document.querySelector("#session-select").value'), disabledValue);
+  await evaluate('document.querySelector("#session-select").focus()');
+  await pressKey('ArrowDown', 'ArrowDown', 40);
+  await pressKey('Enter', 'Enter', 13);
+  assert.equal(await expanded('#session-select'), false);
+  assert.equal(await evaluate('document.querySelector("#session-select").value'), disabledValue);
+
+  // The shared menu owns letter typeahead: a real text key must not commit the
+  // native select, so Escape can cancel, while Enter commits exactly once.
+  await evaluate(`(() => {
+    const select = document.createElement('select');
+    select.id = 'rounded-dynamic';
+    select.setAttribute('aria-label', 'Dynamic providers');
+    const group = document.createElement('optgroup');
+    group.label = 'Locked';
+    group.disabled = true;
+    group.append(new Option('Disabled child', 'disabled'));
+    const gamma = new Option('Gamma', 'gamma');
+    gamma.disabled = true;
+    select.append(new Option('Alpha', 'alpha', true, true), group, new Option('Beta', 'beta'), gamma);
+    window.__roundedChanges = 0;
+    select.addEventListener('change', () => { window.__roundedChanges += 1; });
+    document.body.append(select);
+    return true;
+  })()`);
+  await until(() => evaluate('document.querySelector("#rounded-dynamic")?.dataset.selectEnhanced === "true"'),
+    'dynamically mounted select is enhanced');
+  const dynamicValue = () => evaluate('document.querySelector("#rounded-dynamic").value');
+  const dynamicChanges = () => evaluate('window.__roundedChanges');
+  await evaluate('document.querySelector("#rounded-dynamic").focus()');
+  await typeKey('b', 66);
+  await until(() => expanded('#rounded-dynamic'), 'letter opens the shared listbox');
+  assert.equal(await evaluate('document.activeElement?.id'), 'rounded-dynamic');
+  assert.equal(await dynamicValue(), 'alpha', 'typeahead highlights without committing');
+  assert.equal(await dynamicChanges(), 0);
+  await pressKey('Escape', 'Escape', 27);
+  assert.equal(await expanded('#rounded-dynamic'), false);
+  assert.equal(await dynamicValue(), 'alpha', 'Escape cancels letter typeahead');
+  assert.equal(await dynamicChanges(), 0);
+
+  // Closing the menu ends the typeahead session: an immediately reopened menu
+  // must search the fresh letter on its own instead of joining it to the
+  // canceled query, which would match nothing and leave the old value.
+  await typeKey('b', 66);
+  await until(() => expanded('#rounded-dynamic'), 'letter reopens the shared listbox');
+  assert.equal(await evaluate(`(() => {
+    const select = document.querySelector('#rounded-dynamic');
+    const active = document.getElementById(select.getAttribute('aria-activedescendant'));
+    return active?.textContent.trim() ?? null;
+  })()`), 'Beta', 'a fresh letter after Escape highlights Beta');
+  await pressKey('Enter', 'Enter', 13);
+  assert.equal(await dynamicValue(), 'beta');
+  assert.equal(await dynamicChanges(), 1, 'Enter commits typeahead exactly once');
+  assert.equal(await expanded('#rounded-dynamic'), false);
+
+  // A disabled <optgroup> marks its children unavailable for pointer and
+  // keyboard alike, while a bare disabled <option> is skipped too.
+  await evaluate('document.querySelector("#rounded-dynamic").value = "alpha"');
+  await openMenu('#rounded-dynamic');
+  const dynamicOptions = await evaluate(`(() => {
+    const select = document.querySelector('#rounded-dynamic');
+    const menu = document.getElementById(select.getAttribute('aria-controls'));
+    return [...menu.querySelectorAll('[role="option"]')]
+      .map((node) => [node.textContent.trim(), node.getAttribute('aria-disabled')]);
+  })()`);
+  assert.deepEqual(dynamicOptions, [
+    ['Alpha', null], ['Disabled child', 'true'], ['Beta', null], ['Gamma', 'true'],
+  ], JSON.stringify(dynamicOptions));
+  await clickOption('#rounded-dynamic', 'Disabled child');
+  assert.equal(await dynamicValue(), 'alpha', 'pointer cannot commit a disabled group child');
+  assert.equal(await expanded('#rounded-dynamic'), true);
+  assert.equal(await dynamicChanges(), 1);
+  await pressKey('ArrowDown', 'ArrowDown', 40);
+  assert.equal(await evaluate(`(() => {
+    const select = document.querySelector('#rounded-dynamic');
+    const active = document.getElementById(select.getAttribute('aria-activedescendant'));
+    return active?.textContent.trim() ?? null;
+  })()`), 'Beta', 'ArrowDown skips disabled group children and options');
+  await pressKey('Enter', 'Enter', 13);
+  assert.equal(await dynamicValue(), 'beta');
+  assert.equal(await dynamicChanges(), 2);
+
+  // Enabling the optgroup later makes its child selectable and still fires one
+  // change event, because the menu re-renders from live option state.
+  await evaluate(`(() => {
+    const select = document.querySelector('#rounded-dynamic');
+    select.querySelector('optgroup').disabled = false;
+    return true;
+  })()`);
+  await openMenu('#rounded-dynamic');
+  assert.equal(await evaluate(`(() => {
+    const select = document.querySelector('#rounded-dynamic');
+    const menu = document.getElementById(select.getAttribute('aria-controls'));
+    return menu.querySelectorAll('[role="option"]')[1].getAttribute('aria-disabled');
+  })()`), null, 'dynamically enabled group child is available');
+  await clickOption('#rounded-dynamic', 'Disabled child');
+  assert.equal(await dynamicValue(), 'disabled');
+  assert.equal(await dynamicChanges(), 3, 'dynamic group selection fires exactly one change');
+  assert.equal(await expanded('#rounded-dynamic'), false);
+
+  // The approval filter (a real page filter with static options) selects by
+  // pointer, updates the native value, and closes the popup.
+  const approvalMenu = await openMenu('#approval-filter');
+  assert.equal(approvalMenu.name, '审批状态');
+  assert.equal(approvalMenu.options, 6);
+  await clickOption('#approval-filter', '待决定');
+  assert.equal(await evaluate('document.querySelector("#approval-filter").value'), 'pending');
+  assert.equal(await expanded('#approval-filter'), false);
+
+  // Outside click closes the popup without changing the value.
+  await openMenu('#approval-filter');
+  await click('#page-title');
+  assert.equal(await expanded('#approval-filter'), false);
+  assert.equal(await evaluate('document.querySelector("#approval-filter").value'), 'pending');
+
+  // 320px: the page and an open popup both stay inside the viewport.
+  await run('Emulation.setDeviceMetricsOverride', { width: 320, height: 820, deviceScaleFactor: 1, mobile: false });
+  await navigate('/html/tasks.html?mode=web', 'tasks');
+  const narrow = await evaluate(`({
+    fits: document.documentElement.scrollWidth <= innerWidth,
+    offenders: [...document.querySelectorAll('body *')].filter((node) => {
+      const rect = node.getBoundingClientRect();
+      return rect.width > 0 && rect.right > innerWidth + 0.5;
+    }).slice(0, 5).map((node) => node.className || node.tagName),
+  })`);
+  assert.equal(narrow.fits, true, JSON.stringify(narrow));
+  assert.deepEqual(narrow.offenders, []);
+  const narrowMenu = await openMenu('#operation-status');
+  assert.ok(narrowMenu.rect.left >= 0 && narrowMenu.rect.right <= narrowMenu.viewport.width + 0.5,
+    JSON.stringify(narrowMenu));
+  assert.ok(narrowMenu.rect.top >= 0 && narrowMenu.rect.bottom <= narrowMenu.viewport.height + 0.5,
+    JSON.stringify(narrowMenu));
+  assert.equal(await evaluate('document.documentElement.scrollWidth <= innerWidth'), true,
+    'an open popup does not add horizontal overflow at 320px');
+  await clickOption('#operation-status', '全部状态');
+  assert.equal(await expanded('#operation-status'), false);
+
+  // The header session select sits at the right edge; its popup is clamped too.
+  await evaluate(`sessionStorage.setItem('toy-harness.web.sessions.v3', JSON.stringify({ web: [
+    { id: 'web-rounded-narrow', title: 'Narrow viewport session with a long title',
+      created_at: Date.now(), updated_at: Date.now(), turns: [] }] }))`);
+  await run('Page.reload');
+  await ready('tasks');
+  const headerMenu = await openMenu('#session-select');
+  assert.ok(headerMenu.rect.left >= 0 && headerMenu.rect.right <= headerMenu.viewport.width + 0.5,
+    JSON.stringify(headerMenu));
+  assert.ok(headerMenu.rect.top >= 0 && headerMenu.rect.bottom <= headerMenu.viewport.height + 0.5,
+    JSON.stringify(headerMenu));
+  await pressKey('Escape', 'Escape', 27);
+  assert.equal(await expanded('#session-select'), false);
+  await run('Emulation.clearDeviceMetricsOverride');
+
+  assert.deepEqual(exceptions, []);
+});
+
+test('browser: composer attachments, model profiles, permissions and 320px toolbar', {
+  timeout: 240_000,
+}, async (t) => {
+  assert.equal(typeof WebSocket, 'function', 'Browser acceptance requires Node.js 22+');
+  const executable = browserExecutable();
+  const { origin } = await offlineServer(t);
+  const { tab, exceptions, requests, on } = await browser(t, executable);
+  const run = await tab();
+  const evaluate = (expression) => evaluateIn(run, expression);
+  const text = (selector) => evaluate(`document.querySelector(${JSON.stringify(selector)})?.textContent ?? ''`);
+  const ready = (page) => until(() => evaluate(`document.querySelector('#page[data-page="${page}"]:not([hidden])[aria-busy="false"]') !== null`), page);
+  const navigate = async (path, page) => { await run('Page.navigate', { url: `${origin}${path}` }); await ready(page); };
+  const settled = () => until(() => evaluate('!document.querySelector("#send").disabled'), 'run settled');
+  const chipCount = () => evaluate('document.querySelectorAll("#attachment-list .attachment-chip").length');
+  const streamBodies = () => requests.filter((request) => request.url.endsWith('/api/runs/stream') &&
+    request.method === 'POST').map((request) => JSON.parse(request.postData ?? '{}'));
+  const addFile = async (name, content, type = 'text/x-python') => {
+    await evaluate(`(() => {
+      const input = document.querySelector('#attachment-input');
+      const data = new DataTransfer();
+      data.items.add(new File([${JSON.stringify(content)}], ${JSON.stringify(name)}, { type: ${JSON.stringify(type)} }));
+      input.files = data.files;
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+      return input.files.length;
+    })()`);
+    await until(async () => (await chipCount()) > 0, `${name} chip`);
+  };
+
+  await navigate('/html/index.html?mode=web#new-session', 'chat');
+  await until(() => evaluate('document.querySelector("#model-select") && !document.querySelector("#model-select").disabled'), 'model select');
+
+  const layout = await evaluate(`(() => {
+    const composer = document.querySelector('#composer');
+    const textarea = composer.querySelector('textarea');
+    const toolbar = composer.querySelector('.composer-toolbar');
+    return {
+      below: Boolean(textarea.compareDocumentPosition(toolbar) & Node.DOCUMENT_POSITION_FOLLOWING),
+      controls: [...toolbar.children].map((node) => node.id || node.tagName).filter(Boolean),
+      model: Boolean(toolbar.querySelector('#model-select')),
+      permission: Boolean(toolbar.querySelector('#permission-select')),
+      permissions: [...document.querySelector('#permission-select').options].map((option) => option.value),
+    };
+  })()`);
+  assert.equal(layout.below, true);
+  assert.ok(layout.controls.includes('attach') && layout.controls.includes('send') &&
+    layout.model && layout.permission, JSON.stringify(layout));
+  assert.deepEqual(layout.permissions, ['read_only', 'workspace_write', 'full_access']);
+  assert.match(await text('#permission-note'), /区外路径始终拒绝/);
+
+  const enter = (options) => evaluate(`(() => {
+    const input = document.querySelector('#message');
+    const event = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true, ...${JSON.stringify(options)} });
+    input.dispatchEvent(event);
+    return event.defaultPrevented;
+  })()`);
+  assert.equal(await enter({}), true);
+  assert.equal(await enter({ shiftKey: true }), false);
+  assert.equal(await enter({ isComposing: true }), false);
+  await until(() => evaluate('!document.querySelector("#send").disabled'), 'empty submit settles');
+
+  await addFile('note.py', "print('from attachment')\n");
+  assert.match(await text('#attachment-list'), /note\.py/);
+  assert.match(await text('#attachment-list'), /待发送/);
+  assert.match(await text('#attachment-list'), /\d+ B/);
+  await evaluate('document.querySelector("#attachment-list .icon-button").click()');
+  await until(async () => (await chipCount()) === 0, 'attachment removed');
+  assert.equal(await evaluate('document.querySelector("#attachment-list").hidden'), true);
+
+  await evaluate(`(() => {
+    const input = document.querySelector('#attachment-input');
+    const data = new DataTransfer();
+    data.items.add(new File(['binary'], 'photo.png', { type: 'image/png' }));
+    input.files = data.files;
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+  })()`);
+  await until(() => text('#error').then((value) => value.includes('不支持该类型')), 'media rejection');
+  assert.equal(await chipCount(), 0);
+
+  // A picked file is read asynchronously.  Until that read lands, Enter and
+  // requestSubmit must start no round: a round started now would freeze an
+  // attachment snapshot without the file and then clear the chip the user just
+  // saw.  The read is held open here, then released, and the same draft is
+  // submitted with the original file content in the request body.
+  await evaluate(`(() => {
+    window.__nativeFileText = File.prototype.text;
+    window.__pendingFileReads = [];
+    File.prototype.text = function () {
+      const file = this;
+      return new Promise((resolve, reject) => {
+        window.__pendingFileReads.push({
+          name: file.name,
+          release: () => Promise.resolve(window.__nativeFileText.call(file)).then(resolve, reject),
+        });
+      });
+    };
+    document.querySelector('#message').value = 'read race';
+    const picker = document.querySelector('#attachment-input');
+    const data = new DataTransfer();
+    data.items.add(new File([${JSON.stringify("print('read race')\n")}], 'race.py', { type: 'text/x-python' }));
+    picker.files = data.files;
+    picker.dispatchEvent(new Event('change', { bubbles: true }));
+    return true;
+  })()`);
+  await until(() => evaluate('window.__pendingFileReads.length === 1'), 'pending attachment read');
+  assert.equal(await chipCount(), 0, 'a picked file is listed only after its text is read');
+  assert.equal(await evaluate('document.querySelector("#send").disabled'), true,
+    'send is disabled while the picked file is still being read');
+  assert.equal(await evaluate('document.querySelector("#attach").disabled'), true,
+    'adding more files is paused while the batch is read');
+  assert.match(await text('#attachment-hint'), /正在读取附件/);
+  assert.match(await text('#send'), /正在读取附件/);
+  const beforeRace = streamBodies().length;
+  assert.equal(await enter({}), true, 'Enter still routes through the composer');
+  await evaluate('document.querySelector("#composer").requestSubmit()');
+  await sleep(200);
+  assert.equal(streamBodies().length, beforeRace, 'no round starts while a pick is read');
+  assert.equal(await evaluate('document.querySelector("#message").value'), 'read race',
+    'the blocked submit keeps the draft');
+  assert.match(await text('#error'), /附件正在读取/);
+
+  await evaluate('window.__pendingFileReads[0].release()');
+  await until(async () => (await chipCount()) === 1, 'read attachment chip');
+  await until(() => evaluate('!document.querySelector("#send").disabled'), 'composer ready after read');
+  assert.match(await text('#attachment-list'), /race\.py/);
+  assert.match(await text('#attachment-list'), /待发送/);
+  await evaluate('File.prototype.text = window.__nativeFileText');
+  assert.equal(await evaluate('document.querySelector("#message").value'), 'read race',
+    'the draft survived the blocked submit');
+
+  await evaluate('document.querySelector("#composer").requestSubmit()');
+  await until(() => text('#chat-stream').then((value) => value.includes('附件：race.py')), 'race attachment in turn');
+  await until(() => text('#chat-stream').then((value) => value.includes('Offline demonstration finished')),
+    'race attachment answer');
+  await settled();
+  assert.equal(await chipCount(), 0, 'a successful round consumes the read attachment');
+  assert.equal(await evaluate('document.querySelector("#message").value'), '');
+  const raceRound = streamBodies().filter((body) => body.prompt === 'read race');
+  assert.equal(raceRound.length, 1, 'the held read produces exactly one explicit round');
+  assert.deepEqual(raceRound[0].attachments,
+    [{ name: 'race.py', media_type: 'text/x-python', content: "print('read race')\n" }]);
+
+  await addFile('note.py', "print('from attachment')\n");
+
+  // A valid failure terminal frame: intercept only this round's stream request
+  // and fulfill it with the same SSE shape a failed Web run returns.  A failed
+  // round stays visible while the draft and the explicit attachment snapshot
+  // stay available for the next explicit submit.
+  const failedFrame = {
+    type: 'result',
+    result: { run_id: 'failed-run', success: false, response: '', tokens: 1,
+      tool_calls: 0, iterations: 1, error: 'run_failed' },
+    events: [{ seq: 1, run_id: 'failed-run', kind: 'user_query' },
+      { seq: 2, run_id: 'failed-run', kind: 'agent_end', success: false }],
+    session_id: 'failed-session', run_status: 'failed', status: 'failed',
+    model: { profile_id: 'default', label: '默认模型配置', model: 'fake-default-model' },
+    permission: 'read_only',
+    attachments: [{ name: 'note.py', media_type: 'text/x-python', size: 24 }],
+  };
+  const failureBody = Buffer.from(`data: ${JSON.stringify(failedFrame)}\n\n`).toString('base64');
+  const stopFailing = on('Fetch.requestPaused', (params) => run('Fetch.fulfillRequest', {
+    requestId: params.requestId, responseCode: 200,
+    responseHeaders: [{ name: 'Content-Type', value: 'text/event-stream' }], body: failureBody,
+  }));
+  await run('Fetch.enable', { patterns: [{ urlPattern: '*/api/runs/stream*', requestStage: 'Request' }] });
+  await evaluate(`document.querySelector('#message').value = 'keep the draft';
+    document.querySelector('#composer').requestSubmit()`);
+  await until(() => text('#chat-stream').then((value) => value.includes('Agent 未能完成本轮。')), 'failed turn');
+  await settled();
+  assert.equal(await evaluate('document.querySelector("#message").value'), 'keep the draft',
+    'a failed round keeps the editable draft');
+  assert.equal(await chipCount(), 1, 'a failed round keeps its attachment');
+  assert.match(await text('#attachment-list'), /note\.py/);
+  assert.match(await text('#attachment-list'), /待发送/);
+  const failedRound = await evaluate(`(() => {
+    const store = JSON.parse(sessionStorage.getItem('toy-harness.web.sessions.v3') ?? '{}');
+    const turn = (store.web ?? []).flatMap((session) => session.turns ?? [])
+      .find((item) => item.prompt === 'keep the draft') ?? null;
+    return turn && { status: turn.status, events: turn.events?.length ?? 0, error: turn.response };
+  })()`);
+  assert.deepEqual(failedRound,
+    { status: 'failed', events: 2, error: 'Agent 未能完成本轮。' });
+  await run('Fetch.disable');
+  stopFailing();
+
+  // The same explicit attachment snapshot is submitted again after the failure,
+  // and only a successful round consumes the draft and the attachment.
+  await evaluate('document.querySelector(\"#composer\").requestSubmit()');
+  await settled();
+  await until(() => text('#chat-stream').then((value) => value.includes('附件：note.py')), 'attachment in turn');
+  await until(() => text('#chat-stream').then((value) => value.includes('Offline demonstration finished')), 'attachment round answer');
+  assert.equal(await chipCount(), 0);
+  assert.equal(await evaluate('document.querySelector("#message").value'), '');
+  const retried = requests.filter((request) => request.url.endsWith('/api/runs/stream') &&
+    request.method === 'POST')
+    .map((request) => JSON.parse(request.postData ?? '{}'))
+    .filter((body) => body.prompt === 'keep the draft');
+  assert.equal(retried.length, 2, 'the failed round and the retry are two explicit submissions');
+  assert.deepEqual(retried[1].attachments,
+    [{ name: 'note.py', media_type: 'text/x-python', content: "print('from attachment')\n" }]);
+  assert.deepEqual(exceptions, []);
+});
+
+
+test('browser: model profile add/edit/select and permission choice with narrow toolbar', {
+  timeout: 240_000,
+}, async (t) => {
+  assert.equal(typeof WebSocket, 'function', 'Browser acceptance requires Node.js 22+');
+  const executable = browserExecutable();
+  // The temporary managed settings file is seeded with a pre-existing user
+  // profile whose label starts with the name this case creates: a run must never
+  // delete (or edit) a profile it did not create itself.
+  const seeded = { id: 'p-browserfake0', label: 'Browser Fake existing',
+    model: 'fake-existing-model', provider: 'openai-compatible' };
+  const { origin } = await offlineServer(t, { profiles: [seeded] });
+  const { tab, exceptions } = await browser(t, executable);
+  const run = await tab();
+  const evaluate = (expression) => evaluateIn(run, expression);
+  const text = (selector) => evaluate(`document.querySelector(${JSON.stringify(selector)})?.textContent ?? ''`);
+  const ready = (page) => until(() => evaluate(`document.querySelector('#page[data-page="${page}"]:not([hidden])[aria-busy="false"]') !== null`), page);
+  const navigate = async (path, page) => { await run('Page.navigate', { url: `${origin}${path}` }); await ready(page); };
+  const settled = () => until(() => evaluate('!document.querySelector("#send").disabled'), 'run settled');
+  const evaluateAsync = async (expression) => {
+    const { result, exceptionDetails } = await run('Runtime.evaluate',
+      { expression, returnByValue: true, awaitPromise: true });
+    assert.ok(!exceptionDetails, exceptionDetails?.exception?.description);
+    return result.value;
+  };
+  const serverProfiles = () => evaluateAsync(`(async () => (await (await fetch('/api/model-profiles')).json()).profiles)()`);
+
+  await navigate('/html/settings.html?mode=web', 'settings');
+  await until(() => evaluate('document.querySelectorAll("#profile-list .profile-item").length >= 2'), 'default and seeded profiles');
+  const before = await serverProfiles();
+  assert.ok(before.some((profile) => profile.id === seeded.id &&
+    profile.model === 'fake-existing-model'), JSON.stringify(before));
+  assert.match(await text('#profile-list'), /默认/);
+  const profileFields = await evaluate(`(() => {
+    const form = document.querySelector('#profile-form');
+    return { provider: Boolean(form.elements.provider), baseUrl: Boolean(form.elements.base_url),
+      apiKey: Boolean(form.elements.api_key) };
+  })()`);
+  assert.deepEqual(profileFields, { provider: true, baseUrl: false, apiKey: false });
+
+  await evaluate('document.querySelector("#profile-add").click()');
+  await evaluate(`document.querySelector('#profile-label').value = 'Browser Fake';
+    document.querySelector('#profile-model').value = 'fake-browser-model';
+    document.querySelector('#profile-form').requestSubmit()`);
+  await until(() => evaluate('document.querySelectorAll("#profile-list .profile-item").length >= 3'), 'added profile');
+  await until(() => text('#profile-list').then((value) => value.includes('fake-browser-model')), 'new model text');
+  assert.match(await text('#profile-list'), /Browser Fake existing/);
+  const created = (await serverProfiles()).find((profile) => !profile.default &&
+    profile.label === 'Browser Fake' && profile.model === 'fake-browser-model');
+  assert.ok(created?.id?.startsWith('p-'), JSON.stringify(created));
+  await evaluate(`(() => {
+    const row = document.querySelector('#profile-list [data-profile-id="${created.id}"]');
+    row.querySelector('[data-action="edit"]').click();
+  })()`);
+  await until(() => evaluate('!document.querySelector("#profile-form").hidden'), 'edit form');
+  assert.equal(await evaluate('document.querySelector("#profile-model").value'), 'fake-browser-model');
+  await evaluate(`document.querySelector('#profile-model').value = 'fake-edited-model';
+    document.querySelector('#profile-form').requestSubmit()`);
+  await until(() => text('#profile-list').then((value) => value.includes('fake-edited-model')), 'edited profile');
+  const afterEdit = await serverProfiles();
+  assert.ok(afterEdit.some((profile) => profile.id === seeded.id &&
+    profile.model === 'fake-existing-model'), 'the seeded profile is untouched');
+  // PROFILE_TEST_CONTINUES
+  await navigate('/html/index.html?mode=web#new-session', 'chat');
+  await until(() => evaluate(`[...document.querySelectorAll("#model-select option")]
+    .some((option) => option.value === ${JSON.stringify(created.id)})`), 'profile option');
+  await evaluate(`(() => {
+    const select = document.querySelector('#model-select');
+    select.value = ${JSON.stringify(created.id)};
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+  })()`);
+  assert.match(await text('#chat-model'), /Browser Fake/);
+  assert.match(await text('#chat-model'), /fake-edited-model/);
+
+  await evaluate(`(() => {
+    const select = document.querySelector('#permission-select');
+    select.value = 'full_access';
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+  })()`);
+  const note = await text('#permission-note');
+  assert.match(note, /完全权限/);
+  assert.match(note, /不会打开 execute_command/);
+  assert.match(note, /区外路径始终拒绝/);
+  await evaluate(`document.querySelector('#message').value = 'selected model and permission';
+    document.querySelector('#composer').requestSubmit()`);
+  await settled();
+  await until(() => text('#chat-stream').then((value) => value.includes('模型：Browser Fake')), 'turn model label');
+  assert.match(await text('#chat-stream'), /权限：完全权限/);
+
+  await run('Emulation.setDeviceMetricsOverride', { width: 320, height: 820, deviceScaleFactor: 1, mobile: false });
+  await navigate('/html/index.html?mode=web#new-session', 'chat');
+  await evaluate(`(() => {
+    const input = document.querySelector('#attachment-input');
+    const data = new DataTransfer();
+    data.items.add(new File(['narrow content'], 'narrow-name-that-should-truncate.txt', { type: 'text/plain' }));
+    input.files = data.files;
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+  })()`);
+  await until(() => evaluate('document.querySelectorAll("#attachment-list .attachment-chip").length === 1'), 'narrow chip');
+  const narrow = await evaluate(`(() => {
+    const toolbar = document.querySelector('.composer-toolbar');
+    const rects = [...toolbar.children].filter((node) => node.checkVisibility()).map((node) => {
+      const rect = node.getBoundingClientRect();
+      return { left: rect.left, right: rect.right };
+    });
+    const chip = document.querySelector('.attachment-chip').getBoundingClientRect();
+    return {
+      fits: document.documentElement.scrollWidth <= innerWidth,
+      toolbarScroll: toolbar.scrollWidth <= toolbar.clientWidth,
+      controlsInside: rects.every((rect) => rect.left >= -0.5 && rect.right <= innerWidth + 0.5),
+      chipInside: chip.left >= -0.5 && chip.right <= innerWidth + 0.5,
+      attachVisible: document.querySelector('#attach').checkVisibility(),
+      sendVisible: document.querySelector('#send').checkVisibility(),
+    };
+  })()`);
+  assert.equal(narrow.fits, true);
+  assert.equal(narrow.toolbarScroll, true, JSON.stringify(narrow));
+  assert.equal(narrow.controlsInside, true, JSON.stringify(narrow));
+  assert.equal(narrow.chipInside, true, JSON.stringify(narrow));
+  assert.equal(narrow.attachVisible, true);
+  assert.equal(narrow.sendVisible, true);
+  await run('Emulation.clearDeviceMetricsOverride');
+
+  // Remove only the stable profile id this case created.  The pre-existing
+  // seeded profile with a matching label prefix must still be there.
+  const remaining = await evaluateAsync(`(async () => {
+    const createdId = ${JSON.stringify(created.id)};
+    const response = await fetch('/api/model-profiles/' + encodeURIComponent(createdId),
+      { method: 'DELETE' });
+    const data = await (await fetch('/api/model-profiles')).json();
+    return { status: response.status, profiles: data.profiles };
+  })()`);
+  assert.equal(remaining.status, 200);
+  assert.ok(!remaining.profiles.some((profile) => profile.id === created.id),
+    'the profile created by this run is removed');
+  assert.ok(remaining.profiles.some((profile) => profile.id === seeded.id &&
+    profile.model === 'fake-existing-model'), 'the pre-existing user profile survives');
+
   assert.deepEqual(exceptions, []);
 });

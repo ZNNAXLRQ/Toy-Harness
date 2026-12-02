@@ -15,9 +15,22 @@ function sessionIdOf(snapshot, source = {}) {
   const session = snapshot?.session ?? source.session_id ?? source.parent_session_id;
   return asString(typeof session === 'object' ? session?.id : session);
 }
+// Subagent tool calls live under a run-scoped call id (``<run>:<call>``); the
+// scheduler and the approval store both use that spelling.  Snapshots written
+// before the scheduler published it only carry the bare call id, which would
+// collide with a parent call reusing the same id in one turn.  Rebuild the
+// scoped id from the event's subagent run so both rows stay addressable.
+function scopedCallKey(source) {
+  const payload = payloadOf(source);
+  const callId = asString(source?.call_id ?? payload.call_id);
+  const runId = asString(source?.subagent_run_id ?? payload.subagent_run_id);
+  if (callId == null || runId == null) return null;
+  return callId === runId || callId.startsWith(`${runId}:`) ? callId : `${runId}:${callId}`;
+}
 function keyOf(source) {
   const payload = payloadOf(source);
-  return asString(source?.operation_id ?? payload.operation_id ?? source?.call_id ?? payload.call_id
+  return scopedCallKey(source) ?? asString(source?.operation_id ?? payload.operation_id
+    ?? source?.call_id ?? payload.call_id
     ?? source?.tool_call_id ?? payload.tool_call_id ?? source?.approval_id ?? payload.approval_id
     ?? source?.run_id ?? payload.run_id ?? source?.checkpoint_id ?? payload.checkpoint_id
     ?? source?.id ?? payload.id);
@@ -39,6 +52,135 @@ function approvalStatus(snapshot, approval) {
 }
 const executionStatus = (call) => call?.status ?? call?.execution_status ?? null;
 const terminalKinds = new Set(['agent_end', 'turn_completed', 'turn_failed']);
+
+// One stable turn identity is shared by the chat anchor and the operation
+// projection.  Old browser records may only carry a run id (or nothing at all),
+// so the fallback stays deterministic for the persisted payload.
+export function turnKey(turn, index = 0) {
+  const id = asString(turn?.id);
+  if (id) return id;
+  const run = asString(turn?.run_id);
+  if (run) return `run-${run}`;
+  return `turn-${timeOf(turn?.created_at)}-${index}`;
+}
+
+export function operationApprovalId(operation) {
+  const approvals = Array.isArray(operation?.approvals) ? operation.approvals : [];
+  const attached = [...approvals].reverse().find((item) => asString(item?.id) != null);
+  if (attached) return asString(attached.id);
+  const events = Array.isArray(operation?.events) ? operation.events : [];
+  const event = [...events].reverse().find((item) => {
+    const payload = payloadOf(item);
+    return asString(item?.approval_id ?? payload.approval_id) != null;
+  });
+  return event == null ? null : asString(event.approval_id ?? payloadOf(event).approval_id);
+}
+
+function eventApprovalId(event) {
+  const payload = payloadOf(event);
+  return asString(event?.approval_id ?? payload.approval_id);
+}
+
+// Approvals are folded into their owning call/turn row whenever an alias
+// exists.  Only an orphan approval keeps its own row, so the queue never shows
+// the same approval twice as a plain operation.
+function dedupeApprovalRows(rows) {
+  const linked = new Set();
+  for (const row of rows) {
+    if (row.kind === 'approval') continue;
+    for (const approval of row.approvals ?? []) if (approval?.id != null) linked.add(asString(approval.id));
+    for (const event of row.events ?? []) {
+      const id = eventApprovalId(event);
+      if (id != null) linked.add(id);
+    }
+  }
+  const seen = new Set(); const result = [];
+  for (const row of rows) {
+    if (row.kind === 'approval') {
+      const ids = (row.approvals ?? []).map((approval) => asString(approval?.id)).filter(Boolean);
+      if (linked.has(asString(row.id)) || ids.some((id) => linked.has(id))) continue;
+    }
+    if (seen.has(row.id)) continue;
+    seen.add(row.id); result.push(row);
+  }
+  return result;
+}
+
+function normalizeTurnEvent(event, index, turn, turnId) {
+  if (event == null || typeof event !== 'object') return event;
+  const payload = payloadOf(event);
+  const kind = eventKind(event);
+  const run_id = asString(event.run_id ?? payload.run_id) ?? asString(turn?.run_id) ?? turnId;
+  const seq = Number.isInteger(event.seq) ? event.seq
+    : Number.isInteger(payload.seq) ? payload.seq : index + 1;
+  const createdAt = event.created_at ?? event.timestamp ?? turn?.created_at;
+  return { ...event, kind, run_id, seq,
+    ...(createdAt == null ? {} : { timestamp: event.timestamp ?? createdAt, created_at: createdAt }) };
+}
+
+/**
+ * Project one persisted browser turn.  Web events are already redacted; this
+ * helper only adds the turn-level stable identity that the public event stream
+ * does not carry, so a refresh can rebuild the same operation rows.
+ */
+export function projectTurnOperations(session, turn, { index = 0, turnId = turnKey(turn, index) } = {}) {
+  if (!turn || typeof turn !== 'object') return [];
+  const sessionId = asString(typeof session === 'object' ? session?.id : session);
+  const events = (Array.isArray(turn.events) ? turn.events : [])
+    .map((event, eventIndex) => normalizeTurnEvent(event, eventIndex, turn, turnId));
+  const rows = projectOperations({
+    session: { id: sessionId }, events,
+    approvals: Array.isArray(turn.approvals) ? turn.approvals : [],
+    tool_calls: Array.isArray(turn.tool_calls) ? turn.tool_calls : [],
+  }, { descending: false });
+  return dedupeApprovalRows(rows).map((row) => {
+    row.turn_id = turnId;
+    row.turn_index = index;
+    row.turn_prompt = turn.prompt ?? null;
+    row.turn_run_id = asString(turn.run_id) ?? null;
+    row.turn_status = turn.status ?? null;
+    row.session_title = session?.title ?? null;
+    return row;
+  });
+}
+
+/** Rebuild the queue read-model from the browser's tab-local session history. */
+export function projectHistoryOperations(sessions = []) {
+  const merged = new Map();
+  for (const session of Array.isArray(sessions) ? sessions : []) {
+    const turns = Array.isArray(session?.turns) ? session.turns : [];
+    turns.forEach((turn, index) => {
+      // A tool call id is only unique inside its own run/turn.  The next round
+      // of the same session may reuse the id, so the dedupe tuple has to carry
+      // the stable turn identity; collapsing on session + bare call id would
+      // drop the newer round from the queue and from every deep link.
+      const turnId = turnKey(turn, index);
+      for (const row of projectTurnOperations(session, turn, { index, turnId })) {
+        const key = `${asString(row.session_id)}:${turnId}:${asString(row.id)}`;
+        const existing = merged.get(key);
+        if (!existing) merged.set(key, row);
+        // Repeated snapshots of one turn (a legacy record written twice) still
+        // merge into the richer row instead of showing the operation twice.
+        else if ((row.events?.length ?? 0) > (existing.events?.length ?? 0)) merged.set(key, row);
+      }
+    });
+  }
+  return [...merged.values()]
+    .sort((a, b) => (b.created_at - a.created_at) || String(a.id).localeCompare(String(b.id)));
+}
+
+/**
+ * Operations of every persisted turn before the latest one.  The chat page
+ * shows these under its current round, so a round that scrolled out of the live
+ * stream stays reachable through its own operation links.
+ */
+export function projectArchivedOperations(session) {
+  const turns = Array.isArray(session?.turns) ? session.turns : [];
+  if (turns.length < 2) return [];
+  const latestIndex = turns.length - 1;
+  return projectHistoryOperations([session])
+    .filter((row) => Number.isInteger(row.turn_index) && row.turn_index < latestIndex);
+}
 
 /** Convert one snapshot into stable operation rows, newest first by default. */
 export function projectOperations(snapshot = {}, { descending = true } = {}) {
@@ -104,9 +246,9 @@ export function projectOperations(snapshot = {}, { descending = true } = {}) {
       if (parent) current = rows.get(parent);
       else current = activeTurn;
       continue;
-    } else if (hasDemoTurns && (kind === 'subagent_started' || kind === 'subagent_finished')) {
+    } else if (hasDemoTurns && (kind === 'subagent_started' || kind === 'subagent_waiting_approval' || kind === 'subagent_finished')) {
       const run = asString(payload.run_id) ?? `run:${index}`;
-      current = activeTurn ?? ensure(event, 'subagent', payload.status ?? (kind === 'subagent_started' ? 'running' : 'success'),
+      current = activeTurn ?? ensure(event, 'subagent', payload.status ?? (kind === 'subagent_finished' ? 'success' : 'running'),
         payload.prompt ?? run, eventTime(event), run);
       eventRows.push({ event, row: current, index });
     } else if (publicEvents) {
@@ -131,7 +273,10 @@ export function projectOperations(snapshot = {}, { descending = true } = {}) {
           if (callId != null) aliases.set(asString(callId), current.id);
         }
       }
-      if (payload.call_id != null) aliases.set(asString(payload.call_id), current.id);
+      // Rank the call alias the same way keyOf did: a legacy subagent event
+      // must not steal the parent's bare call id from its own row.
+      const callAlias = scopedCallKey(event) ?? (payload.call_id == null ? null : asString(payload.call_id));
+      if (callAlias != null) aliases.set(callAlias, current.id);
       if (payload.approval_id != null) aliases.set(asString(payload.approval_id), current.id);
       if (payload.status) current.status = payload.status;
       if (kind === 'agent_end') {
@@ -142,8 +287,9 @@ export function projectOperations(snapshot = {}, { descending = true } = {}) {
       if (kind === 'turn_failed') { current.status = 'failed'; if (current === activeTurn) activeTurn = null; }
       if (kind === 'approval_required') current.approval_status = 'pending';
       if (kind === 'approval_decided') current.approval_status = payload.decision ?? payload.status;
-      if (kind === 'subagent_started' || kind === 'subagent_finished') current.subagent_summary = {
-        run_id: payload.run_id, status: payload.status ?? (kind === 'subagent_started' ? 'running' : 'success'),
+      if (kind === 'subagent_started' || kind === 'subagent_waiting_approval' || kind === 'subagent_finished') current.subagent_summary = {
+        run_id: payload.subagent_run_id ?? payload.run_id,
+        status: payload.status ?? (kind === 'subagent_finished' ? 'success' : 'running'),
         summary: payload.summary ?? null, tokens: payload.tokens ?? 0, steps: payload.steps ?? 0,
       };
     }
@@ -228,19 +374,53 @@ export function projectOperations(snapshot = {}, { descending = true } = {}) {
     .sort((a, b) => (descending ? b.created_at - a.created_at : a.created_at - b.created_at) || String(a.id).localeCompare(String(b.id)));
 }
 
+const rowApprovalIds = (row) => [...new Set([
+  ...(row?.approvals ?? []).map((approval) => asString(approval?.id)),
+  ...(row?.events ?? []).map((event) => eventApprovalId(event)),
+].filter(Boolean))];
+
 export function resolveOperationTarget(operations, target) {
-  const operationId = asString(typeof target === 'object' ? target?.operation_id ?? target?.id : target);
-  const sessionId = asString(typeof target === 'object' ? target?.session_id ?? target?.session : null);
-  if (operationId == null) return null;
-  const matches = (operations ?? []).filter((row) => (row.id === operationId || row.operation_key === operationId) && (sessionId == null || asString(row.session_id) === sessionId));
+  const object = target != null && typeof target === 'object';
+  const operationId = asString(object ? target?.operation_id ?? target?.id : target);
+  const approvalId = asString(object ? target?.approval_id : null);
+  const turnId = asString(object ? target?.turn_id ?? target?.turn : null);
+  const sessionId = asString(object ? target?.session_id ?? target?.session : null);
+  if (operationId == null && approvalId == null) return null;
+  const scoped = (operations ?? []).filter((row) => sessionId == null || asString(row.session_id) === sessionId)
+    .filter((row) => turnId == null || asString(row.turn_id) === turnId);
+  let matches = operationId == null ? [] : scoped.filter((row) =>
+    row.id === operationId || row.operation_key === operationId);
+  // A queue link may carry the approval id instead of the call/run id.  Resolve
+  // it through the folded approval metadata so old links still focus the row.
+  if (!matches.length) {
+    const wanted = [approvalId, operationId].filter(Boolean);
+    if (wanted.length) matches = scoped.filter((row) => wanted.some((id) => rowApprovalIds(row).includes(id)));
+  }
   return matches.length === 1 ? matches[0] : null;
 }
-const pendingApproval = (operation) => ['pending', 'pending_approval', 'requested', 'required'].includes(String(operation?.approval_status ?? '').toLowerCase());
+const pendingApprovalStatuses = new Set(['pending', 'pending_approval', 'requested', 'required']);
+/**
+ * One classification feeds both the generated link and the queue labels.  An
+ * operation with a real approval record belongs to the approval queue even
+ * after the decision (approved, denied, expired), so replaying its history link
+ * never lands on the ordinary operation queue by mistake.
+ */
+export function operationRoute(operation) {
+  if (operationApprovalId(operation) != null) return 'approval';
+  if (operation?.status === 'pending_approval'
+    || pendingApprovalStatuses.has(String(operation?.approval_status ?? '').toLowerCase())) return 'approval';
+  return 'operation';
+}
 export function operationLink(operation, { page, hash, base = '' } = {}) {
   if (!operation?.session_id || !operation?.id) return null;
-  const targetPage = page ?? (pendingApproval(operation) ? 'approvals.html' : 'tasks.html');
+  const targetPage = page ?? (operationRoute(operation) === 'approval' ? 'approvals.html' : 'tasks.html');
   const url = new URL(`${base || '/html/'}${targetPage}`, 'http://operation.invalid/');
-  url.searchParams.set('session', operation.session_id); url.searchParams.set('operation', operation.id); url.hash = hash ?? (pendingApproval(operation) || targetPage === 'approvals.html' ? '#review' : '#operation');
+  url.searchParams.set('session', operation.session_id);
+  url.searchParams.set('operation', operation.id);
+  const approvalId = operationApprovalId(operation);
+  if (approvalId) url.searchParams.set('approval', approvalId);
+  if (operation.turn_id) url.searchParams.set('turn', operation.turn_id);
+  url.hash = hash ?? (targetPage === 'approvals.html' ? '#review' : '#operation');
   return `${url.pathname}${url.search}${url.hash}`;
 }
 export const projectOperation = (snapshot, ...args) => projectOperations(snapshot, ...args);

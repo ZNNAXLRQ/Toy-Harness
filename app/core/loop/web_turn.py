@@ -26,6 +26,7 @@ from __future__ import annotations
 import json
 import time
 from dataclasses import dataclass
+from threading import RLock
 from typing import Any, Callable
 
 from app.common.model.runtime import ModelResponse, ToolResult
@@ -80,6 +81,7 @@ class WebTurnEngine:
         system_prompt: str,
         on_event: Callable[[dict], None] | None = None,
         max_iterations: int = 15,
+        subagents=None,
     ) -> None:
         if not isinstance(max_iterations, int) or isinstance(max_iterations, bool) or max_iterations < 1:
             raise ValueError("max_iterations must be a positive integer")
@@ -91,6 +93,7 @@ class WebTurnEngine:
         self.system_prompt = system_prompt
         self.on_event = on_event
         self.max_iterations = max_iterations
+        self.subagents = subagents
         self.messages: list[dict] = []
         self.trace: list[dict] = []
         self.tokens = 0
@@ -100,6 +103,13 @@ class WebTurnEngine:
         self.status = "idle"
         self.pending: _Pending | None = None
         self.consumed_approval_ids: set[str] = set()
+        self._emit_lock = RLock()
+        self._joined_subagents = False
+        # Monotonic count of background observations appended to ``messages``.
+        # The closing branch compares it with the count taken just before the
+        # model request, so a result that landed while the answer was generated
+        # is never silently dropped (and nothing is re-asked without one).
+        self._merged_results = 0
 
     # --- public entry points ------------------------------------------
     def start(self, prompt: str) -> TurnOutcome:
@@ -169,6 +179,8 @@ class WebTurnEngine:
         try:
             for iteration in range(self.iteration + 1, self.max_iterations + 1):
                 self.iteration = iteration
+                self._merge_subagent_results()
+                observed = self._merged_results
                 response = self.provider.complete(self.messages, self.tools.schemas)
                 self.tokens += response.tokens
                 serial_calls = [call.to_message() for call in response.tool_calls]
@@ -178,6 +190,17 @@ class WebTurnEngine:
                     return self._finish(False, response.content or "", "Incomplete model response")
                 if not response.tool_calls:
                     self.messages.append({"role": "assistant", "content": response.content or ""})
+                    # A background run may finish while the parent model is
+                    # composing its answer.  Join once (bounded, waiting-approval
+                    # runs excluded); when that added results the model saw no
+                    # part of, spend one remaining iteration on a final answer
+                    # that includes them.
+                    self._join_subagents()
+                    if self._merged_results > observed and iteration < self.max_iterations:
+                        # The next round may delegate again: allow the closing
+                        # branch (and ``_finish``) to join those new runs too.
+                        self._joined_subagents = False
+                        continue
                     return self._finish(True, response.content or "")
                 ids = [call.id for call in response.tool_calls]
                 if any(not identifier or identifier in self.used_ids for identifier in ids) or len(set(ids)) != len(ids):
@@ -211,6 +234,28 @@ class WebTurnEngine:
                 result = ToolResult("error", f"Tool error ({type(error).__name__}): {error}")
                 self._record_result(call, None, result, started)
                 continue
+            decide = getattr(self.tools, "approval_decision", None)
+            decision = (decide(call.name, arguments) if callable(decide)
+                        else ("approval" if call.name in self.tools.approval_tools
+                              and call.name in self.tools.enabled else "direct"))
+            if decision == "deny":
+                # An unavailable tool or an unauthorized target.  The registry
+                # never sees it and no approval is queued, whatever the
+                # permission mode selected for this turn.
+                self.emit("tool_start", iteration=self.iteration, call_id=call.id,
+                          name=call.name, raw_arguments=call.arguments)
+                started = time.monotonic()
+                self.tool_calls += 1
+                result = ToolResult(
+                    "denied",
+                    "Tool target is not available or outside the server-authorized workspace; "
+                    "the operation was refused.",
+                    False,
+                )
+                self._record_result(call, arguments, result, started)
+                self._skip_remaining(response, index)
+                return self._finish(False, "Operation refused; the turn was stopped without using another tool.",
+                                    "Tool approval denied")
             if call.name in self.tools.approval_tools and call.name in self.tools.enabled:
                 problem = self.tools.validate(call.name, arguments)
                 if problem is not None:
@@ -220,27 +265,34 @@ class WebTurnEngine:
                     self.tool_calls += 1
                     self._record_result(call, arguments, ToolResult("error", problem), started)
                     continue
-                approval = self.approvals.request(
-                    session_id=self.session_id,
-                    run_id=self.run_id,
-                    call_id=call.id,
-                    tool_name=call.name,
-                    arguments=call.arguments,
-                    description=(f"{call.name}: {arguments.get('file_path', '')}"
-                                 if isinstance(arguments.get("file_path"), str) else call.name),
-                )
-                self.pending = _Pending(response, index, arguments, approval)
-                self.status = WAITING_APPROVAL
-                self.emit("approval_required", iteration=self.iteration, call_id=call.id,
-                          name=call.name, approval_id=approval.id, status=PENDING)
-                return TurnOutcome(
-                    status=WAITING_APPROVAL,
-                    tokens=self.tokens,
-                    tool_calls=self.tool_calls,
-                    iterations=self.iteration,
-                    pending_call_id=call.id,
-                    pending_approval_id=approval.id,
-                )
+                if decision == "approval":
+                    approval = self.approvals.request(
+                        session_id=self.session_id,
+                        run_id=self.run_id,
+                        call_id=call.id,
+                        tool_name=call.name,
+                        arguments=call.arguments,
+                        description=(f"{call.name}: {arguments.get('file_path', '')}"
+                                     if isinstance(arguments.get("file_path"), str) else call.name),
+                    )
+                    self.pending = _Pending(response, index, arguments, approval)
+                    self.status = WAITING_APPROVAL
+                    self.emit("approval_required", iteration=self.iteration, call_id=call.id,
+                              name=call.name, approval_id=approval.id, status=PENDING)
+                    return TurnOutcome(
+                        status=WAITING_APPROVAL,
+                        tokens=self.tokens,
+                        tool_calls=self.tool_calls,
+                        iterations=self.iteration,
+                        pending_call_id=call.id,
+                        pending_approval_id=approval.id,
+                    )
+                # The selected permission policy releases this tool for this
+                # enabled, authorized, canonical-workspace call only.  The
+                # registry still needs the exact call id marked once.
+                approve = getattr(self.tools, "approve_call", None)
+                if callable(approve):
+                    approve(call.id)
             self.emit("tool_start", iteration=self.iteration, call_id=call.id,
                       name=call.name, raw_arguments=call.arguments)
             started = time.monotonic()
@@ -275,22 +327,72 @@ class WebTurnEngine:
             self.emit("tool_skipped", call_id=call.id, name=call.name, status=result.status)
             self.messages.append({"role": "tool", "content": result.to_content(), "tool_call_id": call.id})
 
+    # --- subagent result merging --------------------------------------
+    def _merge_subagent_results(self) -> int:
+        """Append newly finished background results to the model input.
+
+        Results are merged once per run: a refresh just re-reads the process-local
+        records, so it can never re-dispatch a subagent.  Returns how many new
+        observations the model has not seen yet.
+        """
+
+        if self.subagents is None:
+            return 0
+        try:
+            observations = self.subagents.take_finished(self.run_id)
+        except Exception:  # noqa: BLE001 - 汇合失败不能拖垮父轮
+            return 0
+        for observation in observations:
+            self.messages.append({
+                "role": "system",
+                "content": "Background subagent result: " + observation,
+            })
+        self._merged_results += len(observations)
+        return len(observations)
+
+    def _join_subagents(self) -> int:
+        """Bounded wait for background runs before the parent turn finalizes.
+
+        ``waiting_approval`` runs are suspended and intentionally not joined: the
+        parent must return so the approval can be decided from the Web queue.
+        Each observation is merged once (``take_finished`` pops it), and the flag
+        only suppresses a second wait inside the same closing step, so a re-asked
+        answer can still join runs started by that later model request.
+        """
+
+        if self.subagents is None or self._joined_subagents:
+            return 0
+        self._joined_subagents = True
+        try:
+            self.subagents.wait_for_parent(self.run_id)
+        except Exception:  # noqa: BLE001 - 汇合失败不能拖垮父轮
+            return 0
+        return self._merge_subagent_results()
+
+    def trace_events(self) -> list[dict]:
+        """Snapshot the event trace; a background subagent may emit concurrently."""
+
+        with self._emit_lock:
+            return list(self.trace)
+
     # --- events / finish ----------------------------------------------
     def emit(self, kind: str, **details) -> None:
-        event = redact_value({
-            "seq": len(self.trace) + 1,
-            "run_id": self.run_id,
-            "timestamp": time.time(),
-            "kind": kind,
-            **details,
-        })
-        self.trace.append(event)
-        if self.on_event is not None:
-            self.on_event(event)
+        with self._emit_lock:
+            event = redact_value({
+                "seq": len(self.trace) + 1,
+                "run_id": self.run_id,
+                "timestamp": time.time(),
+                "kind": kind,
+                **details,
+            })
+            self.trace.append(event)
+            if self.on_event is not None:
+                self.on_event(event)
 
     def _finish(self, success: bool, content: str, error: str | None = None) -> TurnOutcome:
         self.status = COMPLETED if success else FAILED
         self.pending = None
+        self._join_subagents()
         try:
             self.emit("agent_end", success=success, content=content, error=error)
         except Exception as sink_error:

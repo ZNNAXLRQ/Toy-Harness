@@ -63,10 +63,12 @@ def _stream_work(queue, runtime, tools, work):
         yield _frame(item)
 
 
-def stream_runtime(runtime, prompt, tools=None, session_id=None):
+def stream_runtime(runtime, prompt, tools=None, session_id=None, *, permission=None,
+                   profile_id=None, attachments=None):
     """Yield redacted SSE frames while preserving the normal run JSON contract."""
     tools = runtime.tools if tools is None else tools
-    if runtime.is_directory_query(prompt):
+    permission = permission or getattr(tools, "permission", "read_only")
+    if runtime.is_directory_query(prompt) and not attachments:
         result, events = runtime.directory_query(tools)
         for event in events:
             yield _frame({"type": "event", "event": event})
@@ -74,7 +76,9 @@ def stream_runtime(runtime, prompt, tools=None, session_id=None):
         return
 
     def work(publish):
-        return runtime.start_run(prompt, tools.enabled, session_id=session_id, on_event=publish)
+        return runtime.start_run(prompt, tools.enabled, session_id=session_id, on_event=publish,
+                                 permission=permission, profile_id=profile_id,
+                                 attachments=attachments)
 
     yield from _stream_work(Queue(), runtime, tools, work)
 

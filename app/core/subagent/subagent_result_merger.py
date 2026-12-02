@@ -1,6 +1,6 @@
 """子代理结果 → 父会话可用的观察文本。
 
-父 loop 只会看到一段 tool 观察结果，所以这里要把「状态 / 摘要 / 用量 / 步数」压成
+父 loop 只会看到一段 system/tool 观察结果，所以这里要把「状态 / 摘要 / 用量 / 步数」压成
 一段**有界、可 JSON 解析**的文本：太长会吃掉父会话预算，太散会让模型读不懂。
 
 「有界」是**序列化之后的长度**：JSON 转义会让 ``"``/``\\``/控制字符膨胀，所以不能先
@@ -21,9 +21,10 @@ MIN_OBSERVATION_CHARS = 200
 _TRUNCATION_MARK = "…[truncated]"
 
 
-def _observation(status: str, summary: str, tokens: int, steps: int) -> str:
+def _observation(status: str, summary: str, tokens: int, steps: int, run_id: str = "") -> str:
     return json.dumps(
         {
+            "subagent_run_id": run_id,
             "subagent_status": status,
             "summary": summary,
             "tokens": tokens,
@@ -37,7 +38,7 @@ def merge_subagent_result(result: SubagentResult, *, max_chars: int = MAX_OBSERV
     if max_chars < MIN_OBSERVATION_CHARS:
         raise ValueError(f"max_chars must be >= {MIN_OBSERVATION_CHARS} (got {max_chars})")
     summary = result.summary or ""
-    text = _observation(result.status, summary, result.tokens, result.steps)
+    text = _observation(result.status, summary, result.tokens, result.steps, result.run_id)
     if len(text) <= max_chars:
         return text
 
@@ -45,12 +46,14 @@ def merge_subagent_result(result: SubagentResult, *, max_chars: int = MAX_OBSERV
     low, high = 0, len(summary)
     while low < high:
         middle = (low + high + 1) // 2
-        candidate = _observation(result.status, summary[:middle] + _TRUNCATION_MARK, result.tokens, result.steps)
+        candidate = _observation(result.status, summary[:middle] + _TRUNCATION_MARK,
+                                 result.tokens, result.steps, result.run_id)
         if len(candidate) <= max_chars:
             low = middle
         else:
             high = middle - 1
-    text = _observation(result.status, summary[:low] + _TRUNCATION_MARK, result.tokens, result.steps)
+    text = _observation(result.status, summary[:low] + _TRUNCATION_MARK,
+                        result.tokens, result.steps, result.run_id)
     if len(text) > max_chars:  # 极端情况下 summary 为空仍超限（status 很长等）
         raise ValueError(
             f"cannot fit subagent observation into {max_chars} chars; lower bound is {len(text)}"

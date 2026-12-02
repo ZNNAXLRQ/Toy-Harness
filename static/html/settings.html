@@ -29,9 +29,44 @@
             <button type="button" id="llm-tab" role="tab" aria-controls="llm-panel" aria-selected="true">模型配置</button>
             <button type="button" id="runtime-tab" role="tab" aria-controls="runtime-panel" aria-selected="false" tabindex="-1">运行环境</button>
           </div>
-          <section class="card panel" id="llm-panel" role="tabpanel" aria-labelledby="llm-tab" tabindex="0"><h2>模型配置</h2><dl id="llm-config" class="kv"></dl><div id="provider-editor"></div></section>
+          <section class="card panel" id="llm-panel" role="tabpanel" aria-labelledby="llm-tab" tabindex="0"><h2>模型配置</h2><dl id="llm-config" class="kv"></dl><div id="provider-editor"></div>
+            <div class="model-profiles" id="model-profiles" aria-labelledby="model-profiles-title">
+              <div class="section-head"><div><h3 id="model-profiles-title">可选模型</h3><p class="meta">模型配置只保存名称与模型标识；Base URL 与密钥由服务端管理，不会下发到浏览器，也不会随每轮请求覆盖。</p></div><button type="button" id="profile-add" class="button">添加模型配置</button></div>
+              <ul id="profile-list" class="profile-list" aria-live="polite"></ul>
+              <form id="profile-form" class="stack" hidden>
+                <input type="hidden" name="id">
+                <div class="profile-fields">
+                  <label class="field" for="profile-label">显示名称<input id="profile-label" name="label" maxlength="80" required autocomplete="off"></label>
+                  <label class="field" for="profile-model">模型标识<input id="profile-model" name="model" maxlength="2048" required autocomplete="off" placeholder="例如 fake-model-a"></label>
+                  <label class="field" for="profile-provider">Provider<select id="profile-provider" name="provider"><option value="openai-compatible">OpenAI-compatible</option><option value="custom-gateway">自定义兼容网关</option></select></label>
+                </div>
+                <div class="actions"><button type="submit" class="primary">保存模型配置</button><button type="button" id="profile-cancel" class="button">取消</button><span id="profile-status" class="meta" role="status"></span></div>
+              </form>
+              <p class="notice meta" id="profile-note">离线模式使用进程内 FakeProvider，自定义模型名只用于显示和选择，不会外连；已存在的单条 Provider 配置自动作为默认项。</p>
+            </div>
+          </section>
           <section class="card panel" aria-labelledby="current-session-title"><h2 id="current-session-title">当前会话</h2><dl id="current-session-summary" class="kv"></dl><form id="current-session-form" class="actions"><label class="field grow" for="current-session-name">会话名称<input id="current-session-name" name="name" maxlength="80" required></label><button type="submit" class="primary">保存名称</button><span id="current-session-status" class="meta" role="status"></span></form></section>
-          <section class="card panel" id="runtime-panel" role="tabpanel" aria-labelledby="runtime-tab" tabindex="0" hidden><h2>运行环境</h2><dl id="runtime-config" class="kv"></dl></section>
+          <section class="card panel" id="runtime-panel" role="tabpanel" aria-labelledby="runtime-tab" tabindex="0" hidden><h2>运行环境</h2><dl id="runtime-config" class="kv"></dl>
+            <div class="workspace-prefs" id="workspace-settings" aria-labelledby="workspace-title">
+              <div class="section-head"><div><h3 id="workspace-title">工作区偏好</h3><p class="meta">保存浏览器默认值与当前会话覆盖，并按「当前会话覆盖 → 默认工作区」显示优先顺序。</p></div><span class="badge">仅浏览器偏好</span></div>
+              <dl id="workspace-runtime" class="kv">
+                <dt>实际运行目录</dt><dd>由 Web 启动参数（--workspace）决定；当前接口不提供路径或切换能力。</dd>
+                <dt>浏览器偏好</dt><dd>仅保存在本机浏览器，不会提交到运行或继续请求。</dd>
+              </dl>
+              <form id="workspace-form" class="actions">
+                <label class="field grow" for="workspace-default">默认工作区（浏览器偏好）<input id="workspace-default" name="default" maxlength="260" placeholder="例如 D:\projects\demo"></label>
+                <label class="field grow" for="workspace-session">当前会话覆盖<input id="workspace-session" name="session" maxlength="260" placeholder="留空表示回退到默认工作区"></label>
+                <button type="submit" class="primary">保存工作区偏好</button>
+                <span id="workspace-status" class="meta" role="status"></span>
+              </form>
+              <div class="actions">
+                <button type="button" id="workspace-clear-default">清除默认工作区</button>
+                <button type="button" id="workspace-clear-session" disabled>清除会话覆盖</button>
+              </div>
+              <dl id="workspace-precedence" class="kv"></dl>
+              <p class="notice">当前 Web 服务只读取启动时的目录；保存的偏好不会生效，也不会改变实际运行目录。</p>
+            </div>
+          </section>
         </div>
       </div>
       <noscript><p class="notice error">此 Web 页面需要启用 JavaScript。</p></noscript>

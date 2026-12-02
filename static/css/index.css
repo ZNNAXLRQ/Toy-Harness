@@ -19,6 +19,10 @@
 .split { grid-template-columns: minmax(0, 1.8fr) minmax(0, 1fr); }
 .chat-panel, .event-panel { display: flex; flex-direction: column; }
 .chat-stream { flex: 1; min-height: 180px; max-height: max(320px, calc(100dvh - 270px)); overflow: auto; display: grid; align-content: start; gap: 12px; }
+.turn-current, .turn-history { display: grid; gap: 12px; align-content: start; }
+.turn-history { padding-top: 10px; border-top: 1px solid var(--line); }
+.turn-label { font-size: 12px; font-weight: 700; color: var(--muted); }
+.message[data-focused="true"], .operation-item[data-focused="true"] { outline: 2px solid #416f9a; outline-offset: 3px; }
 .message { padding: 10px 13px 13px; background: var(--subtle); border: 1px solid var(--line); border-radius: 15px; }
 .message.update { background: var(--good); border-color: var(--good); }
 .message.update .avatar { background: #23785c; color: white; }
@@ -219,3 +223,73 @@ label.field:has(> select:empty) { display: none; }
 #composer { border-radius: 16px; background: var(--subtle); }
 #composer textarea { background: transparent; }
 .operation-item { border-color: #d9e0e7; border-radius: 14px; background: var(--surface); }
+
+/* Archived rounds keep their own card-spaced block under the live operation
+   stream; every entry is a queue link with the same capsule language. */
+.operation-archive { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--line); }
+.operation-history { display: grid; gap: 10px; max-height: max(150px, calc(100dvh - 560px)); overflow: auto; }
+.operation-turn { display: grid; gap: 8px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 14px; background: var(--surface); }
+.operation-links { display: flex; flex-wrap: wrap; gap: 8px; }
+.operation-history a.operation-link {
+  display: inline-flex; align-items: center; gap: 4px; min-height: 32px; padding: 4px 14px;
+  border: 1px solid var(--line); border-radius: 999px; background: var(--subtle);
+  color: #345779; font-size: 12px; font-weight: 650; line-height: 1.3; text-decoration: none;
+}
+.operation-history a.operation-link:hover { background: var(--neutral); }
+.operation-history a.operation-link[data-queue="approval"] { border-color: #e6cfa4; background: var(--warn); color: #6f4410; }
+
+/* Composer capsule toolbar: attachment entry, current model, permission and
+   send share one rounded row below the textarea.  The toolbar wraps instead of
+   overflowing, so the page still fits a 320px viewport. */
+#composer {
+  display: grid; align-items: stretch; gap: 7px;
+  padding: 9px 11px 10px; border: 1px solid var(--line); border-radius: 18px;
+}
+#composer .field { flex: none; }
+#composer textarea { min-height: 42px; max-height: 220px; padding: 6px 4px; resize: vertical; }
+.composer-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; }
+.composer-toolbar > button { min-height: 34px; }
+.composer-toolbar .field.compact {
+  display: inline-flex; align-items: center; gap: 6px; min-width: 0; max-inline-size: 100%;
+}
+.composer-toolbar .field.compact > span { flex: none; font-size: 12px; color: var(--muted); }
+.composer-toolbar .field.compact > *:has(> select) {
+  flex: 1 1 auto; min-inline-size: 0; max-inline-size: min(210px, 100%);
+}
+.composer-toolbar .field.compact select {
+  flex: 1 1 auto; min-width: 0; max-inline-size: 100%; min-height: 34px;
+  padding: 4px 34px 4px 12px; border: 1px solid var(--line); border-radius: 999px;
+  background: var(--surface); color: inherit; font: inherit; font-size: 12px;
+}
+.composer-toolbar #send { min-height: 34px; padding-inline: 18px; border-radius: 999px; }
+.composer-spacer { flex: 1 1 auto; }
+.composer-note { margin: 0; font-size: 12px; line-height: 1.5; }
+.attachment-list {
+  display: flex; flex-wrap: wrap; gap: 6px; min-width: 0;
+  margin: 0; padding: 0; list-style: none;
+}
+.attachment-chip {
+  display: inline-flex; align-items: center; gap: 7px; min-width: 0; max-inline-size: 100%;
+  padding: 2px 3px 2px 11px; border: 1px solid var(--line); border-radius: 999px;
+  background: var(--surface);
+}
+.attachment-name {
+  min-width: 0; max-inline-size: min(48vw, 230px); overflow: hidden;
+  font-size: 12px; text-overflow: ellipsis; white-space: nowrap;
+}
+.attachment-chip .meta { flex: none; font-size: 11px; }
+.attachment-chip .icon-button {
+  flex: none; width: 26px; min-width: 26px; height: 26px; padding: 0;
+  border-radius: 50%; font-size: 15px; line-height: 1;
+}
+.attachment-chip[data-status="sending"] { background: var(--warn); border-color: #e6cfa4; }
+.message .turn-attachments, .message .turn-selection { margin-top: 4px; padding-inline-start: 0; }
+@media (max-width: 650px) {
+  .composer-toolbar { gap: 6px; }
+  .composer-toolbar .field.compact { flex: 1 1 100%; }
+  .composer-toolbar .field.compact > *:has(> select) { flex: 1 1 auto; max-inline-size: 100%; }
+  .composer-toolbar .field.compact select { inline-size: 100%; }
+  .composer-toolbar #send { flex: 1 1 100%; }
+  .composer-toolbar > .meta { flex: 1 1 auto; min-inline-size: 0; }
+  .attachment-name { max-inline-size: 62vw; }
+}
