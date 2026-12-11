@@ -32,7 +32,11 @@ from typing import Any
 from app.common.api.agent_loop import TurnOutcome
 from app.common.api.agents_md_loader import AgentsMdLoader
 from app.common.api.approval_service import ApprovalService
-from app.common.api.context_manager import ContextBudgetExceeded, ContextManager, HistoryInfo
+from app.common.api.context_manager import (
+    ContextBudgetExceeded,
+    ContextManager,
+    HistoryInfo,
+)
 from app.common.api.llm_provider import CompletionRequest, LLMProvider
 from app.common.api.state_store import (
     TERMINAL_SESSION_STATUSES,
@@ -57,6 +61,7 @@ from app.common.exception import (
     ToolError,
 )
 from app.common.security import redact
+from app.core.model_tracking import tracked_completion
 from app.core.loop.prompt import SYSTEM_PROMPT
 from app.core.loop.turn_state import TurnProgress
 
@@ -129,10 +134,11 @@ class TurnEngine:
                     f"session {session_id} has an unfinished turn; "
                     "resume or abandon it before sending a new message"
                 )
-            message = await self.state.append_message(
-                session_id, MessageRole.USER, user_content
-            )
-            await self._set_status(session_id, SessionStatus.OPEN)
+            if hasattr(self.state, "start_turn"):
+                message = await self.state.start_turn(session_id, user_content)
+            else:
+                message = await self.state.append_message(session_id, MessageRole.USER, user_content)
+                await self._set_status(session_id, SessionStatus.OPEN)
             await self.publish(
                 EventType.USER_MESSAGE,
                 session_id,
@@ -152,6 +158,8 @@ class TurnEngine:
             return await self._fail_unknown(session_id, progress, turn)
         if turn.status == TurnStatus.WAITING_APPROVAL:
             return await self._handle_waiting(session_id, turn, progress)
+        if hasattr(self.state, "resume_history"):
+            await self.state.resume_history(session_id)
         return await self._drive(
             session_id, progress, self._load_agents_once(session_id)
         )
@@ -170,6 +178,8 @@ class TurnEngine:
             return await self._resume_with_approval(
                 session_id, turn, progress, document, approval_id=approval_id
             )
+        if hasattr(self.state, "resume_history"):
+            await self.state.resume_history(session_id)
         return await self._drive(session_id, progress, document)
 
     async def _handle_waiting(
@@ -289,6 +299,8 @@ class TurnEngine:
                 if outcome is not None:
                     return outcome
         except ContextBudgetExceeded as error:
+            if hasattr(self.state, "pause_turn"):
+                await self.state.pause_turn(session_id, str(error))
             return TurnOutcome(session_id, TurnStatus.OPEN, error=str(error),
                                iterations=progress.iteration, tokens=progress.tokens)
         except (ConflictError, EventContractError):
@@ -327,7 +339,8 @@ class TurnEngine:
         )
         if prepared.summary:
             await self.state.append_message(session_id, MessageRole.SUMMARY, prepared.summary)
-        response = await self.provider.complete(
+        response, model_call_id = await tracked_completion(
+            self.state, session_id, self.provider,
             CompletionRequest(
                 prefix=prepared.prefix,
                 messages=prepared.messages,
@@ -343,8 +356,11 @@ class TurnEngine:
             return await self._fail(session_id, progress, "Incomplete model response")
 
         try:
-            assistant = await self.state.record_assistant_turn(session_id, response)
+            links = {"model_call_id": model_call_id} if model_call_id else {}
+            assistant = await self.state.record_assistant_turn(session_id, response, **links)
         except StateError as error:
+            if model_call_id:
+                await self.state.finish_model(model_call_id,response,"persistence_error")
             return await self._fail(session_id, progress, f"StateError: {error.message}")
 
         # 先落库再发事件：这样 seq 对得上真实消息，前端时间线不会错位。
@@ -362,7 +378,7 @@ class TurnEngine:
         )
 
         if not response.tool_calls:
-            return await self._complete(session_id, progress, response.content)
+            return await self._complete(session_id, progress, response.content, committed=bool(model_call_id))
         return None
 
     async def _run_open_calls(
@@ -506,12 +522,13 @@ class TurnEngine:
     # ------------------------------------------------------------- termination
 
     async def _complete(
-        self, session_id: str, progress: TurnProgress, content: str | None = None
+        self, session_id: str, progress: TurnProgress, content: str | None = None, *, committed: bool = False
     ) -> TurnOutcome:
         # 不要用上一次模型调用的中间内容兜底：最后一条 assistant 消息才是权威的最终答复，
         # 否则 outcome/事件/数据库三处内容会不一致。
         final = content
-        await self._set_status(session_id, SessionStatus.COMPLETED)
+        if not committed:
+            await self._set_status(session_id, SessionStatus.COMPLETED)
         if progress.iteration:
             await self.publish(
                 EventType.TURN_COMPLETED,
@@ -533,7 +550,7 @@ class TurnEngine:
         self, session_id: str, progress: TurnProgress, error: str
     ) -> TurnOutcome:
         message = redact(error)
-        await self._set_status(session_id, SessionStatus.FAILED)
+        await self._set_status(session_id, SessionStatus.FAILED, message)
         await self.publish(
             EventType.TURN_FAILED,
             session_id,
@@ -608,7 +625,7 @@ class TurnEngine:
                 name=call.tool_name,
                 reason=skipped.data,
             )
-        await self._set_status(session_id, SessionStatus.FAILED)
+        await self._set_status(session_id, SessionStatus.FAILED, "approval_denied")
         await self.publish(
             EventType.TURN_FAILED,
             session_id,
@@ -637,9 +654,10 @@ class TurnEngine:
             )
         return session
 
-    async def _set_status(self, session_id: str, status: SessionStatus) -> None:
+    async def _set_status(self, session_id: str, status: SessionStatus, reason=None) -> None:
         try:
-            await self.state.update_session(session_id, status=status.value)
+            fields = {"finish_reason":reason} if reason and hasattr(self.state,"start_turn") else {}
+            await self.state.update_session(session_id, status=status.value, **fields)
         except StateError:
             # 会话已经进入硬终态（例如并发恢复把它判了 failed）：不再覆盖。
             return

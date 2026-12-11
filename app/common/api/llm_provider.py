@@ -43,6 +43,11 @@ class ModelResponse:
     tokens: int = 0
     reasoning_content: str | None = None
 
+    usage: dict[str, int | None] = field(default_factory=dict)
+    request_id: str | None = None
+    provider: str | None = None
+    model: str | None = None
+
     def to_message(self) -> dict[str, Any]:
         """转成 OpenAI 兼容的历史消息形状。
 

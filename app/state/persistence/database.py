@@ -11,6 +11,8 @@ from uuid import uuid4
 
 from app.common.exception import StateError
 
+from .migrations import migrate
+
 
 def record(cursor, values):
     fields = dict(zip((column[0] for column in cursor.description), values))
@@ -49,14 +51,16 @@ async def worker(fn, *args):
 
 
 class Database:
-    def __init__(self, path):
+    def __init__(self, path, *, workspace=None):
+        self.workspace = str(workspace) if workspace else None
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._active = ContextVar("sqlite_transaction", default=None)
         schema = Path(__file__).resolve().parents[3] / "schema.sql"
         with closing(self._connect()) as db:
             db.execute("PRAGMA journal_mode=WAL")
-            db.executescript(schema.read_text(encoding="utf-8"))
+            db.row_factory = None
+            migrate(db, self.path, schema.read_text(encoding="utf-8"))
 
     def _connect(self):
         db = sqlite3.connect(self.path, isolation_level=None, check_same_thread=False)

@@ -52,6 +52,8 @@ class DefaultAgentLoop:
     async def run_turn(
         self, session_id: str, *, user_content: str | None = None
     ) -> TurnOutcome:
+        if self._lock_for(session_id).locked():
+            raise ConflictError("session is already running")
         async with self._lock_for(session_id):
             return await self.engine.run(session_id, user_content=user_content)
 

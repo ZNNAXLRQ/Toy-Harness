@@ -14,6 +14,7 @@
 import json
 from typing import Any
 
+from app.core.provider.usage import read_usage
 from app.common.api.llm_provider import (
     CompletionRequest,
     ModelResponse,
@@ -198,9 +199,14 @@ class ClaudeProvider:
             finish_reason = "tool_calls"
         else:
             finish_reason = STOP_REASON_MAP.get(raw_stop, raw_stop or None)
+        counters = read_usage(usage, claude=True)
         return ModelResponse(
+            usage=counters,
+            provider=self.provider_name,
+            model=getattr(response, "model", None) or self.model,
+            request_id=getattr(response, "id", None),
             content=text or None,
             tool_calls=tool_calls,
             finish_reason=finish_reason,
-            tokens=tokens,
+            tokens=counters.get("total_tokens") or tokens,
         )

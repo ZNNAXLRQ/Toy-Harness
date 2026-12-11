@@ -158,6 +158,10 @@ def build_container(
     if effective_provider is None:
         factory = provider_factory or (lambda: create_provider(settings))
         effective_provider = _LazyProvider(factory)
+        profile = settings.llm.providers.get(settings.llm.active)
+        if profile:
+            effective_provider.provider_name = profile.adapter
+            effective_provider.model = profile.model
     engine = build_engine(settings, components, provider=effective_provider, policy=policy)
     loop = DefaultAgentLoop(engine, state=components.state, audit=components.audit)
     subagents = build_subagents(

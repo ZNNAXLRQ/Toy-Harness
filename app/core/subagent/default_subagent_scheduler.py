@@ -24,6 +24,7 @@ import asyncio
 import json
 from typing import Any, Mapping, Sequence
 
+from app.core.model_tracking import tracked_completion
 from app.common.api.llm_provider import CompletionRequest, LLMProvider
 from app.common.api.subagent_scheduler import (
     SubagentResult,
@@ -246,12 +247,13 @@ class DefaultSubagentScheduler:
         prefix = [{"role": "system", "content": _SUBAGENT_PROMPT}]
 
         while not context.iteration_exhausted():
-            response = await self.provider.complete(
+            response, _ = await tracked_completion(
+                self.run_store, task.parent_session_id, self.provider,
                 CompletionRequest(
                     prefix=prefix,
                     messages=context.to_wire(),
                     tools=tools.schemas,
-                )
+                ), run_id=run_id,
             )
             context.add_model_response(response)
             if self.policy.budget_exceeded(context.tokens):

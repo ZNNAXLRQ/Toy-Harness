@@ -12,6 +12,7 @@
 --    审批决策必须与 audit_logs 的 approval_decided 记录同事务。
 
 CREATE TABLE IF NOT EXISTS sessions (
+    cwd TEXT,
     id TEXT PRIMARY KEY,
     title TEXT,
     status TEXT,
@@ -22,6 +23,9 @@ CREATE TABLE IF NOT EXISTS sessions (
 );
 
 CREATE TABLE IF NOT EXISTS messages (
+    turn_id TEXT,
+    step_id TEXT,
+    model_call_id TEXT,
     id TEXT PRIMARY KEY,
     session_id TEXT NOT NULL,
     seq INTEGER NOT NULL,
@@ -32,6 +36,12 @@ CREATE TABLE IF NOT EXISTS messages (
 );
 
 CREATE TABLE IF NOT EXISTS tool_calls (
+    turn_id TEXT,
+    step_id TEXT,
+    cwd TEXT,
+    started_at INTEGER,
+    finished_at INTEGER,
+    error_code TEXT,
     id TEXT PRIMARY KEY,
     session_id TEXT NOT NULL,
     message_id TEXT,
@@ -50,6 +60,11 @@ CREATE TABLE IF NOT EXISTS observations (
 );
 
 CREATE TABLE IF NOT EXISTS checkpoints (
+    turn_id TEXT,
+    cwd TEXT,
+    event_seq INTEGER,
+    requirements_version INTEGER,
+    next_phase TEXT,
     id TEXT PRIMARY KEY,
     session_id TEXT NOT NULL,
     seq INTEGER,
@@ -59,6 +74,8 @@ CREATE TABLE IF NOT EXISTS checkpoints (
 );
 
 CREATE TABLE IF NOT EXISTS audit_logs (
+    turn_id TEXT,
+    step_id TEXT,
     id TEXT PRIMARY KEY,
     session_id TEXT,
     actor TEXT,
@@ -68,6 +85,9 @@ CREATE TABLE IF NOT EXISTS audit_logs (
 );
 
 CREATE TABLE IF NOT EXISTS subagent_runs (
+    turn_id TEXT,
+    parent_call_id TEXT,
+    finished_at INTEGER,
     id TEXT PRIMARY KEY,
     session_id TEXT NOT NULL,
     parent_task_id TEXT,
@@ -79,6 +99,8 @@ CREATE TABLE IF NOT EXISTS subagent_runs (
 
 -- 新增：审批记录（偏离 Java 版 schema 的唯一一处）
 CREATE TABLE IF NOT EXISTS approvals (
+    turn_id TEXT,
+    step_id TEXT,
     id TEXT PRIMARY KEY,
     session_id TEXT NOT NULL,
     call_id TEXT NOT NULL,
@@ -102,9 +124,79 @@ CREATE INDEX IF NOT EXISTS idx_approvals_session ON approvals(session_id, status
 -- Each revision keeps the complete reviewed snapshot so a checkpoint can refer
 -- to an immutable version. Sessions created before this table start at version 0.
 CREATE TABLE IF NOT EXISTS requirement_revisions (
+    turn_id TEXT,
+    created_at INTEGER,
     session_id TEXT NOT NULL,
     version INTEGER NOT NULL,
     requirements_json TEXT NOT NULL,
     reviewed_seqs_json TEXT NOT NULL,
     PRIMARY KEY (session_id, version)
 );
+
+CREATE TABLE IF NOT EXISTS turns (
+    id TEXT PRIMARY KEY, session_id TEXT NOT NULL, turn_no INTEGER NOT NULL,
+    user_message_id TEXT UNIQUE, cwd TEXT, status TEXT NOT NULL,
+    started_at INTEGER, finished_at INTEGER, finish_reason TEXT,
+    requirements_version INTEGER, inferred INTEGER NOT NULL DEFAULT 0,
+    UNIQUE(session_id,turn_no)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS one_active_turn ON turns(session_id)
+    WHERE status IN ('running','waiting_approval','paused','queued');
+
+CREATE TABLE IF NOT EXISTS turn_steps (
+    id TEXT PRIMARY KEY, turn_id TEXT NOT NULL, step_no INTEGER NOT NULL,
+    step_type TEXT NOT NULL, status TEXT NOT NULL, started_at INTEGER,
+    finished_at INTEGER, error_code TEXT, UNIQUE(turn_id,step_no)
+);
+
+CREATE TABLE IF NOT EXISTS model_calls (
+    id TEXT PRIMARY KEY, session_id TEXT NOT NULL, turn_id TEXT, step_id TEXT,
+    subagent_run_id TEXT, provider TEXT, model TEXT, request_id TEXT,
+    created_at INTEGER, attempt_no INTEGER NOT NULL DEFAULT 1, started_at INTEGER NOT NULL,
+    finished_at INTEGER, status TEXT NOT NULL, finish_reason TEXT, error_code TEXT,
+    input_tokens INTEGER, output_tokens INTEGER, total_tokens INTEGER,
+    cached_input_tokens INTEGER, cache_write_tokens INTEGER, reasoning_tokens INTEGER,
+    usage_json TEXT
+);
+CREATE INDEX IF NOT EXISTS model_history ON model_calls(session_id,turn_id,started_at);
+CREATE INDEX IF NOT EXISTS model_subagent ON model_calls(subagent_run_id);
+
+CREATE TABLE IF NOT EXISTS session_events (
+    id TEXT PRIMARY KEY, session_id TEXT NOT NULL, event_seq INTEGER NOT NULL,
+    turn_id TEXT, step_id TEXT, message_seq INTEGER, event_type TEXT NOT NULL,
+    tool_call_id TEXT, approval_id TEXT, subagent_run_id TEXT, model_call_id TEXT,
+    payload_json TEXT NOT NULL, schema_version INTEGER NOT NULL DEFAULT 1,
+    created_at INTEGER NOT NULL, UNIQUE(session_id,event_seq)
+);
+CREATE INDEX IF NOT EXISTS turn_events ON session_events(turn_id,event_seq);
+CREATE INDEX IF NOT EXISTS tool_turn ON tool_calls(turn_id);
+CREATE INDEX IF NOT EXISTS user_boundaries ON messages(session_id,seq) WHERE role='user';
+CREATE INDEX IF NOT EXISTS message_turn ON messages(turn_id,seq);
+CREATE INDEX IF NOT EXISTS observation_call ON observations(tool_call_id);
+
+CREATE VIEW IF NOT EXISTS v_session_usage AS
+SELECT s.id AS session_id,count(m.id) AS call_count,count(m.total_tokens) AS known_calls,
+       count(m.id)-count(m.total_tokens) AS unknown_calls,
+       sum(m.input_tokens) AS input_tokens,sum(m.output_tokens) AS output_tokens,
+       sum(m.total_tokens) AS total_tokens,sum(m.cached_input_tokens) AS cached_input_tokens,
+       sum(m.cache_write_tokens) AS cache_write_tokens,sum(m.reasoning_tokens) AS reasoning_tokens
+FROM sessions s LEFT JOIN model_calls m ON m.session_id=s.id GROUP BY s.id;
+
+CREATE VIEW IF NOT EXISTS v_turn_history AS
+SELECT t.*,t.finished_at-t.started_at AS duration_ms,count(m.id) AS call_count,
+       sum(m.total_tokens) AS total_tokens,count(m.id)-count(m.total_tokens) AS unknown_calls
+FROM turns t LEFT JOIN model_calls m ON m.turn_id=t.id GROUP BY t.id;
+
+CREATE VIEW IF NOT EXISTS v_subagent_overview AS
+SELECT s.*,count(m.id) AS call_count,sum(m.total_tokens) AS total_tokens,
+       count(m.id)-count(m.total_tokens) AS unknown_calls
+FROM subagent_runs s LEFT JOIN model_calls m ON m.subagent_run_id=s.id GROUP BY s.id;
+
+CREATE VIEW IF NOT EXISTS v_tool_history AS
+SELECT c.*,a.id AS approval_id,a.status AS approval_status,o.id AS observation_id,
+       c.finished_at-c.started_at AS duration_ms
+FROM tool_calls c LEFT JOIN approvals a ON a.call_id=c.id
+LEFT JOIN observations o ON o.tool_call_id=c.id;
+
+-- Last statement so opening a directly initialized database does not backfill it again.
+PRAGMA user_version=2;

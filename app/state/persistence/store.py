@@ -1,65 +1,31 @@
 import json
-import time
 from uuid import uuid4
 
 from app.common.api.state_store import (
-    AssistantTurn,
-    ApprovalDecision,
-    MessageRole,
     OPEN_TOOL_STATUSES,
-    SessionStatus,
     TERMINAL_SESSION_STATUSES,
     TOOL_TRANSITIONS,
+    ApprovalDecision,
+    AssistantTurn,
+    MessageRole,
+    SessionStatus,
     ToolCallStatus,
     TurnState,
     TurnStatus,
 )
 from app.common.exception import ApprovalError, ConflictError, NotFoundError, StateError
+
 from .database import Database, operation
-
-
-def now():
-    return time.time_ns() // 1_000_000
-
-
-def get(db, table, identifier):
-    return db.execute(f"SELECT * FROM {table} WHERE id=?", (identifier,)).fetchone()
-
-
-def require(db, table, identifier):
-    row = get(db, table, identifier)
-    if row is None:
-        raise NotFoundError(f"{table}: {identifier} not found")
-    return row
-
-
-def active_session(db, sid, error=ConflictError):
-    row = require(db, "sessions", sid)
-    if row.status in TERMINAL_SESSION_STATUSES:
-        raise error(f"session {sid} is {row.status}")
-    return row
-
-
-def insert(db, table, **fields):
-    fields.setdefault("id", uuid4().hex)
-    fields.setdefault("created_at", now())
-    columns = ", ".join(fields)
-    placeholders = ", ".join("?" for _ in fields)
-    db.execute(
-        f"INSERT INTO {table} ({columns}) VALUES ({placeholders})",
-        tuple(fields.values()),
-    )
-    return get(db, table, fields["id"])
-
-
-def message_seq(db, sid):
-    return (
-        db.execute(
-            "SELECT coalesce(max(seq),0) AS n FROM messages WHERE session_id=?", (sid,)
-        )
-        .fetchone()
-        .n
-    )
+from .history import (
+    HistoryStore,
+    active_turn,
+    checkpoint,
+    emit,
+    end_step,
+    set_turn,
+    step,
+)
+from .records import active_session, get, insert, message_seq, now, require
 
 
 def append(db, sid, role, content, call_id=None):
@@ -67,15 +33,23 @@ def append(db, sid, role, content, call_id=None):
         role = MessageRole(role)
     except ValueError as exc:
         raise StateError(f"invalid message role {role}") from exc
-    return insert(
+    turn = active_turn(db, sid)
+    call = get(db, "tool_calls", call_id) if call_id else None
+    message = insert(
         db,
         "messages",
+        turn_id=turn.id if turn else None,
+        step_id=call.step_id if call else None,
         session_id=sid,
         seq=message_seq(db, sid) + 1,
         role=role,
         content=content,
         tool_call_id=call_id,
     )
+
+    if role == "summary":
+        emit(db, sid, "context_compacted", message_seq=message.seq)
+    return message
 
 
 def approval_for(db, call_id):
@@ -87,17 +61,26 @@ def transition(current, target):
         raise StateError(f"illegal tool transition {current} -> {target}")
 
 
-class SqliteStore(Database):
+class SqliteStore(HistoryStore, Database):
     @operation(write=True)
     def create_session(self, db, *, title=None, agents_md_version=None):
-        return insert(
+        row = insert(
             db,
             "sessions",
+            cwd=self.workspace,
             title=title,
             agents_md_version=agents_md_version,
             status="idle",
             updated_at=now(),
         )
+
+        emit(
+            db,
+            row.id,
+            "session_created",
+            payload={"title": title, "cwd": self.workspace},
+        )
+        return row
 
     @operation()
     def load_session(self, db, session_id):
@@ -105,7 +88,8 @@ class SqliteStore(Database):
 
     @operation(write=True)
     def update_session(self, db, session_id, **fields):
-        active_session(db, session_id, StateError)
+        previous = active_session(db, session_id, StateError)
+        reason = fields.pop("finish_reason", None)
         if fields.keys() - {"title", "status", "agents_md_version", "prefix_hash"}:
             raise StateError("unknown or immutable session field")
         if "status" in fields:
@@ -119,6 +103,13 @@ class SqliteStore(Database):
             f"UPDATE sessions SET {assignments} WHERE id=?",
             (*fields.values(), session_id),
         )
+        if "title" in fields and previous.title != fields["title"]:
+            emit(db, session_id, "session_renamed", payload={"title": fields["title"]})
+        if "status" in fields:
+            status = fields["status"]
+            mapped = {"open": "running", "abandoned": "cancelled"}.get(status, status)
+            if mapped != "idle":
+                set_turn(db, session_id, mapped, reason)
         return get(db, "sessions", session_id)
 
     @operation()
@@ -134,14 +125,36 @@ class SqliteStore(Database):
         return append(db, session_id, role, content, tool_call_id)
 
     @operation(write=True)
-    def record_assistant_turn(self, db, session_id, response):
+    def record_assistant_turn(self, db, session_id, response, *, model_call_id=None):
         active_session(db, session_id)
         message = append(db, session_id, "assistant", response.content)
+        turn = active_turn(db, session_id)
+        if model_call_id:
+            model = require(db, "model_calls", model_call_id)
+            if model.session_id != session_id or model.turn_id != message.turn_id:
+                raise ConflictError("model response belongs to another turn")
+            self._finish_model(db, model, response, None)
+            db.execute(
+                "UPDATE messages SET model_call_id=?,step_id=? WHERE id=?",
+                (model.id, model.step_id, message.id),
+            )
+            message = get(db, "messages", message.id)
+        emit(
+            db,
+            session_id,
+            "model_response",
+            message_seq=message.seq,
+            model_call_id=model_call_id,
+            step_id=message.step_id,
+        )
         calls = tuple(
             insert(
                 db,
                 "tool_calls",
                 id=c.id,
+                turn_id=message.turn_id,
+                cwd=turn.cwd if turn else None,
+                step_id=step(db, message.turn_id, "tool", "pending"),
                 session_id=session_id,
                 message_id=message.id,
                 tool_name=c.name,
@@ -150,13 +163,28 @@ class SqliteStore(Database):
             )
             for c in response.tool_calls
         )
+        for call in calls:
+            emit(
+                db,
+                session_id,
+                "tool_requested",
+                message_seq=message.seq,
+                tool_call_id=call.id,
+                step_id=call.step_id,
+                payload={"name": call.tool_name},
+            )
+        if not calls and turn:
+            set_turn(db, session_id, "completed", response.finish_reason)
+            db.execute(
+                "UPDATE sessions SET status='completed' WHERE id=?", (session_id,)
+            )
         return AssistantTurn(message, calls)
 
     @operation()
-    def list_messages(self, db, session_id, *, after_seq=0):
+    def list_messages(self, db, session_id, *, after_seq=0, limit=None):
         return db.execute(
-            "SELECT * FROM messages WHERE session_id=? AND seq>? ORDER BY seq",
-            (session_id, after_seq),
+            "SELECT * FROM messages WHERE session_id=? AND seq>? ORDER BY seq LIMIT ?",
+            (session_id, after_seq, -1 if limit is None else limit),
         ).fetchall()
 
     @operation()
@@ -175,7 +203,18 @@ class SqliteStore(Database):
         if status in {"approved", "awaiting_approval", "dispatched"}:
             raise StateError("transition requires claim or approval")
         transition(call.status, status)
-        db.execute("UPDATE tool_calls SET status=? WHERE id=?", (status, call_id))
+        db.execute(
+            "UPDATE tool_calls SET status=?,finished_at=? WHERE id=?",
+            (status, now(), call_id),
+        )
+        end_step(db, call.step_id, status)
+        emit(
+            db,
+            call.session_id,
+            "tool_" + status,
+            tool_call_id=call_id,
+            step_id=call.step_id,
+        )
         return get(db, "tool_calls", call_id)
 
     @operation(write=True)
@@ -191,7 +230,24 @@ class SqliteStore(Database):
             if not approval or approval.status != "approved":
                 raise ConflictError("approval required")
             sql += " AND EXISTS(SELECT 1 FROM approvals WHERE call_id=tool_calls.id AND status='approved')"
-        return db.execute(sql, (to_status, call_id, from_status)).rowcount == 1
+        claimed = db.execute(sql, (to_status, call_id, from_status)).rowcount == 1
+        if claimed and to_status == "dispatched":
+            started = now()
+            db.execute(
+                "UPDATE tool_calls SET started_at=? WHERE id=?", (started, call_id)
+            )
+            db.execute(
+                "UPDATE turn_steps SET started_at=?,status='running' WHERE id=?",
+                (started, call.step_id),
+            )
+            emit(
+                db,
+                call.session_id,
+                "tool_started",
+                tool_call_id=call_id,
+                step_id=call.step_id,
+            )
+        return claimed
 
     @operation(write=True)
     def finish_tool_call(self, db, call_id, result):
@@ -203,17 +259,37 @@ class SqliteStore(Database):
         transition(call.status, status)
         try:
             content = json.dumps(
-                dict(status=result.status, result=result.data, receipt=result.receipt),
+                {
+                    "status": result.status,
+                    "result": result.data,
+                    "receipt": result.receipt,
+                },
                 ensure_ascii=False,
             )
         except (ValueError, TypeError) as exc:
             raise StateError("unserializable tool result") from exc
         insert(db, "observations", tool_call_id=call_id, content=content)
-        append(db, call.session_id, "tool", content, call_id)
+        message = append(db, call.session_id, "tool", content, call_id)
         db.execute(
             "UPDATE tool_calls SET status=?, reversible=? WHERE id=?",
             (status, bool(result.receipt), call_id),
         )
+        code = "tool_error" if result.status == "error" else None
+        db.execute(
+            "UPDATE tool_calls SET finished_at=?,error_code=? WHERE id=?",
+            (now(), code, call_id),
+        )
+        end_step(db, call.step_id, status, code)
+        emit(
+            db,
+            call.session_id,
+            "tool_" + status,
+            tool_call_id=call_id,
+            step_id=call.step_id,
+            message_seq=message.seq,
+        )
+        if call.turn_id:
+            checkpoint(db, call.session_id, message.seq, "continue")
         return get(db, "tool_calls", call_id)
 
     @operation()
@@ -243,9 +319,11 @@ class SqliteStore(Database):
         db.execute(
             "UPDATE tool_calls SET status='awaiting_approval' WHERE id=?", (call_id,)
         )
-        return insert(
+        approval = insert(
             db,
             "approvals",
+            turn_id=call.turn_id,
+            step_id=step(db, call.turn_id, "approval"),
             session_id=session_id,
             call_id=call_id,
             tool_name=tool_name,
@@ -253,6 +331,23 @@ class SqliteStore(Database):
             description=description,
             status="pending",
         )
+
+        emit(
+            db,
+            session_id,
+            "approval_requested",
+            tool_call_id=call_id,
+            approval_id=approval.id,
+            step_id=approval.step_id,
+        )
+        if call.turn_id:
+            db.execute(
+                "UPDATE sessions SET status='waiting_approval' WHERE id=?",
+                (session_id,),
+            )
+            set_turn(db, session_id, "waiting_approval")
+            checkpoint(db, session_id, message_seq(db, session_id), "waiting_approval")
+        return approval
 
     @operation(write=True)
     def decide_approval(self, db, approval_id, decision, *, actor):
@@ -271,13 +366,26 @@ class SqliteStore(Database):
             db,
             "audit_logs",
             session_id=approval.session_id,
+            turn_id=approval.turn_id,
+            step_id=approval.step_id,
             actor=actor,
             action="approval_decided",
             detail=json.dumps(
-                dict(
-                    approval_id=approval_id, call_id=approval.call_id, decision=decision
-                )
+                {
+                    "approval_id": approval_id,
+                    "call_id": approval.call_id,
+                    "decision": decision,
+                }
             ),
+        )
+        end_step(db, approval.step_id, decision)
+        emit(
+            db,
+            approval.session_id,
+            "approval_" + decision,
+            approval_id=approval.id,
+            tool_call_id=approval.call_id,
+            step_id=approval.step_id,
         )
         return get(db, "approvals", approval_id)
 
@@ -309,13 +417,22 @@ class SqliteStore(Database):
                 "UPDATE approvals SET status='denied',decided_by=?,decided_at=? WHERE id=?",
                 (actor, now(), row.id),
             )
+            end_step(db, row.step_id, "expired")
+            emit(
+                db,
+                session_id,
+                "approval_expired",
+                approval_id=row.id,
+                tool_call_id=row.call_id,
+                step_id=row.step_id,
+            )
             insert(
                 db,
                 "audit_logs",
                 session_id=session_id,
                 actor=actor,
                 action="approval_expired",
-                detail=json.dumps(dict(approval_id=row.id, call_id=row.call_id)),
+                detail=json.dumps({"approval_id": row.id, "call_id": row.call_id}),
             )
         return [get(db, "approvals", row.id) for row in rows]
 
@@ -324,6 +441,7 @@ class SqliteStore(Database):
         return insert(
             db,
             "audit_logs",
+            turn_id=getattr(active_turn(db, session_id), "id", None),
             action=action,
             actor=actor,
             session_id=session_id,
@@ -384,6 +502,17 @@ class SqliteStore(Database):
                 "UPDATE sessions SET status='failed', updated_at=? WHERE id=?",
                 (now(), sid),
             )
+            for call in calls:
+                if call.id in inflight:
+                    end_step(db, call.step_id, "unknown")
+                    emit(
+                        db,
+                        sid,
+                        "tool_unknown",
+                        tool_call_id=call.id,
+                        step_id=call.step_id,
+                    )
+            set_turn(db, sid, "failed", "unknown_tool_result")
             return TurnState(
                 sid,
                 TurnStatus.FAILED,
@@ -391,6 +520,9 @@ class SqliteStore(Database):
                 notes={"unknown_calls": inflight},
             )
         if any(c.status == "denied" for c in calls):
+            if recover and active_turn(db, sid):
+                set_turn(db, sid, "failed", "approval_denied")
+                db.execute("UPDATE sessions SET status='failed' WHERE id=?", (sid,))
             return None
         opened = tuple(c.id for c in calls if c.status in OPEN_TOOL_STATUSES)
         waiting = [c for c in calls if c.status == "awaiting_approval"]
@@ -434,15 +566,30 @@ class SqliteStore(Database):
         status="running",
         context_json=None,
     ):
-        return insert(
+        parent = get(db, "tool_calls", parent_task_id) if parent_task_id else None
+        if parent and parent.session_id != session_id:
+            raise ConflictError("subagent parent belongs to another session")
+        turn = active_turn(db, session_id)
+        run = insert(
             db,
             "subagent_runs",
+            parent_call_id=parent_task_id,
+            turn_id=parent.turn_id if parent else (turn.id if turn else None),
             id=run_id,
             session_id=session_id,
             parent_task_id=parent_task_id,
             status=status,
             context_json=context_json,
         )
+
+        emit(
+            db,
+            session_id,
+            "subagent_started",
+            subagent_run_id=run.id,
+            turn_id=run.turn_id,
+        )
+        return run
 
     @operation(write=True)
     def update_run(self, db, run_id, *, status, result_json=None):
@@ -451,7 +598,24 @@ class SqliteStore(Database):
             "UPDATE subagent_runs SET status=?,result_json=coalesce(?,result_json) WHERE id=?",
             (status, result_json, run_id),
         )
-        return get(db, "subagent_runs", run_id)
+        if status != "running":
+            for model in db.execute(
+                "SELECT * FROM model_calls WHERE subagent_run_id=? AND status='running'",
+                (run_id,),
+            ).fetchall():
+                self._finish_model(db, model, None, "interrupted")
+            db.execute(
+                "UPDATE subagent_runs SET finished_at=? WHERE id=?", (now(), run_id)
+            )
+        run = get(db, "subagent_runs", run_id)
+        emit(
+            db,
+            run.session_id,
+            "subagent_" + status,
+            turn_id=run.turn_id,
+            subagent_run_id=run.id,
+        )
+        return run
 
     @operation()
     def load_run(self, db, run_id):
@@ -468,14 +632,8 @@ class SqliteStore(Database):
     def save_checkpoint(
         self, db, session_id, *, seq, state_json=None, description=None
     ):
-        require(db, "sessions", session_id)
-        return insert(
-            db,
-            "checkpoints",
-            session_id=session_id,
-            seq=seq,
-            state_json=state_json,
-            description=description,
+        return checkpoint(
+            db, session_id, seq, None, state_json=state_json, description=description
         )
 
     @operation()
@@ -551,33 +709,35 @@ class SqliteStore(Database):
                     raise ConflictError("superseded requirement must be active")
                 rules[previous]["status"] = "superseded"
             identifier = uuid4().hex
-            rules[identifier] = dict(
-                id=identifier,
-                source_seq=seq,
-                exact_text=text,
-                kind=change["kind"],
-                scope=change["scope"],
-                task_id=task_id,
-                supersedes=previous,
-                status="active",
-            )
+            rules[identifier] = {
+                "id": identifier,
+                "source_seq": seq,
+                "exact_text": text,
+                "kind": change["kind"],
+                "scope": change["scope"],
+                "task_id": task_id,
+                "supersedes": previous,
+                "status": "active",
+            }
         version = base_version + 1
         sequences = sorted(reviewed.union(snapshot["reviewed_seqs"]))
         db.execute(
-            "INSERT INTO requirement_revisions VALUES (?,?,?,?)",
+            "INSERT INTO requirement_revisions(session_id,version,requirements_json,reviewed_seqs_json,created_at,turn_id) VALUES (?,?,?,?,?,?)",
             (
                 session_id,
                 version,
                 json.dumps(list(rules.values()), ensure_ascii=False),
                 json.dumps(sequences),
+                now(),
+                getattr(active_turn(db, session_id), "id", None),
             ),
         )
-        insert(
+        emit(db, session_id, "requirement_updated", payload={"version": version})
+        checkpoint(
             db,
-            "checkpoints",
-            session_id=session_id,
-            seq=message_seq(db, session_id),
+            session_id,
+            message_seq(db, session_id),
+            "reviewed",
             description="requirements reviewed",
-            state_json=json.dumps({"requirements_version": version}),
         )
         return self._requirements(db, session_id, version)

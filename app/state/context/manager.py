@@ -18,7 +18,11 @@ def encoded_size(value):
 
 
 def referenced_terms(text):
-    return set(re.findall(r"[\w./-]+\.[A-Za-z0-9]+|[\w.-]+/[\w./-]+", text))
+    # Scan each token once, even when a long message has no file references.
+    return {
+        term for term in re.findall(r"[\w./-]+", text)
+        if re.fullmatch(r"[\w./-]+\.[A-Za-z0-9]+|[\w.-]+/[\w./-]+", term)
+    }
 
 
 class BudgetedContext:

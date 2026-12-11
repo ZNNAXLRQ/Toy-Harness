@@ -10,6 +10,7 @@
 
 from typing import Any
 
+from app.core.provider.usage import read_usage
 from app.common.api.llm_provider import (
     CompletionRequest,
     ModelResponse,
@@ -55,7 +56,12 @@ class OpenAIChatProvider:
         choice = choices[0]
         message = choice.message
         usage = getattr(response, "usage", None)
+        counters = read_usage(usage, claude=False)
         return ModelResponse(
+            usage=counters,
+            provider=self.provider_name,
+            model=getattr(response, "model", None) or self.model,
+            request_id=getattr(response, "id", None),
             content=getattr(message, "content", None),
             tool_calls=[
                 ModelToolCall(
