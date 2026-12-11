@@ -37,8 +37,18 @@ class DemoProvider:
         return ModelResponse(tool_calls=[call], finish_reason="tool_calls")
 
 
+def available_providers() -> list[ProviderName]:
+    load_env()
+    if os.getenv("DEEPSEEK_API_KEY", "").strip():
+        return ["deepseek-flash", "demo"]
+    return ["demo"]
+
+
 def provider_name() -> ProviderName:
-    configured = os.getenv("TOY_HARNESS_PROVIDER", "demo")
+    providers = available_providers()
+    configured = os.getenv("TOY_HARNESS_PROVIDER")
+    if configured is None:
+        return providers[0]
     if configured == "demo":
         return "demo"
     if configured == "deepseek-flash":

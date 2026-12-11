@@ -16,7 +16,7 @@ from app.common.security import redact, redact_value
 from app.tools.approval import DenyApproval
 from app.tools.builtin import BuiltinTools
 from app.tools.file_write import FileWrite
-from app.tools.schemas import TOOL_SCHEMAS
+from app.tools.schemas import FILE_WRITE_TOOLS, TOOL_SCHEMAS
 from app.tools.workspace import Workspace
 
 
@@ -117,7 +117,7 @@ def create_builtin_registry(workspace, approval=None, timeout=15.0):
     builtin = BuiltinTools(scope, timeout=timeout)
     functions = {item["function"]["name"]: getattr(builtin, item["function"]["name"]) for item in TOOL_SCHEMAS}
     return ToolRegistry(TOOL_SCHEMAS, functions, scope.root, approval,
-                        sensitive={"write_file", "execute_command", "run_python"})
+                        sensitive=FILE_WRITE_TOOLS | {"execute_command", "run_python"})
 
 
 class _FunctionTool:
@@ -186,6 +186,6 @@ def create_async_builtin_registry(workspace, timeout=15.0) -> DefaultToolRegistr
     registry = DefaultToolRegistry()
     for item in TOOL_SCHEMAS:
         spec = ToolSpec(**item["function"])
-        tool = FileWrite(scope, spec) if spec.name == "write_file" else _FunctionTool(spec, functions[spec.name])
+        tool = FileWrite(scope, spec) if spec.name in FILE_WRITE_TOOLS else _FunctionTool(spec, functions[spec.name])
         registry.register(tool)
     return registry

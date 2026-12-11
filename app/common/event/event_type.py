@@ -59,8 +59,8 @@ PAYLOAD_FIELDS: dict[EventType, frozenset[str]] = {
     EventType.TURN_FAILED: frozenset({"error", "code", "unknown_calls"}),
     EventType.SUBAGENT_STARTED: frozenset({"run_id", "task_id", "prompt"}),
     EventType.SUBAGENT_FINISHED: frozenset({"run_id", "status", "summary", "tokens"}),
-    EventType.CHECKPOINT_CREATED: frozenset({"checkpoint_id", "seq", "description"}),
-    EventType.ROLLBACK_PERFORMED: frozenset({"checkpoint_id", "reverted", "failed"}),
+    EventType.CHECKPOINT_CREATED: frozenset({"checkpoint_id", "seq", "description", "file_path"}),
+    EventType.ROLLBACK_PERFORMED: frozenset({"checkpoint_id", "reverted", "failed", "file_path", "restored_content"}),
 }
 
 REQUIRED_PAYLOAD_FIELDS: dict[EventType, frozenset[str]] = {

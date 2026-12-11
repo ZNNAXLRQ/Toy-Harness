@@ -39,7 +39,7 @@ class ToolTests(unittest.TestCase):
         self.assertEqual(validate_tool_interfaces(self.registry.schemas, self.registry.functions), [])
         schemas = self.registry.schemas
         schemas.clear()
-        self.assertEqual(len(self.registry.schemas), 5)
+        self.assertEqual(len(self.registry.schemas), 9)
 
     def test_interface_validator_reports_mismatches(self):
         schemas = self.registry.schemas

@@ -5,6 +5,7 @@ from typing import Any, Mapping, Sequence
 
 from app.common.api.state_store import ApprovalDecision, ApprovalView, StateStore, ToolCallView
 from app.common.security import redact
+from app.tools.schemas import READ_ONLY_TOOLS
 
 
 class DenyApproval:
@@ -27,7 +28,7 @@ class DefaultApprovalService:
         self.store = store
 
     def requires_approval(self, tool_name: str, arguments: Mapping[str, Any]) -> bool:
-        return tool_name not in {"read_file", "list_files"}
+        return tool_name not in READ_ONLY_TOOLS
 
     async def request(self, call: ToolCallView) -> ApprovalView:
         return await self.store.record_approval_request(
