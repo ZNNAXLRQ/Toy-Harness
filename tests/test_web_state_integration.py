@@ -724,6 +724,7 @@ def test_configured_credentials_never_reach_persisted_public_history(tmp_path, m
     import httpx
     from openai import OpenAI
 
+    from app.tools.builtin import BuiltinTools
     from app.web import runtime
 
     root = tmp_path / "root"
@@ -731,6 +732,17 @@ def test_configured_credentials_never_reach_persisted_public_history(tmp_path, m
     database = tmp_path / "credential-restart.db"
     env = tmp_path / ".env"
     canary = "local-review-canary-4471"
+    # A write target is an arbitrary string, not a sk- pattern: only the
+    # owning turn's values can hide it.  The path write stays unapproved.
+    path_canary = canary
+    executions = []
+    original_write = BuiltinTools.write_file
+
+    def tracked_write(self, file_path, content):
+        executions.append((file_path, content))
+        return original_write(self, file_path, content)
+
+    monkeypatch.setattr(BuiltinTools, "write_file", tracked_write)
     old_endpoint = "https://old-provider.invalid/v1"
     rotated_canary = "local-review-rotation-9182"
     rotated_endpoint = "https://rotated-provider.invalid/v1"
@@ -765,7 +777,17 @@ def test_configured_credentials_never_reach_persisted_public_history(tmp_path, m
         def complete(request):
             payload = json.loads(request.content)
             names = {tool["function"]["name"] for tool in payload.get("tools") or []}
+            messages = payload.get("messages") or []
+            prompt = str(messages[-1].get("content", "")) if messages else ""
             if config["api_key"] == canary:
+                if "write to the canary path" in prompt:
+                    return response(tool_calls=[{
+                        "id": "write-path-secret", "type": "function",
+                        "function": {"name": "write_file",
+                                     "arguments": json.dumps({
+                                         "file_path": f"{path_canary}.txt",
+                                         "content": "benign"})},
+                    }])
                 seen.append(config["api_key"])
                 return script[min(len(seen) - 1, len(script) - 1)]
             if "delegate_task" in names:
@@ -810,7 +832,47 @@ def test_configured_credentials_never_reach_persisted_public_history(tmp_path, m
         # The real tool still receives the raw content; only the public copy is
         # masked.
         assert (root / "canary.txt").read_text(encoding="utf-8") == f"write {canary}"
+        # Only the approved resume ran, and it received the real arguments.
+        assert executions == [("canary.txt", f"write {canary}")]
         run_id = resumed.json()["result"]["run_id"]
+
+        # A pending write whose *target path* is an arbitrary fake credential:
+        # the approval and tool history must not persist the raw argument even
+        # though the body is benign.  It is never approved, so nothing runs.
+        path_run = client.post("/api/runs", json={
+            "prompt": "write to the canary path", "session_id": "path-review",
+            "tools": ["write_file"],
+        }).json()
+        assert path_run["run_status"] == "waiting_approval"
+        path_approval = path_run["pending_approval"]
+        path_run_id = path_run["result"]["run_id"]
+        assert path_approval["id"] and path_run_id
+        assert path_canary not in json.dumps(path_run)
+        for path in ("/api/sessions/path-review",
+                     "/api/sessions/path-review/approvals",
+                     "/api/sessions/path-review/tool-calls"):
+            body = client.get(path).text
+            assert path_canary not in body, path
+        assert [row["id"] for row in client.get(
+            "/api/sessions/path-review/approvals").json()["approvals"]] == [
+                path_approval["id"]]
+        assert not (root / f"{path_canary}.txt").exists()
+        assert executions == [("canary.txt", f"write {canary}")]
+        # The durable rows themselves are a public projection; the raw path is
+        # not merely hidden by a live read-time redaction.
+        import sqlite3
+
+        with sqlite3.connect(database) as disk:
+            stored_tools = disk.execute(
+                "SELECT arguments FROM tool_calls WHERE tool_name='write_file'"
+            ).fetchall()
+            stored_approvals = disk.execute(
+                "SELECT arguments, description FROM approvals").fetchall()
+        assert all(path_canary not in (row[0] or "") for row in stored_tools)
+        assert all(path_canary not in (row[0] or "")
+                   and path_canary not in (row[1] or "")
+                   for row in stored_approvals)
+
         follow_up = client.post("/api/runs", json={
             "prompt": "plain follow-up prompt", "session_id": "redaction"})
         assert follow_up.status_code == 200
@@ -879,13 +941,34 @@ def test_configured_credentials_never_reach_persisted_public_history(tmp_path, m
                  "/api/sessions/redaction/approvals",
                  "/api/sessions/redaction/audit",
                  "/api/sessions/redaction/subagents",
+                 "/api/sessions/path-review",
+                 "/api/sessions/path-review/approvals",
+                 "/api/sessions/path-review/tool-calls",
+                 f"/api/runs/{path_run_id}",
                  f"/api/subagents/{subagent_id}",
                  f"/api/runs/{run_id}", f"/api/runs/{second_run}"]
         for path in paths:
             body = client.get(path).text
             for secret in (canary, old_endpoint, "old-provider",
-                           rotated_canary, rotated_endpoint, "rotated-provider"):
+                           rotated_canary, rotated_endpoint, "rotated-provider",
+                           path_canary):
                 assert secret not in body, (path, secret)
+        # The unapproved path write is still traceable by id, stays terminal,
+        # and never executed in either process.
+        path_approvals = client.get(
+            "/api/sessions/path-review/approvals").json()["approvals"]
+        assert [row["id"] for row in path_approvals] == [path_approval["id"]]
+        assert path_approvals[0]["status"] in {"denied", "expired"}
+        assert path_approvals[0]["call_id"] == "write-path-secret"
+        assert path_approvals[0]["description"] == "write_file: [REDACTED].txt"
+        path_tools = client.get(
+            "/api/sessions/path-review/tool-calls").json()["tool_calls"]
+        assert [(row["id"], row["status"]) for row in path_tools] == [
+            ("write-path-secret", "awaiting_approval")]
+        assert path_tools[0]["arguments"]["file_path"] == "[REDACTED].txt"
+        assert path_tools[0]["arguments"]["content"] == "[REDACTED]"
+        assert not (root / f"{path_canary}.txt").exists()
+        assert executions == [("canary.txt", f"write {canary}")]
         detail = client.get("/api/sessions/redaction").json()
         assert "plain follow-up answer" in json.dumps(detail)
         assert "second parent answer" in json.dumps(detail)

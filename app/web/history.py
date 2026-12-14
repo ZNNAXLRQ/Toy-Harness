@@ -129,11 +129,13 @@ def _json(text: str | None) -> Any:
         return None
 
 
-# Calls in this set stay byte-for-byte in SQLite because the approval boundary
-# compares the persisted call with the approval request and the engine executes
-# the live arguments.  Nothing else needs the raw form once the turn has moved
-# past it, so its durable public projection is redacted below.
+# A write call's body and target path can carry a credential.  The durable row
+# keeps only a public projection: the already-redacted path, an explicit
+# ``[REDACTED]`` body and the original body length.  The live engine keeps the
+# raw arguments for execution; the approval boundary stores the very same
+# projection, so its structured match against the persisted call stays exact.
 _SENSITIVE_TOOL_NAMES = frozenset({"write_file"})
+_REDACTED_BODY = "[REDACTED]"
 
 
 def _redacted_arguments(arguments: str | None, private_values: Sequence[str] = ()) -> str:
@@ -143,6 +145,49 @@ def _redacted_arguments(arguments: str | None, private_values: Sequence[str] = (
     if parsed is None:
         return public_text(arguments or "", private_values)
     return json.dumps(public_data(parsed, private_values), ensure_ascii=False)
+
+
+def public_tool_arguments(tool_name: str | None, arguments: str | None,
+                          private_values: Sequence[str] = (),
+                          *, trust_raw: bool = False) -> Any:
+    """Project one call's arguments for the public read model.
+
+    A write row written by this process carries an independent, already
+    redacted projection, so the read model is identical before and after a
+    restart.  A legacy row still holds the raw body: only a process-local
+    queue that genuinely owns the value may project it with ``trust_raw``;
+    durable history hides the path rather than expose a value it can no
+    longer verify.
+    """
+
+    parsed = _json(arguments)
+    if isinstance(parsed, dict) and tool_name in _SENSITIVE_TOOL_NAMES:
+        path = str(parsed.get("file_path", ""))
+        body = parsed.get("content")
+        characters = parsed.get("content_characters")
+        safe = (body == _REDACTED_BODY and isinstance(characters, int)
+                and not isinstance(characters, bool))
+        if safe:
+            return {"file_path": path, "content": _REDACTED_BODY,
+                    "content_characters": characters}
+        return {
+            "file_path": (public_text(path, private_values) if trust_raw
+                          else _REDACTED_BODY),
+            "content": _REDACTED_BODY,
+            "content_characters": len(body) if isinstance(body, str) else 0,
+        }
+    return public_data(parsed, private_values)
+
+
+def safe_tool_arguments(tool_name: str | None, arguments: str | None,
+                        private_values: Sequence[str] = ()) -> str:
+    """Return the durable public projection stored in ``tool_calls.arguments``."""
+
+    projected = public_tool_arguments(tool_name, arguments, private_values,
+                                      trust_raw=True)
+    if projected is None and arguments:
+        return public_text(str(arguments), private_values)
+    return json.dumps(projected, ensure_ascii=False)
 
 
 def _public_response(response: ModelResponse,
@@ -159,7 +204,8 @@ def _public_response(response: ModelResponse,
     values = tuple(private_values or ())
     content = public_text(response.content, values) if response.content else response.content
     calls = [
-        call if call.name in _SENSITIVE_TOOL_NAMES
+        replace(call, arguments=safe_tool_arguments(call.name, call.arguments, values))
+        if call.name in _SENSITIVE_TOOL_NAMES
         else replace(call, arguments=_redacted_arguments(call.arguments, values))
         for call in response.tool_calls
     ]
@@ -171,20 +217,6 @@ def _public_result(result: ToolResult,
     """Redact a tool observation before it is stored as a public message."""
 
     return replace(result, data=public_data(result.data, tuple(private_values or ())))
-
-
-def _public_tool_arguments(tool_name: str | None, arguments: str | None,
-                           private_values: Sequence[str] = ()) -> Any:
-    parsed = _json(arguments)
-    if isinstance(parsed, dict) and tool_name == "write_file":
-        # The read model carries the target path, never the file body.
-        return {
-            "file_path": public_text(str(parsed.get("file_path", "")), private_values),
-            "content": "[REDACTED]",
-            "content_characters": len(parsed.get("content", ""))
-            if isinstance(parsed.get("content"), str) else 0,
-        }
-    return public_data(parsed, private_values)
 
 
 def _interrupted_subagent_result(run, *, status, summary, approval_status=None):
@@ -271,7 +303,7 @@ def public_tool_call(row, private_values: Sequence[str] = ()) -> dict[str, Any]:
         "session_id": row.session_id,
         "turn_id": getattr(row, "turn_id", None),
         "tool_name": row.tool_name,
-        "arguments": _public_tool_arguments(row.tool_name, row.arguments, private_values),
+        "arguments": public_tool_arguments(row.tool_name, row.arguments, private_values),
         "status": row.status,
         "reversible": getattr(row, "reversible", None),
         "approval_id": getattr(row, "approval_id", None),
@@ -749,9 +781,31 @@ class PersistentTurnRecorder:
 class PersistentApprovalStore:
     """Parent Web approval queue backed by SQLite, with process-level resume ids."""
 
-    def __init__(self, state: WebState):
+    def __init__(self, state: WebState, private_values_for_turn=None):
         self.state = state
         self._run_ids: dict[str, str] = {}
+        # The owning turn's credential/endpoint are process-private.  The
+        # approval row itself keeps only a public projection so a restart
+        # cannot expose what only this process knew how to redact.
+        self._private_values_for_turn = (private_values_for_turn
+                                         or (lambda run_id: ()))
+
+    def _values(self, run_id: str) -> tuple[str, ...]:
+        merged: list[str] = []
+        for value in self._private_values_for_turn(run_id) or ():
+            if isinstance(value, str) and value and value not in merged:
+                merged.append(value)
+        return tuple(merged)
+
+    def _stored_arguments(self, session_id, run_id, call_id, tool_name, arguments):
+        """Reuse the call row's already redacted public projection."""
+
+        stored_id = f"{run_id}:{call_id}"
+        row = next((item for item in self.state.list_tool_calls(session_id)
+                    if item.id == stored_id), None)
+        if row is not None and row.tool_name == tool_name:
+            return row.arguments
+        return safe_tool_arguments(tool_name, arguments, self._values(run_id))
 
     def _to_process(self, row) -> ProcessApproval:
         return ProcessApproval(
@@ -766,12 +820,22 @@ class PersistentApprovalStore:
             decided_by=row.decided_by,
             created_at=row.created_at,
             decided_at=row.decided_at,
+            persisted=True,
         )
 
     def request(self, *, session_id, run_id, call_id, tool_name, arguments,
                 description) -> ProcessApproval:
+        # Persist only the public projection: the approval boundary compares it
+        # with the tool-call row (which holds the same projection) and the live
+        # engine keeps the raw arguments for execution.
+        public_arguments = self._stored_arguments(
+            session_id, run_id, call_id, tool_name, arguments)
+        values = self._values(run_id)
+        public_description = (public_text(description, values)
+                              if description else description)
         row = self.state.record_approval_request(
-            session_id, f"{run_id}:{call_id}", tool_name, arguments, description)
+            session_id, f"{run_id}:{call_id}", tool_name,
+            public_arguments, public_description)
         self._run_ids[row.id] = run_id
         return self._to_process(row)
 
@@ -929,7 +993,9 @@ __all__ = [
     "public_event",
     "public_message",
     "public_session",
+    "public_tool_arguments",
     "public_tool_call",
     "public_turn",
     "public_usage",
+    "safe_tool_arguments",
 ]

@@ -38,6 +38,7 @@ from app.web.history import (
     public_event,
     public_message,
     public_session,
+    public_tool_arguments,
     public_tool_call,
     public_turn,
     public_usage,
@@ -585,30 +586,59 @@ def public_events(events, registered_names, private_values=()):
 
 
 def public_approval(approval, private_values=()):
-    """Project one approval row without raw files, prompts or credentials."""
+    """Project one approval row without raw files, prompts or credentials.
 
-    try:
-        arguments = json.loads(approval.arguments) if approval.arguments else None
-    except (TypeError, ValueError):
-        arguments = None
-    if isinstance(arguments, dict) and approval.tool_name == "write_file":
-        # The queue needs the target path, not the full file body.  Keeping the
-        # body out of the Web read model is stricter than pattern redaction.
-        arguments = {
-            "file_path": public_text(str(arguments.get("file_path", "")), private_values),
-            "content": "[REDACTED]",
-            "content_characters": len(arguments.get("content", ""))
-            if isinstance(arguments.get("content"), str) else 0,
-        }
+    A durable approval stores an independent, already redacted public
+    projection.  The API and restart history reuse it verbatim, so a later
+    process cannot expose a value that only the owning turn knew.  Rows from
+    the process-local subagent queue still hold the raw arguments and are
+    projected with this process's values at read time.
+    """
+
+    stored = approval.arguments
+    if isinstance(stored, dict):
+        try:
+            raw = json.dumps(stored, ensure_ascii=False)
+        except (TypeError, ValueError):
+            raw = None
+    elif isinstance(stored, str):
+        raw = stored
     else:
-        arguments = public_data(arguments, private_values)
+        raw = None
+    try:
+        parsed = json.loads(raw) if raw else None
+    except (TypeError, ValueError):
+        parsed = None
+    persistent = bool(getattr(approval, "persisted", False))
+    sensitive = approval.tool_name == "write_file"
+    stored_safe = (sensitive and isinstance(parsed, dict)
+                   and parsed.get("content") == "[REDACTED]"
+                   and isinstance(parsed.get("content_characters"), int)
+                   and not isinstance(parsed.get("content_characters"), bool))
+    if sensitive and isinstance(parsed, dict):
+        arguments = public_tool_arguments(approval.tool_name, raw, private_values,
+                                          trust_raw=not persistent)
+    else:
+        arguments = public_data(parsed, private_values)
+    description = approval.description
+    if description:
+        if stored_safe:
+            # Already a public projection; never re-redact a normal path with
+            # a newer value.
+            pass
+        elif sensitive and persistent:
+            # A legacy durable row embeds the raw path in its description and
+            # the owning values are gone after a restart: hide it.
+            description = None
+        else:
+            description = public_text(description, private_values)
     return {
         "id": approval.id,
         "session_id": approval.session_id,
         "run_id": approval.run_id,
         "call_id": approval.call_id,
         "tool_name": approval.tool_name,
-        "description": public_text(approval.description, private_values) if approval.description else None,
+        "description": description,
         "arguments": arguments,
         "status": approval.status,
         "decided_by": public_text(approval.decided_by, private_values) if approval.decided_by else None,
@@ -685,7 +715,8 @@ class Runtime:
         # non-empty prompt creates a session; startup recovery settles turns
         # that the previous process left unfinished.
         self.state = WebState(database_path, workspace)
-        self.approvals = PersistentApprovalStore(self.state)
+        self.approvals = PersistentApprovalStore(
+            self.state, private_values_for_turn=self._private_values_for_turn)
         # Background subagents own a process-local queue; their decisions are
         # mirrored into the persistent audit log below.
         self.subagent_approvals = ProcessApprovalStore()
