@@ -1245,7 +1245,8 @@ for flag in ('workspace', 'port', 'provider-env-file', 'database'):
 p.add_argument('--offline', action='store_true')
 a = p.parse_args()
 writes = iter([[], [('note.txt', 'first')], [('note.txt', 'second')],
-               [('left.txt', 'new left'), ('right.txt', 'new right')]])
+               [('left.txt', 'new left'), ('right.txt', 'new right')],
+               [('later.txt', 'new later')]])
 def provider():
     calls = [ToolCall(str(i), 'write_file', json.dumps({'file_path': path, 'content': content}))
              for i, (path, content) in enumerate(next(writes))]
@@ -1347,12 +1348,27 @@ uvicorn.run(create_app(a.workspace, offline=True, fake_provider_factory=provider
   assert.equal(await status('conflict'), 1);
   assert.equal(await status('ready'), 1);
   await click('#rollback-review');
+  assert.doesNotMatch(await text('#dialog-body'), /later[.]txt/);
+  await start('write while rollback confirmation is open', ['write_file']);
+  assert.equal(await readFile(path('later.txt'), 'utf8'), 'new later');
+  await click('#dialog-actions .primary');
+  await until(() => text('#rollback-preview').then((value) => value.includes('回滚范围或状态已变更')), 'stale plan rejected and refreshed');
+  assert.match(await text('#rollback-preview'), /later[.]txt/);
+  assert.equal(await evaluate('!document.querySelector("#dialog").open && document.querySelector("#rollback-result").hidden'), true);
+  assert.equal(await readFile(path('left.txt'), 'utf8'), 'external edit');
+  assert.equal(await readFile(path('right.txt'), 'utf8'), 'new right');
+  assert.equal(await readFile(path('later.txt'), 'utf8'), 'new later');
+
+  await canReview();
+  await click('#rollback-review');
+  assert.match(await text('#dialog-body'), /later[.]txt/);
   await click('#dialog-actions .primary');
   await until(() => status('conflict', '#rollback-result'), 'partial rollback result');
   assert.match(await text('#rollback-result'), /回滚部分失败/);
-  assert.equal(await status('reverted', '#rollback-result'), 1);
+  assert.equal(await status('reverted', '#rollback-result'), 2);
   assert.equal(await readFile(path('left.txt'), 'utf8'), 'external edit');
   await assert.rejects(readFile(path('right.txt')), { code: 'ENOENT' });
+  await assert.rejects(readFile(path('later.txt')), { code: 'ENOENT' });
   const partialHref = await evaluate('location.pathname + location.search');
   const rollback = new URL(partialHref, first.origin).searchParams.get('rollback');
   const operationHref = await href('#rollback-result a[href*="tasks.html"]');

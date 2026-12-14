@@ -28,6 +28,7 @@ const errors = new Map([
 
 const object = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 const invalid = () => new Error('Web 服务返回了无效的数据。');
+const validPlanId = (value) => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
 
 function validResult(result, events, error) {
   const waiting = result?.error === 'approval_required';
@@ -73,10 +74,13 @@ export function createWebService(fetcher = globalThis.fetch.bind(globalThis)) {
 
     const data = await response.json().catch(() => null);
     const result = data?.result;
+    const code = result?.error ?? data?.error;
     const error = !response.ok
-      ? `${errors.get(result?.error ?? data?.error) ?? 'Web 请求失败。'}（HTTP ${response.status}）`
+      ? `${errors.get(code) ?? 'Web 请求失败。'}（HTTP ${response.status}）`
       : null;
-    if (error && !(object(result) && typeof result.success === 'boolean')) throw new Error(error);
+    if (error && !(object(result) && typeof result.success === 'boolean')) {
+      throw Object.assign(new Error(error), { code, status: response.status });
+    }
     if (!object(data)) throw invalid();
     return { data, error };
   }
@@ -205,11 +209,14 @@ export function createWebService(fetcher = globalThis.fetch.bind(globalThis)) {
     async previewRollback(sessionId, checkpointId) {
       const { data } = await request(`${checkpointPath(sessionId, checkpointId)}/preview`);
       if (!checkpointRow(data.checkpoint, sessionId, checkpointId) || !object(data.counts) ||
-          !Array.isArray(data.items) || typeof data.can_execute !== 'boolean') throw invalid();
+          !Array.isArray(data.items) || typeof data.can_execute !== 'boolean' || !validPlanId(data.plan_id)) throw invalid();
       return data;
     },
-    async executeRollback(sessionId, checkpointId) {
-      const { data } = await request(`${checkpointPath(sessionId, checkpointId)}/rollback`, { method: 'POST', body: {} });
+    async executeRollback(sessionId, checkpointId, planId) {
+      if (!validPlanId(planId)) throw invalid();
+      const { data } = await request(`${checkpointPath(sessionId, checkpointId)}/rollback`, {
+        method: 'POST', body: { plan_id: planId },
+      });
       if (!checkpointRow(data.checkpoint, sessionId, checkpointId) || !object(data.counts) ||
           !Array.isArray(data.results) || typeof data.rollback_id !== 'string' || typeof data.ok !== 'boolean') throw invalid();
       return data;

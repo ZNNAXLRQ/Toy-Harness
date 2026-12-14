@@ -1693,21 +1693,27 @@ async function initCheckpoints() {
     dialogError.hidden = true;
     const cancel = el('button', { type: 'button', onclick: () => dialog.close() }, '取消');
     const confirm = el('button', { type: 'button', class: 'primary', onclick: async () => {
-      if (busy || !preview) return;
+      if (busy || preview !== plan) return;
       busy = true;
       close.disabled = cancel.disabled = confirm.disabled = true;
       controls();
       try {
-        const result = await service.executeRollback(id, point.id);
+        const result = await service.executeRollback(id, point.id, plan.plan_id);
         dialog.close();
         history.replaceState(null, '', checkpointUrl(id, point.id, result.rollback_id));
         renderResult(result);
         resultPanel.focus();
         await selectPoint(point.id, { keepResult: true, writeUrl: false });
       } catch (error) {
-        dialogError.textContent = `未能确认回滚结果：${error.message} 请关闭弹窗后重新预览，或检查操作历史和审计。`;
-        dialogError.hidden = false;
-        preview = null;
+        if (error.status === 409 && error.code === 'rollback_plan_changed') {
+          dialog.close();
+          await selectPoint(point.id, { focus: true });
+          previewPanel.prepend(message('回滚范围或状态已变更，未执行回滚。请查看最新预览；如要执行，请再次确认。', 'notice error'));
+        } else {
+          dialogError.textContent = `未能确认回滚结果：${error.message} 请关闭弹窗后重新预览，或检查操作历史和审计。`;
+          dialogError.hidden = false;
+          preview = null;
+        }
       } finally {
         busy = close.disabled = cancel.disabled = false;
         if (dialog.open) cancel.focus();

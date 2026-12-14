@@ -809,6 +809,13 @@ class RollbackManager:
                 "ready", None, receipt))
         return plan
 
+    @staticmethod
+    def _plan_id(session_id, checkpoint_id, items):
+        # Bind the confirmation to the ordered public plan without exposing receipts.
+        payload = json.dumps([session_id, checkpoint_id, items],
+                             sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
     def preview(self, session_id, checkpoint_id):
         with self._lock:
             checkpoint = self._checkpoint(session_id, checkpoint_id)
@@ -819,6 +826,7 @@ class RollbackManager:
             return {
                 "checkpoint": self.checkpoint_view(checkpoint),
                 "items": items,
+                "plan_id": self._plan_id(session_id, checkpoint_id, items),
                 "reverted": [],
                 "failed": [],
                 "skipped": [],
@@ -851,17 +859,29 @@ class RollbackManager:
         except Exception:  # noqa: BLE001 - keep the remaining compensations going
             pass
 
-    def execute(self, session_id, checkpoint_id, *, actor="web-user"):
+    def execute(self, session_id, checkpoint_id, *, actor="web-user", plan_id=None):
         with self._lock:
             checkpoint = self._checkpoint(session_id, checkpoint_id)
-            self._reconcile_attempts(session_id=session_id)
+            if plan_id is None:
+                self._reconcile_attempts(session_id=session_id)
+            rows = self._selection(checkpoint)
+            confirmed = {}
+            if plan_id is not None:
+                # Validate without reconciling: rejecting stale consent must not
+                # change the ledger, including any existing open attempts.
+                plan = self._chain_plan(rows)
+                items = [self._public_item(session_id, item) for item in plan]
+                if plan_id != self._plan_id(session_id, checkpoint_id, items):
+                    raise CheckpointConflict("rollback_plan_changed")
+                confirmed = {item.compensation_id: item for item in plan}
             rollback_id = uuid4().hex
-            rows = list(reversed(self._selection(checkpoint)))
             reverted, failed, skipped, results = [], [], [], []
-            for row in rows:
-                # Re-check at this item's turn: an earlier compensation in the
-                # same chat may have restored the version this receipt expects.
-                item = self._plan_item(row)
+            for row in reversed(rows):
+                # Re-check approved writes at their turn, after newer writes
+                # have been compensated. Never promote a non-ready item.
+                item = confirmed.get(row.id)
+                if item is None or item.status == "ready":
+                    item = self._plan_item(row)
                 action_id = uuid4().hex
                 status, code = item.status, item.code
                 public = self._public_item(session_id, item)

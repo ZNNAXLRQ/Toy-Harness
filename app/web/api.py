@@ -110,6 +110,7 @@ class CheckpointRequest(BaseModel):
 class RollbackRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, str_strip_whitespace=True)
     actor: str | None = Field(default=None, min_length=1, max_length=128)
+    plan_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
 
 
 class RollbackTargetRequest(RollbackRequest):
@@ -453,8 +454,9 @@ def create_app(workspace, *, offline=False, fake_provider_factory=None, provider
                                     body: RollbackRequest | None = None):
         return _rollback_call(
             lambda: runtime.execute_rollback(
-                session_id, checkpoint_id, actor=body.actor if body and body.actor
-                else "web-user"))
+                session_id, checkpoint_id,
+                actor=body.actor if body and body.actor else "web-user",
+                plan_id=body.plan_id if body else None))
 
     @app.get("/api/sessions/{session_id}/rollback")
     def preview_session_rollback(session_id: str, checkpoint_id: str):
@@ -465,7 +467,8 @@ def create_app(workspace, *, offline=False, fake_provider_factory=None, provider
     def rollback_session(session_id: str, body: RollbackTargetRequest):
         return _rollback_call(
             lambda: runtime.execute_rollback(
-                session_id, body.checkpoint_id, actor=body.actor or "web-user"))
+                session_id, body.checkpoint_id, actor=body.actor or "web-user",
+                plan_id=body.plan_id))
 
     def _rollback_call(operation):
         try:
