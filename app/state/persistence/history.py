@@ -9,6 +9,9 @@ from app.common.security import redact_values
 from .database import operation
 from .records import active_session, insert, message_seq, now, require
 
+TERMINAL_TURN_STATUSES = frozenset({"completed", "failed", "cancelled"})
+"""Turn states that are settled.  A terminal turn is never continued in place."""
+
 
 def active_turn(db, sid):
     return db.execute(
@@ -165,8 +168,19 @@ class HistoryStore:
     @operation(write=True)
     def start_turn(self, db, session_id, content):
         session = active_session(db, session_id)
-        if active_turn(db, session_id) or self._project(db, session_id, recover=False):
+        if active_turn(db, session_id) is not None:
             raise ConflictError("session has an unfinished turn")
+        # A turn the engine already settled as failed/completed/cancelled is not
+        # an unfinished boundary: its trailing user/tool messages are its own
+        # history, not a hidden in-flight turn.  Only databases without such a
+        # row (legacy histories) must fall back to the message projection.
+        settled = db.execute(
+            "SELECT status FROM turns WHERE session_id=? ORDER BY turn_no DESC LIMIT 1",
+            (session_id,),
+        ).fetchone()
+        if settled is None or settled.status not in TERMINAL_TURN_STATUSES:
+            if self._project(db, session_id, recover=False):
+                raise ConflictError("session has an unfinished turn")
         number = (
             db.execute(
                 "SELECT coalesce(max(turn_no),0)+1 AS n FROM turns WHERE session_id=?",
@@ -234,6 +248,41 @@ class HistoryStore:
         )
         if turn is None:
             emit(db, session_id, "turn_completed", payload={"reason": reason} if reason else {})
+        return require(db, "sessions", session_id)
+
+    @operation(write=True)
+    def fail_turn(self, db, session_id, reason=None):
+        """Settle a failed turn without disabling an otherwise healthy session.
+
+        The Web engine only reports this outcome after its own failure handling
+        ran: the calls it refused are recorded as ``denied`` and every call it
+        dispatched has an observation.  Such a failure is *settled*; the session
+        must stay usable for the next explicit prompt while the failed turn and
+        its event history stay exactly as recorded.
+
+        Uncertain side effects are the exception.  A ``dispatched`` call without
+        an observation (or one already marked ``unknown``) may or may not have
+        written, so the session stays ``failed`` and blocks both resumption and
+        implicit re-dispatch, exactly like startup recovery does.
+        """
+
+        active_session(db, session_id)
+        turn = active_turn(db, session_id)
+        if turn is None:
+            # Already settled (the approval denial path, startup recovery or a
+            # concurrent failure won); never reopen or rewrite a closed turn.
+            return require(db, "sessions", session_id)
+        uncertain = db.execute(
+            """SELECT count(*) AS n FROM tool_calls c WHERE c.turn_id=? AND
+            (c.status='unknown' OR (c.status='dispatched' AND NOT EXISTS
+             (SELECT 1 FROM observations o WHERE o.tool_call_id=c.id)))""",
+            (turn.id,),
+        ).fetchone().n
+        set_turn(db, session_id, "failed", reason or "turn_failed")
+        db.execute(
+            "UPDATE sessions SET status=?, updated_at=? WHERE id=?",
+            ("failed" if uncertain else "open", now(), session_id),
+        )
         return require(db, "sessions", session_id)
 
     @operation(write=True)
