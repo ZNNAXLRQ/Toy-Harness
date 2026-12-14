@@ -121,6 +121,13 @@ class WebTurnEngine:
         self.extra_messages = list(extra_messages or ())
         self.last_prepared = None
         self._persisted_summaries: set[str] = set()
+        self._effective_summary: str | None = None
+        for message in self.history_messages:
+            content = str(message.get("content") or "")
+            if content.startswith("[历史摘要]"):
+                summary = content[len("[历史摘要]"):].lstrip(" ")
+                self._persisted_summaries.add(summary)
+                self._effective_summary = summary
         self._current_user_index: int | None = None
         self.messages: list[dict] = []
         self.trace: list[dict] = []
@@ -292,6 +299,7 @@ class WebTurnEngine:
                     prepared = pool.submit(asyncio.run, coroutine).result()
         self.last_prepared = prepared
         if (prepared.summary and self.summary_sink is not None
+                and prepared.summary != self._effective_summary
                 and prepared.summary not in self._persisted_summaries):
             try:
                 self.summary_sink(prepared.summary)
@@ -300,6 +308,7 @@ class WebTurnEngine:
                           error=redact(f"{type(error).__name__}: {error}"))
             else:
                 self._persisted_summaries.add(prepared.summary)
+                self._effective_summary = prepared.summary
         return [*prepared.prefix, *prepared.messages]
 
     # --- model/tool drive ---------------------------------------------

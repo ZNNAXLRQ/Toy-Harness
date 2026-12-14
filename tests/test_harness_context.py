@@ -12,7 +12,7 @@ from app.state.agents.project_context import (
     prefix_digest,
     referenced_skill_names,
 )
-from app.state.context.manager import BudgetedContext
+from app.state.context.manager import BudgetedContext, encoded_size
 from app.web.runtime import Runtime
 
 
@@ -307,6 +307,97 @@ def test_long_history_is_summarized_without_losing_the_current_turn(tmp_path):
     persisted = [row for row in rows if row.role == "summary"]
     assert persisted and "消息" in persisted[0].content
     assert any(row.role == "tool" for row in rows)
+
+
+def test_continuous_compression_stays_bounded_and_survives_restart(tmp_path):
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "notes.txt").write_text("notes", encoding="utf-8")
+    (root / "AGENTS.md").write_text(
+        "Rule STABLE-PREFIX: verify every change.", encoding="utf-8")
+    database = tmp_path / "continuous.db"
+
+    providers = [FakeProvider([
+        ModelResponse(
+            tool_calls=[ToolCall("look", "read_file", json.dumps({
+                "file_path": "notes.txt",
+            }))],
+            finish_reason="tool_calls",
+        ),
+        ModelResponse(content="ROUND-0 " + "A" * 4500),
+    ])]
+    for index in range(1, 12):
+        providers.append(FakeProvider([
+            ModelResponse(content=f"ROUND-{index} " + "A" * 4500),
+        ]))
+    queued = list(providers)
+
+    runtime = Runtime(root, offline=True,
+                      fake_provider_factory=lambda: queued.pop(0),
+                      database_path=database)
+    prefix = None
+    prefix_hashes = set()
+    for index in range(12):
+        prompt = ("old request about notes" if index == 0
+                  else f"next question {index}")
+        turn = runtime.start_run(prompt, selected_tools=["read_file"],
+                                 session_id="continuous", context_budget=4000)
+        assert turn.outcome.status == "completed", (index, turn.outcome.error)
+        assert turn.outcome.error is None
+        sent = providers[index].requests[0]["messages"]
+        if prefix is None:
+            prefix = sent[0]["content"]
+        assert sent[0]["content"] == prefix
+        assert sent[-1] == {"role": "user", "content": prompt}
+        assert _tool_pair_is_complete(sent)
+        prefix_hashes.add(turn.engine.prefix_hash)
+        summaries = [item for item in sent
+                     if item["role"] == "user"
+                     and item["content"].startswith("[历史摘要]")]
+        assert len(summaries) <= 1
+        assert all("消息" in item["content"] for item in summaries)
+        assert sum(encoded_size(item) for item in sent) <= 4000
+    assert len(prefix_hashes) == 1
+
+    sent = providers[-1].requests[0]["messages"]
+    summary = next(item["content"] for item in sent
+                   if item["role"] == "user"
+                   and item["content"].startswith("[历史摘要]"))
+    assert encoded_size({"role": "user", "content": summary}) <= 4000 // 4
+
+    # Compaction never deletes the SQLite source history or saved summaries.
+    rows = runtime.state.messages("continuous")
+    assert any(row.role == "user" and "old request about notes" in row.content
+               for row in rows)
+    assert any(row.role == "assistant"
+               and str(row.content or "").startswith("ROUND-0")
+               for row in rows)
+    assert any(row.role == "assistant"
+               and str(row.content or "").startswith("ROUND-11")
+               for row in rows)
+    assert any(row.role == "tool" for row in rows)
+    persisted = [row for row in rows if row.role == "summary"]
+    assert persisted and all("消息" in row.content for row in persisted)
+    assert max(len(row.content.encode()) for row in persisted) < 4000
+
+    restart_provider = FakeProvider([ModelResponse(content="restart answer")])
+    restarted = make_runtime(root, database, restart_provider)
+    followup = restarted.start_run("short follow-up after restart",
+                                   selected_tools=["read_file"],
+                                   session_id="continuous",
+                                   context_budget=4000)
+    assert followup.outcome.status == "completed"
+    assert followup.outcome.error is None
+    sent = restart_provider.requests[0]["messages"]
+    assert sent[0]["content"] == prefix
+    assert sent[-1] == {"role": "user", "content": "short follow-up after restart"}
+    assert followup.engine.prefix_hash in prefix_hashes
+    assert _tool_pair_is_complete(sent)
+    summaries = [item for item in sent
+                 if item["role"] == "user"
+                 and item["content"].startswith("[历史摘要]")]
+    assert summaries and "消息" in summaries[0]["content"]
+    assert sum(encoded_size(item) for item in sent) <= 4000
 
 
 def test_subagent_context_stays_independent(tmp_path):

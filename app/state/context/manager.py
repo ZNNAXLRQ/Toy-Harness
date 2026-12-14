@@ -30,8 +30,29 @@ def referenced_terms(text: str) -> set[str]:
     }
 
 
+SUMMARY_MARKER = "[历史摘要]"
+
+
 def is_summary_message(message: Mapping[str, Any]) -> bool:
-    return str(message.get("content") or "").startswith("[历史摘要]")
+    return str(message.get("content") or "").startswith(SUMMARY_MARKER)
+
+
+def summary_text(message: Mapping[str, Any]) -> str:
+    """Return the stored summary text without the wire marker."""
+
+    content = str(message.get("content") or "")
+    if content.startswith(SUMMARY_MARKER):
+        content = content[len(SUMMARY_MARKER):]
+        if content.startswith(" "):
+            content = content[1:]
+    return content
+
+
+def summary_coverage(text: str) -> str | None:
+    """Extract the covered source-sequence ranges from a summary record."""
+
+    match = re.match(r"消息 ([^；]+)；", text)
+    return match.group(1) if match else None
 
 
 def prepare_sync(context, *args, **kwargs) -> PreparedContext:
@@ -118,6 +139,31 @@ class BudgetedContext:
             return pool.submit(asyncio.run, coroutine).result()
 
     # --- selection ----------------------------------------------------
+    @staticmethod
+    def _fit_summary_text(text: str, limit: int) -> str | None:
+        """Bound one summary record to the dedicated summary budget."""
+
+        if limit < 1:
+            return None
+
+        def size(value: str) -> int:
+            return encoded_size({
+                "role": "user",
+                "content": SUMMARY_MARKER + " " + value,
+            })
+
+        if size(text) <= limit:
+            return text
+        low, high, best = 0, len(text), None
+        while low <= high:
+            middle = (low + high) // 2
+            if size(text[:middle]) <= limit:
+                best = text[:middle]
+                low = middle + 1
+            else:
+                high = middle - 1
+        return best
+
     async def _prepare(
         self,
         session_id: str,
@@ -142,7 +188,20 @@ class BudgetedContext:
             (seq, role, mid, msg)
             for (seq, role, mid), msg in zip(history.sources, messages)
         ]
-        current = next((row for row in reversed(rows) if row[1] == "user"), None)
+        # Previously saved summaries are traceable records, not mandatory model
+        # input.  The raw source messages stay in SQLite, so this request is
+        # rebuilt from them and only one bounded summary is inserted.  Keeping
+        # every old summary would eventually exhaust the budget forever.
+        summary_rows = [
+            row for row in rows
+            if row[1] == "summary" or is_summary_message(row[3])
+        ]
+        prior_summaries = [summary_text(row[3]) for row in summary_rows]
+        raw_rows = [
+            row for row in rows
+            if not (row[1] == "summary" or is_summary_message(row[3]))
+        ]
+        current = next((row for row in reversed(raw_rows) if row[1] == "user"), None)
         reviewed = set(history.requirements.get("reviewed_seqs", ()))
         rules = [
             rule
@@ -162,9 +221,10 @@ class BudgetedContext:
         window = self.budget if budget is None else budget
         if isinstance(window, bool) or not isinstance(window, int) or window < 1:
             raise ValueError("budget must be a positive integer")
+        reserved = max(1, window // self.reserved_ratio)
         room = (
             window
-            - max(1, window // self.reserved_ratio)
+            - reserved
             - encoded_size([*prefix, *header])
             - encoded_size(history.tools)
         )
@@ -174,7 +234,7 @@ class BudgetedContext:
         # Groups are atomic: dropping one drops the whole pair, keeping one keeps
         # every result of that assistant turn.
         groups: list[list[tuple[int, str, str, Mapping[str, Any]]]] = []
-        for row in rows:
+        for row in raw_rows:
             if row[1] == "tool" and groups and groups[-1][0][3].get("tool_calls"):
                 groups[-1].append(row)
             else:
@@ -184,11 +244,9 @@ class BudgetedContext:
         selected: set[int] = set()
         for index, group in enumerate(groups):
             if any(
-                role == "summary"
-                or is_summary_message(message)
-                or (current and seq >= current[0])
+                (current and seq >= current[0])
                 or (role == "user" and seq not in reviewed)
-                for seq, role, _, message in group
+                for seq, role, _, _ in group
             ):
                 selected.add(index)
         # Explicit file references can identify old evidence even after many turns.
@@ -199,21 +257,31 @@ class BudgetedContext:
             ):
                 selected.add(index)
 
-        remaining = room - sum(sizes[i] for i in selected)
-        if remaining < 0:
+        required_size = sum(sizes[i] for i in selected)
+        available = room - required_size
+        if available < 0:
             raise ContextBudgetExceeded(
                 "有效要求、未审阅原文或当前任务依赖超过预算；请审阅历史或增加上下文预算后恢复。"
             )
+
+        # Reserve a bounded, independent slot for the summary used by this
+        # request.  Current input, the stable prefix and complete tool groups
+        # keep their existing space; older optional groups must fit beside it.
+        summary_limit = max(128, min(2048, window // self.reserved_ratio))
+        has_optional = any(index not in selected for index in range(len(groups)))
+        summary_reserve = min(summary_limit, available) if has_optional else 0
+        optional_remaining = available - summary_reserve
         for index in reversed(range(len(groups))):
-            if index not in selected and sizes[index] <= remaining:
+            if index not in selected and sizes[index] <= optional_remaining:
                 selected.add(index)
-                remaining -= sizes[index]
+                optional_remaining -= sizes[index]
 
         dropped = [
             row for i, group in enumerate(groups) if i not in selected for row in group
         ]
         summary = None
         notes = []
+        summary_note_size = 0
         if dropped:
             ranges = []
             for seq, *_ in dropped:
@@ -222,33 +290,52 @@ class BudgetedContext:
                 else:
                     ranges.append([seq, seq])
             coverage = ",".join(str(a) if a == b else f"{a}-{b}" for a, b in ranges)
-            text = f"消息 {coverage}；" + await self.build_summary(
+            excerpt = await self.build_summary(
                 session_id, [row[3] for row in dropped]
             )
-            note = {"role": "user", "content": "[历史摘要] " + text}
-            if encoded_size(note) <= remaining:
-                notes.append(note)
-                remaining -= encoded_size(note)
-            previous = next(
-                (
-                    str(msg.get("content") or "")
-                    for (_, role, _), msg in zip(history.sources, messages)
-                    if role == "summary" or is_summary_message(msg)
-                ),
-                None,
-            )
-            if previous != "[历史摘要] " + text:
-                summary = text
+            raw_text = f"消息 {coverage}；" + excerpt
+            bounded_text = self._fit_summary_text(raw_text, summary_limit)
+            if bounded_text is not None:
+                note_limit = min(
+                    summary_limit, optional_remaining + summary_reserve
+                )
+                note_text = self._fit_summary_text(bounded_text, note_limit)
+                if note_text is not None:
+                    note = {"role": "user", "content": SUMMARY_MARKER + " " + note_text}
+                    summary_note_size = encoded_size(note)
+                    notes.append(note)
+                previous = prior_summaries[-1] if prior_summaries else None
+                same_text = previous == bounded_text
+                same_coverage = (
+                    previous is not None
+                    and summary_coverage(previous) is not None
+                    and summary_coverage(previous) == coverage
+                )
+                if not same_text and not same_coverage:
+                    summary = bounded_text
+        elif prior_summaries:
+            # A legacy transcript may only carry saved summary rows.  Prefer
+            # one bounded latest summary over forcing every old record in.
+            note_limit = min(summary_limit, optional_remaining + summary_reserve)
+            for candidate in reversed(prior_summaries):
+                fitted = self._fit_summary_text(candidate, note_limit)
+                if fitted is not None:
+                    note = {"role": "user", "content": SUMMARY_MARKER + " " + fitted}
+                    summary_note_size = encoded_size(note)
+                    notes.append(note)
+                    break
 
         output = (
             header
             + notes
             + [row[3] for i, group in enumerate(groups) if i in selected for row in group]
         )
+        used = sum(sizes[i] for i in selected) + summary_note_size
+        remaining = room - used
         return PreparedContext(
             prefix,
             output,
-            window - max(1, window // self.reserved_ratio) - remaining,
+            window - reserved - remaining,
             trimmed_messages=len(dropped),
             summary=summary,
         )
