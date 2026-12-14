@@ -3,7 +3,8 @@
 边界说明：
 
 - 只负责**本进程文件工具**写出的目标；进程被杀死时尚未落库的凭据无法恢复文件；
-- 凭据包含写前字节（Base64）、权限位、修改时间、工作区相对路径和写后指纹；
+- 凭据包含写前字节（Base64）、权限位、修改时间、绑定工作区标识、工作区相对路径和写后指纹；
+- 凭据只能由生成它的工作区使用；换到另一个工作区（即便同名且指纹相同）一律报冲突；
 - 凭据只挂在 ``ToolResult.receipt`` 上，``to_dict()`` 不包含它，模型看不到原始字节；
 - 回滚前必须重新读取目标并与写后指纹比较；外部改动、越界路径或符号链接一律报冲突，
   不覆盖、不删除别人的文件。
@@ -66,6 +67,16 @@ class FileWriteResult(ToolResult):
     """写入结果；补偿凭据只给后端，``to_dict()`` 与 ``to_content()`` 都不会带出。"""
 
     receipt: str | None = None
+
+
+def workspace_identifier(workspace: Workspace) -> str:
+    """Canonical identity of a workspace root, comparable across instances.
+
+    Windows paths are case-insensitive, so the root is normalized the same way
+    as the target locks; receipts carry this value and refuse other workspaces.
+    """
+
+    return os.path.normcase(str(workspace.root))
 
 
 def _file_lock(path: Path) -> RLock:
@@ -145,7 +156,7 @@ def _decode_saved_version(value) -> _FileVersion | None:
         raise _InvalidReceipt("Invalid saved file version")
     content, mode, modified_ns = value["content"], value["mode"], value["modified_ns"]
     if not isinstance(content, str) or type(mode) is not int or not 0 <= mode <= 0o777 \
-            or type(modified_ns) is not int or modified_ns < 0:
+            or type(modified_ns) is not int:
         raise _InvalidReceipt("Invalid saved file version")
     try:
         data = base64.b64decode(content, validate=True)
@@ -159,7 +170,7 @@ def _decode_written_version(value) -> dict[str, str | int]:
         raise _InvalidReceipt("Invalid written file version")
     digest, mode, modified_ns = value["hash"], value["mode"], value["modified_ns"]
     if not isinstance(digest, str) or type(mode) is not int or not 0 <= mode <= 0o777 \
-            or type(modified_ns) is not int or modified_ns < 0:
+            or type(modified_ns) is not int:
         raise _InvalidReceipt("Invalid written file version")
     return {"hash": digest, "mode": mode, "modified_ns": modified_ns}
 
@@ -226,6 +237,7 @@ class FileWrite:
                 path.parent.mkdir(parents=True, exist_ok=True)
                 written = _replace_file(path, data, before)
                 receipt = json.dumps({
+                    "workspace": workspace_identifier(self.workspace),
                     "path": relative,
                     "before": _saved_version(before),
                     "written": written.fingerprint(),
@@ -247,8 +259,11 @@ class FileWrite:
             saved = json.loads(receipt)
         except (TypeError, ValueError) as error:
             raise _InvalidReceipt("Invalid rollback receipt") from error
-        if not isinstance(saved, dict) or not isinstance(saved.get("path"), str) \
-                or not saved["path"]:
+        if not isinstance(saved, dict) \
+                or set(saved) != {"workspace", "path", "before", "written"}:
+            raise _InvalidReceipt("Invalid rollback receipt")
+        if not isinstance(saved["workspace"], str) or not saved["workspace"] \
+                or not isinstance(saved["path"], str) or not saved["path"]:
             raise _InvalidReceipt("Invalid rollback receipt")
         return os.path.normcase(saved["path"])
 
@@ -317,13 +332,19 @@ class FileWrite:
             saved = json.loads(receipt)
         except (TypeError, ValueError) as error:
             raise _InvalidReceipt("Invalid rollback receipt") from error
-        if not isinstance(saved, dict) or set(saved) != {"path", "before", "written"}:
+        if not isinstance(saved, dict) \
+                or set(saved) != {"workspace", "path", "before", "written"}:
             raise _InvalidReceipt("Invalid rollback receipt")
         value = saved["path"]
         if not isinstance(value, str) or not value:
             raise _InvalidReceipt("Invalid rollback path")
         before = _decode_saved_version(saved["before"])
         written = _decode_written_version(saved["written"])
+        bound = saved["workspace"]
+        if not isinstance(bound, str) or not bound:
+            raise _InvalidReceipt("Invalid rollback workspace")
+        if bound != workspace_identifier(self.workspace):
+            raise _RollbackConflict("Receipt belongs to a different workspace")
         try:
             path = self.workspace.resolve(value)
         except (OSError, TypeError, ValueError) as error:
@@ -349,4 +370,4 @@ class FileWrite:
         return {}
 
 
-__all__ = ["FileWrite", "FileWriteResult"]
+__all__ = ["FileWrite", "FileWriteResult", "workspace_identifier"]

@@ -7,6 +7,7 @@ import base64
 import hashlib
 import json
 import os
+import shutil
 import stat
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -18,7 +19,7 @@ from app.common.api.llm_provider import ModelResponse, ModelToolCall
 from app.common.api.state_store import ToolCallStatus
 from app.state.persistence.store import SqliteStore
 from app.tools.builtin import BuiltinTools
-from app.tools.file_write import FileWrite, FileWriteResult
+from app.tools.file_write import FileWrite, FileWriteResult, workspace_identifier
 from app.tools.registry import create_builtin_registry
 from app.tools.workspace import Workspace
 
@@ -65,8 +66,10 @@ def test_registry_write_keeps_legacy_result_and_hides_receipt(root, registry):
     assert (root / "notes.txt").read_text(encoding="utf-8") == "第一版\n"
 
     saved = receipt_parts(result)
+    assert saved["workspace"] == workspace_identifier(Workspace(root))
     assert saved["path"] == "notes.txt"
     assert saved["before"] is None
+    assert set(saved) == {"workspace", "path", "before", "written"}
     assert set(saved["written"]) == {"hash", "mode", "modified_ns"}
     assert saved["written"]["hash"] == hashlib.sha256("第一版\n".encode("utf-8")).hexdigest()
     assert type(saved["written"]["mode"]) is int
@@ -79,13 +82,20 @@ def test_registry_write_keeps_legacy_result_and_hides_receipt(root, registry):
     assert "content" not in result.data
 
 
-def test_overwrite_receipt_saves_before_bytes_and_rollback_restores_them(root, writer):
+@pytest.mark.parametrize("modified_ns", [1_700_000_000_123_456_789, -1_000_000_000])
+def test_overwrite_receipt_saves_before_bytes_and_rollback_restores_them(
+        root, writer, modified_ns):
     target = root / "notes.txt"
     original = "原始\r\n".encode("utf-8")
     target.write_bytes(original)
     target.chmod(0o640)
-    os.utime(target, ns=(1_700_000_000_123_456_789, 1_700_000_000_123_456_789))
+    try:
+        os.utime(target, ns=(modified_ns, modified_ns))
+    except (OSError, OverflowError, ValueError) as error:
+        pytest.skip(f"Filesystem does not support this timestamp: {error}")
     before = target.stat()
+    if (before.st_mtime_ns < 0) != (modified_ns < 0):
+        pytest.skip("Filesystem does not support negative timestamps")
 
     result = writer.write("notes.txt", "替换\n")
     assert result.status == "success"
@@ -97,6 +107,8 @@ def test_overwrite_receipt_saves_before_bytes_and_rollback_restores_them(root, w
         "mode": stat.S_IMODE(before.st_mode),
         "modified_ns": before.st_mtime_ns,
     }
+    if modified_ns < 0:
+        assert saved["before"]["modified_ns"] < 0
     assert saved["written"]["hash"] == hashlib.sha256("替换\n".encode("utf-8")).hexdigest()
 
     preview = writer.preview_rollback(result.receipt)
@@ -164,6 +176,35 @@ def test_external_change_after_write_conflicts_and_is_not_overwritten(root, writ
         assert not target.exists()
     else:
         assert target.read_text(encoding="utf-8") == expected
+
+
+def test_receipt_is_bound_to_its_workspace_and_cannot_touch_another(root):
+    first_root, second_root = root / "a", root / "b"
+    first_root.mkdir()
+    second_root.mkdir()
+    first = FileWrite(Workspace(first_root))
+    second = FileWrite(Workspace(second_root))
+    (first_root / "note.txt").write_text("original", encoding="utf-8")
+
+    written = first.write("note.txt", "written by a")
+    assert written.status == "success"
+    assert receipt_parts(written)["workspace"] == workspace_identifier(first.workspace)
+
+    shutil.copy2(first_root / "note.txt", second_root / "note.txt")
+    preview = second.preview_rollback(written.receipt)
+    assert preview.status == "error"
+    assert preview.data["code"] == "rollback_conflict"
+    assert preview.data["file_path"] == "note.txt"
+
+    rolled_back = second.rollback(written.receipt)
+    assert rolled_back.status == "error"
+    assert rolled_back.data["code"] == "rollback_conflict"
+    assert (second_root / "note.txt").read_text(encoding="utf-8") == "written by a"
+
+    restored = first.rollback(written.receipt)
+    assert restored.status == "success"
+    assert (first_root / "note.txt").read_text(encoding="utf-8") == "original"
+    assert (second_root / "note.txt").read_text(encoding="utf-8") == "written by a"
 
 
 def test_expected_version_guards_stale_and_create_only_writes(root, writer):
@@ -263,8 +304,10 @@ def test_forged_receipts_outside_workspace_are_conflicts(root, writer):
         written = {"hash": hashlib.sha256(b"outside").hexdigest(),
                    "mode": stat.S_IMODE(outside.stat().st_mode),
                    "modified_ns": outside.stat().st_mtime_ns}
+        workspace_key = workspace_identifier(writer.workspace)
         for value in ("../outside.txt", str(outside)):
-            forged = json.dumps({"path": value, "before": None, "written": written})
+            forged = json.dumps({"workspace": workspace_key, "path": value,
+                                 "before": None, "written": written})
             result = writer.rollback(forged)
             assert result.status == "error"
             assert result.data["code"] == "rollback_conflict"
@@ -276,8 +319,12 @@ def test_forged_receipts_outside_workspace_are_conflicts(root, writer):
 @pytest.mark.parametrize("receipt", [
     "", None, "not json", "{}",
     json.dumps({"path": "x", "before": {}, "written": {}}),
-    json.dumps({"path": "x", "before": None,
+    json.dumps({"workspace": "", "path": "x", "before": None, "written": {}}),
+    json.dumps({"workspace": None, "path": "x", "before": None, "written": {}}),
+    json.dumps({"workspace": "w", "path": "x", "before": None,
                 "written": {"hash": "x", "mode": -1, "modified_ns": 0}}),
+    json.dumps({"workspace": "w", "path": "x", "before": None,
+                "written": {"hash": "x", "mode": 0o644, "modified_ns": "0"}}),
 ])
 def test_malformed_receipts_are_rejected(writer, receipt):
     result = writer.rollback(receipt)
@@ -406,6 +453,11 @@ def test_rollback_target_normalizes_the_receipt_path(root, writer):
     assert writer.rollback_target(result.receipt) == os.path.normcase("folder/notes.txt")
     with pytest.raises(ValueError):
         writer.rollback_target("{}")
+    with pytest.raises(ValueError):
+        writer.rollback_target(json.dumps({"path": "folder/notes.txt",
+                                           "before": None, "written": {}}))
+    with pytest.raises(ValueError):
+        writer.rollback_target("not json")
 
 
 def test_builtin_write_still_rejects_non_string_content(root):
