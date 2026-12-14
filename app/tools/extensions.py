@@ -219,11 +219,21 @@ class LocalExtensionRegistry:
         }
 
 
-def _command_key(value, root):
+def _canonical_path(value, root):
+    """Resolve one configured or requested executable to a canonical absolute path.
+
+    Relative entries keep the workspace-relative configuration semantics: they
+    are anchored at the workspace root rather than looked up on the system PATH.
+    """
+
     path = Path(value)
     if not path.is_absolute():
         path = Path(root) / path
-    return os.path.normcase(os.path.normpath(str(path)))
+    return os.path.realpath(os.path.abspath(os.fspath(path)))
+
+
+def _command_key(value, root):
+    return os.path.normcase(_canonical_path(value, root))
 
 
 def _process_environment():
@@ -287,6 +297,26 @@ class ControlledProcess(BuiltinTools):
         self.allowed_commands = frozenset(keys)
         self.max_output_bytes = max_output_bytes
 
+    def authorizes(self, value):
+        """Whether ``value`` resolves to an allow-listed executable path."""
+
+        if not isinstance(value, str) or not value.strip() or "\x00" in value:
+            return False
+        try:
+            return _command_key(value, self.workspace.root) in self.allowed_commands
+        except (OSError, TypeError, ValueError):
+            return False
+
+    def _authorized_program(self, value):
+        """Return the verified canonical executable path, or an error message."""
+
+        if not self.authorizes(value):
+            return None, f"Command is not allowed: {value}"
+        program = _canonical_path(value, self.workspace.root)
+        if not os.path.isfile(program):
+            return None, f"Command executable does not exist: {value}"
+        return program, None
+
     def _run_process(self, command):
         if not self.allowed_commands:
             return ToolResult(
@@ -298,17 +328,20 @@ class ControlledProcess(BuiltinTools):
                     "truncated": False,
                 },
             )
-        if _command_key(command[0], self.workspace.root) not in self.allowed_commands:
+        program, error = self._authorized_program(command[0])
+        if program is None:
             return ToolResult(
                 "error",
                 {
                     "returncode": None,
                     "stdout": "",
-                    "stderr": f"Command is not allowed: {command[0]}",
+                    "stderr": error,
                     "truncated": False,
                 },
             )
-        return self._run_bounded(command)
+        # Launch exactly the canonical path that was checked against the
+        # allow-list; never hand a bare program name to the system search path.
+        return self._run_bounded([program, *command[1:]])
 
     def _run_bounded(self, command):
         try:

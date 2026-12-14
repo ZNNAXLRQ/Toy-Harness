@@ -6,6 +6,8 @@ temporary workspace.
 """
 
 import json
+import os
+import subprocess
 import sys
 import threading
 import time
@@ -153,6 +155,167 @@ def test_local_env_configuration_enables_managed_capabilities(tmp_path, monkeypa
         assert managed["shell"]["available"] is True
         assert managed["http"]["available"] is True
         assert managed["http"]["allowed_hosts"] == ["127.0.0.1:8080"]
+
+
+def test_server_http_hosts_keep_ports_when_env_uses_unix_pathsep(tmp_path, monkeypatch):
+    from app.tools.http_tool import HttpTool, _host_allowed, _validate_url
+    from app.tools.registry import load_tool_config
+
+    monkeypatch.setattr(os, "pathsep", ":")
+    monkeypatch.setenv("HARNESS_TOOL_HTTP_ENABLED", "true")
+    monkeypatch.setenv("HARNESS_TOOL_HTTP_ALLOWED_SCHEMES", "http")
+    monkeypatch.setenv("HARNESS_TOOL_HTTP_ALLOWED_HOSTS", "127.0.0.1:8080,localhost:9090")
+    separated = load_tool_config()
+    assert separated.http_allowed_hosts == ("127.0.0.1:8080", "localhost:9090")
+
+    monkeypatch.setenv("HARNESS_TOOL_HTTP_ALLOWED_HOSTS", "127.0.0.1:8080")
+    config = load_tool_config()
+    assert config.http_allowed_hosts == ("127.0.0.1:8080",)
+    http = HttpTool(config.http_allowed_hosts, allowed_schemes=config.http_allowed_schemes,
+                    enabled=True)
+    assert _host_allowed("127.0.0.1", 8080, http.allowed_hosts) is True
+    assert _host_allowed("127.0.0.1", 8081, http.allowed_hosts) is False
+    assert _validate_url("http://127.0.0.1:8080/ok", http.allowed_hosts,
+                         http.allowed_schemes) == "http://127.0.0.1:8080/ok"
+    with pytest.raises(ValueError):
+        _validate_url("http://127.0.0.1:8081/ok", http.allowed_hosts, http.allowed_schemes)
+
+    provider = FakeProvider([ModelResponse(content="ok")])
+    with client_for(tmp_path, lambda: provider) as client:
+        tools = directory_by_name(client)
+        assert tools["http_get"]["selectable"] is True
+        assert tools["http_get"]["server_enabled"] is True
+        managed = client.get("/api/runtime").json()["capabilities"]["managed_tools"]
+        assert managed["http"]["allowed_hosts"] == ["127.0.0.1:8080"]
+
+
+def test_shell_launches_only_the_canonical_allow_listed_program(tmp_path):
+    missing = tmp_path / "cmd.exe"
+    config = {"shell": {
+        "enabled": True,
+        "allowed_commands": [str(missing)],
+        "timeout": 2.0,
+        "max_output_bytes": 4096,
+    }}
+    view = ReadOnlyTools(tmp_path, ["execute_command"], config=config)
+    with patch("app.tools.extensions.subprocess.Popen",
+               side_effect=AssertionError("unauthorized program was started")):
+        for index, command in enumerate((
+            ["cmd.exe", "/c", "echo", "catalog-review"],
+            ["echo", "catalog-review"],
+        )):
+            call_id = f"missing-program-{index}"
+            view.approve_call(call_id)
+            result = view.execute(call_id, "execute_command", {"command": command})
+            assert result.status == "error"
+            assert result.data["returncode"] is None
+            assert ("not allowed" in result.data["stderr"]
+                    or "does not exist" in result.data["stderr"])
+    assert not missing.exists()
+
+    real_popen = subprocess.Popen
+    launched = []
+
+    def spy(command, *args, **kwargs):
+        launched.append(list(command))
+        return real_popen(command, *args, **kwargs)
+
+    allowed = ReadOnlyTools(tmp_path, ["execute_command"], config=shell_config())
+    allowed.approve_call("real-program")
+    with patch("app.tools.extensions.subprocess.Popen", side_effect=spy):
+        result = allowed.execute(
+            "real-program", "execute_command",
+            {"command": [sys.executable, "-c", "print('ok')"]},
+        )
+    assert result.status == "success"
+    assert result.data["stdout"] == "ok\n"
+    assert launched and len(launched[0]) == 3
+    assert os.path.normcase(launched[0][0]) == os.path.normcase(
+        os.path.realpath(sys.executable))
+
+
+def test_shell_approval_never_launches_bare_name_for_missing_program(tmp_path):
+    missing = tmp_path / "cmd.exe"
+    config = {"shell": {
+        "enabled": True,
+        "allowed_commands": [str(missing)],
+        "timeout": 2.0,
+        "max_output_bytes": 4096,
+    }}
+    provider = FakeProvider([
+        ModelResponse(tool_calls=[tool_call(
+            "execute_command",
+            {"command": ["cmd.exe", "/c", "echo", "catalog-review"]},
+            "missing-cmd")], finish_reason="tool_calls"),
+        ModelResponse(content="rejected"),
+    ])
+    with client_for(tmp_path, lambda: provider, config) as client:
+        started = client.post("/api/runs", json={
+            "prompt": "run command", "tools": ["execute_command"],
+            "session_id": "shell-missing"})
+        assert started.status_code == 200
+        body = started.json()
+        assert body["run_status"] == "waiting_approval"
+        with patch("app.tools.extensions.subprocess.Popen",
+                   side_effect=AssertionError("unauthorized program was started")):
+            approval, resumed = approvals_and_resume(
+                client, "shell-missing", body, "approved")
+        assert resumed.status_code == 200
+        assert resumed.json()["result"]["response"] == "rejected"
+        tool_message = json.loads(provider.requests[1]["messages"][-1]["content"])
+        assert tool_message["status"] == "error"
+        assert "does not exist" in tool_message["result"]["stderr"]
+        assert not missing.exists()
+
+
+def test_run_python_is_selectable_only_when_interpreter_is_authorized(tmp_path):
+    other = tmp_path / "other-tool.exe"
+    config = {"shell": {
+        "enabled": True,
+        "allowed_commands": [str(other)],
+        "timeout": 2.0,
+        "max_output_bytes": 4096,
+    }}
+    provider = FakeProvider([ModelResponse(content="ok")])
+    with client_for(tmp_path, lambda: provider, config) as client:
+        tools = directory_by_name(client)
+        assert tools["execute_command"]["selectable"] is True
+        assert tools["execute_command"]["server_enabled"] is True
+        assert tools["run_python"]["selectable"] is False
+        assert tools["run_python"]["server_enabled"] is False
+        assert tools["run_python"]["enabled"] is False
+        rejected = client.post("/api/runs", json={
+            "prompt": "run python", "tools": ["run_python"]})
+        assert rejected.status_code == 422
+        assert rejected.json() == {"error": "invalid_request"}
+        assert provider.requests == []
+        allowed_run = client.post("/api/runs", json={
+            "prompt": "run command", "tools": ["execute_command"]})
+        assert allowed_run.status_code == 200
+        names = {spec["function"]["name"] for spec in provider.requests[0]["tools"]}
+        assert names == {"execute_command"}
+        assert "run_python" not in names
+
+    interpreter = FakeProvider([
+        ModelResponse(tool_calls=[tool_call(
+            "run_python", {"file_path": "sample.py"}, "python-1")],
+            finish_reason="tool_calls"),
+        ModelResponse(content="must wait"),
+    ])
+    with client_for(tmp_path, lambda: interpreter, shell_config()) as client:
+        tools = directory_by_name(client)
+        assert tools["run_python"]["selectable"] is True
+        assert tools["run_python"]["server_enabled"] is True
+        assert tools["run_python"]["approval_required"] is True
+        started = client.post("/api/runs", json={
+            "prompt": "run python", "tools": ["run_python"],
+            "session_id": "python-approve"})
+        assert started.status_code == 200
+        body = started.json()
+        assert body["run_status"] == "waiting_approval"
+        assert body["pending_approval"]["tool_name"] == "run_python"
+        assert {spec["function"]["name"] for spec in interpreter.requests[0]["tools"]} == {
+            "run_python"}
 
 
 def test_shell_is_published_only_when_configured_and_requires_approval(tmp_path):

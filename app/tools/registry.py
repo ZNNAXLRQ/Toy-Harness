@@ -7,6 +7,7 @@ import json
 import math
 import os
 import re
+import sys
 from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
@@ -250,7 +251,7 @@ def _env_flag(env, *names):
     return None
 
 
-def _env_list(env, *names):
+def _env_list(env, *names, pathsep=True):
     for name in names:
         if name not in env:
             continue
@@ -263,7 +264,8 @@ def _env_list(env, *names):
             if not isinstance(items, list) or not all(isinstance(item, str) for item in items):
                 raise ValueError(f"{name} must be a JSON string array")
             return tuple(items)
-        return tuple(part.strip() for part in re.split(r"[,\n;" + re.escape(os.pathsep) + "]", raw)
+        separators = r",\n;" + (re.escape(os.pathsep) if pathsep else "")
+        return tuple(part.strip() for part in re.split("[" + separators + "]", raw)
                      if part.strip())
     return None
 
@@ -309,7 +311,8 @@ def load_tool_config(env=None):
     if http_enabled is not None:
         overrides["http_enabled"] = http_enabled
     hosts = _env_list(source, "HARNESS_TOOL_HTTP_ALLOWED_HOSTS",
-                      "HARNESS_HTTP_ALLOWED_HOSTS", "HARNESS_ALLOWED_HOSTS")
+                      "HARNESS_HTTP_ALLOWED_HOSTS", "HARNESS_ALLOWED_HOSTS",
+                      pathsep=False)
     if hosts is not None:
         overrides["http_allowed_hosts"] = hosts
     schemes = _env_list(source, "HARNESS_TOOL_HTTP_ALLOWED_SCHEMES",
@@ -484,12 +487,20 @@ def create_builtin_registry(workspace, approval=None, timeout=15.0, *, tool_conf
             "execute_command": process.execute_command,
             "run_python": process.run_python,
         }
+        # The allow-list decides per tool: ``execute_command`` can only reach
+        # configured programs, and ``run_python`` always launches the current
+        # interpreter, so it is exposed only when that exact path is allowed.
+        execute_available = bool(process.allowed_commands)
+        run_python_available = bool(
+            execute_available and process.authorizes(sys.executable))
     else:
         process_functions = {
             "execute_command": builtin.execute_command,
             "run_python": builtin.run_python,
         }
+        execute_available = run_python_available = True
     http_available = bool(managed and config.http_enabled)
+    search_available = bool(config.search_enabled if managed else True)
     reserved = {item["function"]["name"] for item in TOOL_SCHEMAS} | {SEARCH_NAME, HTTP_NAME}
     extensions = _extension_registry(config, reserved) if managed else LocalExtensionRegistry()
     exported = extensions.export()
@@ -506,16 +517,30 @@ def create_builtin_registry(workspace, approval=None, timeout=15.0, *, tool_conf
         name = item["function"]["name"]
         schemas.append(item)
         functions[name] = exported["functions"][name]
+    available_tools = {
+        "read_file", "write_file", "list_files", *exported["functions"],
+    }
+    if search_available:
+        available_tools.add(SEARCH_NAME)
+    if execute_available:
+        available_tools.add("execute_command")
+    if run_python_available:
+        available_tools.add("run_python")
+    if http_available:
+        available_tools.add(HTTP_NAME)
     sensitive = {"write_file"}
-    if not managed or shell_available:
-        sensitive |= SHELL_TOOLS
-    if not managed or http_available:
+    if execute_available:
+        sensitive.add("execute_command")
+    if run_python_available:
+        sensitive.add("run_python")
+    if http_available:
         sensitive.add(HTTP_NAME)
     sensitive |= set(exported["sensitive"])
     registry = ToolRegistry(schemas, functions, scope.root, approval, sensitive=sensitive)
     registry.config = config
-    registry.search_enabled = bool(config.search_enabled if managed else True)
-    registry.shell_enabled = bool(shell_available if managed else True)
+    registry.available_tools = frozenset(available_tools)
+    registry.search_enabled = search_available
+    registry.shell_enabled = bool({"execute_command", "run_python"} & available_tools)
     registry.http_enabled = http_available
     registry.extension_names = frozenset(exported["functions"])
     return registry

@@ -371,16 +371,23 @@ class ReadOnlyTools:
         self._sensitive_extensions = frozenset(set(self.registry.sensitive) - builtin_sensitive)
         self._approval_tools = frozenset(
             {"write_file"} | SHELL_TOOLS | {HTTP_NAME} | self._sensitive_extensions)
-        search_available = bool(getattr(self.registry, "search_enabled", self.config.search_enabled))
-        shell_available = bool(getattr(self.registry, "shell_enabled", self.config.shell_available))
-        http_available = bool(getattr(self.registry, "http_enabled", self.config.http_enabled))
         available = set(READ_TOOLS) | {"write_file", DELEGATE_TOOL}
-        if search_available:
-            available.add(SEARCH_NAME)
-        if shell_available:
-            available |= set(SHELL_TOOLS)
-        if http_available:
-            available.add(HTTP_NAME)
+        registry_available = getattr(self.registry, "available_tools", None)
+        if registry_available is not None:
+            # Per-tool server capability: e.g. run_python stays unavailable
+            # unless the allow-list authorizes the actual interpreter path.
+            available |= set(registry_available)
+        else:
+            search_available = bool(getattr(self.registry, "search_enabled", self.config.search_enabled))
+            shell_available = bool(getattr(self.registry, "shell_enabled", self.config.shell_available))
+            http_available = bool(getattr(self.registry, "http_enabled", self.config.http_enabled))
+            if search_available:
+                available.add(SEARCH_NAME)
+            if shell_available:
+                available |= set(SHELL_TOOLS)
+            if http_available:
+                available.add(HTTP_NAME)
+            available |= set(self.extension_names)
         available |= set(self.extension_names)
         self.selectable_names = frozenset(available)
         if enabled is None:
