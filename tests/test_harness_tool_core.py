@@ -256,6 +256,9 @@ class _Handler(BaseHTTPRequestHandler):
             self.send_header("Location", "/ok")
             self.end_headers()
             return
+        if self.path == "/drip":
+            self._write_drip()
+            return
         status = 500 if self.path == "/fail" else 200
         if self.path == "/large":
             body = b"x" * 4096
@@ -273,6 +276,26 @@ class _Handler(BaseHTTPRequestHandler):
             # The client may close its side first on timeout or output truncation.
             pass
 
+    def _write_drip(self):
+        """Send one byte per interval so the whole transfer outlives the timeout."""
+
+        body = b"hello-drip-yes"
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            for byte in body:
+                self.wfile.write(bytes((byte,)))
+                self.wfile.flush()
+                self.server.drip_sent += 1
+                time.sleep(0.075)
+        except OSError:
+            # The client cancels the exchange once its total budget is spent.
+            pass
+        finally:
+            self.server.drip_finished.set()
+
     def log_message(self, *args):
         pass
 
@@ -282,6 +305,8 @@ def http_server():
     server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
     server.daemon_threads = True
     server.requests = []
+    server.drip_finished = threading.Event()
+    server.drip_sent = 0
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
@@ -383,6 +408,21 @@ def test_http_timeout_and_bounded_response(http_server):
     timed = tool.http_get(f"http://127.0.0.1:{port}/slow")
     assert timed.status == "error"
     assert "timed out" in timed.data
+
+    streamed_tool = _http_tool(http_server, timeout=0.3)
+    http_server.drip_finished.clear()
+    http_server.drip_sent = 0
+    started = time.monotonic()
+    streamed = streamed_tool.http_get(f"http://127.0.0.1:{port}/drip")
+    elapsed = time.monotonic() - started
+    assert streamed.status == "error"
+    assert "timed out" in streamed.data
+    # The complete drip lasts over a second; the tool must surrender long before
+    # the last byte is written instead of only bounding the response head.
+    assert elapsed < 0.9
+    assert http_server.drip_sent < 14
+    assert http_server.drip_finished.is_set() is False
+    http_server.drip_finished.wait(3)
 
     large = tool.http_get(f"http://127.0.0.1:{port}/large")
     assert large.status == "success"

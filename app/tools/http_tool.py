@@ -14,8 +14,10 @@ tool is disabled by default; enabling it requires at least one allowed host.
 Tool-directory assembly and approval policy belong to the wiring layer.
 """
 
+import asyncio
 import codecs
 import re
+import threading
 from urllib.parse import urlsplit
 
 import httpx
@@ -97,48 +99,63 @@ class HttpTool:
             return ToolResult("error", f"Invalid HTTP request: {error}")
 
         try:
-            with httpx.Client(
-                follow_redirects=False, timeout=self.timeout, trust_env=False
-            ) as client:
-                with client.stream("GET", target, headers=request_headers) as response:
-                    status = response.status_code
-                    content_type = response.headers.get("content-type")
-                    body = bytearray()
-                    truncated = False
-                    for chunk in response.iter_bytes():
-                        if not chunk:
-                            continue
-                        remaining = self.max_response_bytes - len(body)
-                        if remaining <= 0:
-                            truncated = True
-                            break
-                        body.extend(chunk[:remaining])
-                        if len(chunk) > remaining:
-                            truncated = True
-                            break
-                    text = bytes(body).decode(_charset(content_type), errors="replace")
-                    payload = {
-                        "url": target,
-                        "status": status,
-                        "content_type": content_type,
-                        "content": text,
-                        "bytes": len(body),
-                        "truncated": truncated,
-                    }
-                    if not 200 <= status < 300:
-                        payload["error"] = (
-                            "HTTP redirects are not followed."
-                            if 300 <= status < 400
-                            else f"HTTP request failed with status {status}."
-                        )
-                        return ToolResult("error", payload)
-                    return ToolResult("success", payload)
-        except httpx.TimeoutException:
+            return asyncio.run(self._http_get(target, request_headers, _verify_for(target)))
+        except (httpx.HTTPError, OSError, ValueError) as error:
+            return ToolResult("error", f"HTTP request failed: {error}")
+
+    async def _http_get(self, target, request_headers, verify):
+        """Run the whole exchange under one cancellable budget.
+
+        The timeout covers connecting, receiving the response head and consuming
+        the body.  Cancelling the task interrupts an in-progress body read, so a
+        response that keeps trickling bytes cannot outlive ``self.timeout``.
+        """
+
+        try:
+            async with asyncio.timeout(self.timeout):
+                async with httpx.AsyncClient(
+                    follow_redirects=False,
+                    timeout=self.timeout,
+                    trust_env=False,
+                    verify=verify,
+                ) as client:
+                    async with client.stream("GET", target, headers=request_headers) as response:
+                        status = response.status_code
+                        content_type = response.headers.get("content-type")
+                        body = bytearray()
+                        truncated = False
+                        async for chunk in response.aiter_bytes():
+                            if not chunk:
+                                continue
+                            remaining = self.max_response_bytes - len(body)
+                            if remaining <= 0:
+                                truncated = True
+                                break
+                            body.extend(chunk[:remaining])
+                            if len(chunk) > remaining:
+                                truncated = True
+                                break
+                        text = bytes(body).decode(_charset(content_type), errors="replace")
+                        payload = {
+                            "url": target,
+                            "status": status,
+                            "content_type": content_type,
+                            "content": text,
+                            "bytes": len(body),
+                            "truncated": truncated,
+                        }
+                        if not 200 <= status < 300:
+                            payload["error"] = (
+                                "HTTP redirects are not followed."
+                                if 300 <= status < 400
+                                else f"HTTP request failed with status {status}."
+                            )
+                            return ToolResult("error", payload)
+                        return ToolResult("success", payload)
+        except (TimeoutError, httpx.TimeoutException):
             return ToolResult(
                 "error", f"HTTP request timed out after {self.timeout:g} seconds."
             )
-        except (httpx.HTTPError, OSError, ValueError) as error:
-            return ToolResult("error", f"HTTP request failed: {error}")
 
 
 def _timeout(value):
@@ -313,6 +330,36 @@ def _charset(content_type):
     except LookupError:
         return "utf-8"
     return match.group(1)
+
+
+def _verify_for(target):
+    """Return the TLS verification setting for one validated target.
+
+    TLS is never negotiated for plain ``http``, so an empty context avoids the
+    expensive (and on Windows, multi-second) CA store load per request.  HTTPS
+    requests share one cached, fully verified context; building it happens
+    outside the request budget, never inside it.
+    """
+
+    if urlsplit(target).scheme.lower() == "https":
+        return _shared_tls_context()
+    return False
+
+
+_TLS_CONTEXT = None
+_TLS_CONTEXT_LOCK = threading.Lock()
+
+
+def _shared_tls_context():
+    global _TLS_CONTEXT
+    context = _TLS_CONTEXT
+    if context is None:
+        with _TLS_CONTEXT_LOCK:
+            context = _TLS_CONTEXT
+            if context is None:
+                context = httpx.create_ssl_context()
+                _TLS_CONTEXT = context
+    return context
 
 
 __all__ = ["HTTP_NAME", "HTTP_SCHEMA", "HttpTool"]
