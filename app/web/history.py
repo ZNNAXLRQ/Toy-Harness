@@ -129,6 +129,50 @@ def _json(text: str | None) -> Any:
         return None
 
 
+# Calls in this set stay byte-for-byte in SQLite because the approval boundary
+# compares the persisted call with the approval request and the engine executes
+# the live arguments.  Nothing else needs the raw form once the turn has moved
+# past it, so its durable public projection is redacted below.
+_SENSITIVE_TOOL_NAMES = frozenset({"write_file"})
+
+
+def _redacted_arguments(arguments: str | None, private_values: Sequence[str] = ()) -> str:
+    """Redact a tool-call argument string before it becomes public history."""
+
+    parsed = _json(arguments)
+    if parsed is None:
+        return public_text(arguments or "", private_values)
+    return json.dumps(public_data(parsed, private_values), ensure_ascii=False)
+
+
+def _public_response(response: ModelResponse,
+                     private_values: Sequence[str] = ()) -> ModelResponse:
+    """Project one model response at the durable public-history boundary.
+
+    The credential and endpoint of the owning run only exist in this process.
+    A new process cannot recover them, so every field that will be exposed as
+    history is redacted *before* it is stored.  Approval/compensation data that
+    genuinely needs the raw form keeps its backend channel (the approval table
+    and the live engine), never a public read model.
+    """
+
+    values = tuple(private_values or ())
+    content = public_text(response.content, values) if response.content else response.content
+    calls = [
+        call if call.name in _SENSITIVE_TOOL_NAMES
+        else replace(call, arguments=_redacted_arguments(call.arguments, values))
+        for call in response.tool_calls
+    ]
+    return replace(response, content=content, tool_calls=calls)
+
+
+def _public_result(result: ToolResult,
+                   private_values: Sequence[str] = ()) -> ToolResult:
+    """Redact a tool observation before it is stored as a public message."""
+
+    return replace(result, data=public_data(result.data, tuple(private_values or ())))
+
+
 def _public_tool_arguments(tool_name: str | None, arguments: str | None,
                            private_values: Sequence[str] = ()) -> Any:
     parsed = _json(arguments)
@@ -376,8 +420,12 @@ class WebState:
                 pass
 
     # --- sessions ------------------------------------------------------
-    def create_session(self, *, session_id=None, title=None, workspace_id=None):
-        return self.call("create_session", session_id=session_id, title=title,
+    def create_session(self, *, session_id=None, title=None, workspace_id=None,
+                       private_values=()):
+        public_title = title
+        if public_title:
+            public_title = public_text(public_title, tuple(private_values or ()))
+        return self.call("create_session", session_id=session_id, title=public_title,
                          workspace_id=workspace_id)
 
     def load_session(self, session_id):
@@ -413,11 +461,15 @@ class WebState:
         return self.call("list_sessions", limit)
 
     # --- turn / model / tool persistence -------------------------------
-    def start_turn(self, session_id, content):
-        return self.call("start_turn", session_id, content)
+    def start_turn(self, session_id, content, private_values=()):
+        # The live engine keeps the original prompt for the model; the durable
+        # user message is public history and is redacted at this boundary.
+        public_content = public_text(content, tuple(private_values or ()))
+        return self.call("start_turn", session_id, public_content)
 
-    def append_message(self, session_id, role, content):
-        return self.call("append_message", session_id, role, content)
+    def append_message(self, session_id, role, content, private_values=()):
+        return self.call("append_message", session_id, role,
+                         public_text(content, tuple(private_values or ())))
 
     def begin_model(self, session_id, provider, model, *, run_id=None):
         return self.call("begin_model", session_id, provider, model, run_id=run_id)
@@ -425,8 +477,10 @@ class WebState:
     def finish_model(self, call_id, response=None, error=None):
         return self.call("finish_model", call_id, response, error)
 
-    def record_assistant_turn(self, session_id, response, *, model_call_id=None):
-        return self.call("record_assistant_turn", session_id, response,
+    def record_assistant_turn(self, session_id, response, *, model_call_id=None,
+                              private_values=()):
+        return self.call("record_assistant_turn", session_id,
+                         _public_response(response, private_values),
                          model_call_id=model_call_id)
 
     def complete_turn(self, session_id, reason=None):
@@ -543,12 +597,16 @@ class WebState:
             return self.call("list_pending_approvals", session_id)
         return self.call("list_approvals", session_id)
 
-    def record_audit(self, *, action, actor, session_id=None, detail=None):
-        text = None
+    def record_audit(self, *, action, actor, session_id=None, detail=None,
+                     private_values=()):
+        values = tuple(private_values or ())
         if isinstance(detail, dict):
-            text = json.dumps(detail, ensure_ascii=False)
+            projected = public_data(detail, values)
+            text = json.dumps(projected, ensure_ascii=False)
         elif detail is not None:
-            text = str(detail)
+            text = public_text(str(detail), values)
+        else:
+            text = None
         return self.call("record_audit", action=action, actor=actor,
                          session_id=session_id, detail=text)
 
@@ -654,33 +712,38 @@ class PersistentTurnRecorder:
 
     def record_response(self, response: ModelResponse, model_call_id: str) -> None:
         self.last_finish_reason = response.finish_reason
-        if response.tool_calls:
-            stored = replace(response, tool_calls=[
+        stored = _public_response(response, self.private_values)
+        if stored.tool_calls:
+            namespaced = replace(stored, tool_calls=[
                 replace(call, id=f"{self.run_id}:{call.id}")
-                for call in response.tool_calls
+                for call in stored.tool_calls
             ])
-            self.state.record_assistant_turn(self.session_id, stored,
+            self.state.record_assistant_turn(self.session_id, namespaced,
                                              model_call_id=model_call_id)
             return
-        self.state.append_message(self.session_id, "assistant", response.content or "")
-        self.state.finish_model(model_call_id, response)
+        self.state.append_message(self.session_id, "assistant", stored.content or "")
+        self.state.finish_model(model_call_id, stored)
 
     def begin_call(self, call_id: str) -> None:
         self.state.dispatch_call(self.session_id, self.run_id, call_id)
 
     def finish_call(self, call_id: str, result: ToolResult) -> None:
-        self.state.finish_call(self.session_id, self.run_id, call_id, result)
+        self.state.finish_call(self.session_id, self.run_id, call_id,
+                               _public_result(result, self.private_values))
 
     def deny_call(self, call_id: str, message: str) -> None:
         self.state.finish_call(self.session_id, self.run_id, call_id,
-                               ToolResult("denied", message, False))
+                               ToolResult("denied",
+                                          public_text(message, self.private_values), False))
 
     def finish(self, success: bool, error: str | None = None) -> None:
         if self._finished:
             return
         self._finished = True
         reason = self.last_finish_reason if success else (error or "turn_failed")
-        self.state.close_turn(self.session_id, self.run_id, success, reason)
+        public_reason = (public_text(str(reason), self.private_values)
+                         if reason is not None else None)
+        self.state.close_turn(self.session_id, self.run_id, success, public_reason)
 
 
 class PersistentApprovalStore:
@@ -773,8 +836,22 @@ class PersistentApprovalStore:
 class SqliteSubagentRunStore:
     """``SubagentRunStore`` shape over the persisted ``subagent_runs`` table."""
 
-    def __init__(self, state: WebState):
+    def __init__(self, state: WebState, private_values_for=None):
         self.state = state
+        # The parent run's credential and endpoint are process-private.  They
+        # are applied at this write boundary so a restart cannot expose a value
+        # that only the owning process knew how to redact.
+        self._private_values_for = private_values_for or (lambda session_id: ())
+
+    def _redact_json(self, session_id, text):
+        if text is None:
+            return None
+        values = tuple(self._private_values_for(session_id) or ())
+        try:
+            parsed = json.loads(text)
+        except (TypeError, ValueError):
+            return public_text(str(text), values)
+        return json.dumps(public_data(parsed, values), ensure_ascii=False)
 
     @staticmethod
     def _wrap(row):
@@ -793,11 +870,14 @@ class SqliteSubagentRunStore:
                  context_json=None):
         return self._wrap(self.state.save_run(
             run_id, session_id, parent_task_id=parent_task_id, status=status,
-            context_json=context_json))
+            context_json=self._redact_json(session_id, context_json)))
 
     def update_run(self, run_id, *, status, result_json=None):
-        return self._wrap(self.state.update_run(run_id, status=status,
-                                                result_json=result_json))
+        row = self.state.load_run(run_id)
+        session_id = row.session_id if row is not None else None
+        return self._wrap(self.state.update_run(
+            run_id, status=status,
+            result_json=self._redact_json(session_id, result_json)))
 
     def load_run(self, run_id):
         row = self.state.load_run(run_id)

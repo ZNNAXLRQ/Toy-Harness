@@ -375,6 +375,97 @@ def test_permission_and_redaction_survive_restart(tmp_path, monkeypatch):
         assert client.post(f"/api/runs/{run_id}/resume", json={}).status_code == 404
 
 
+def test_config_credentials_do_not_reappear_in_history_after_restart(tmp_path, monkeypatch):
+    import httpx
+    from openai import OpenAI
+
+    from app.web import runtime as web_runtime
+
+    root = tmp_path / "root"
+    root.mkdir()
+    database = tmp_path / "restart-redaction.db"
+    env_file = tmp_path / ".env"
+    old_key = "local-review-canary-4471"
+    old_endpoint = "https://legacy.invalid/v1"
+    answer = f"Legacy answer mentions {old_key} at {old_endpoint}."
+    env_file.write_text(
+        f"MODEL=legacy-model\nBASE_URL={old_endpoint}\nOPENAI_API_KEY={old_key}\n",
+        encoding="utf-8",
+    )
+
+    def handler(request):
+        assert request.url.path.endswith("/chat/completions")
+        return httpx.Response(200, json={
+            "id": "chatcmpl-review", "object": "chat.completion", "created": 0,
+            "model": "legacy-model",
+            "choices": [{"index": 0,
+                         "message": {"role": "assistant", "content": answer},
+                         "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+        })
+
+    def legacy_client(*args, **kwargs):
+        client = OpenAI(
+            api_key=old_key, base_url=old_endpoint,
+            http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+            max_retries=0,
+        )
+        client._harness_api_key = old_key
+        client._harness_base_url = old_endpoint
+        client._harness_model = "legacy-model"
+        return client
+
+    monkeypatch.setattr(web_runtime, "create_client", legacy_client)
+    with TestClient(create_app(root, provider_env_file=env_file,
+                               database_path=database), base_url=BASE_URL) as client:
+        started = client.post("/api/runs", json={
+            "prompt": f"Remember {old_key} and {old_endpoint}",
+            "session_id": "redaction-session", "tools": [],
+        })
+        assert started.status_code == 200
+        body = started.json()
+        run_id = body["result"]["run_id"]
+        assert body["result"]["response"] == "Legacy answer mentions [REDACTED] at [REDACTED]."
+        # The live process redacts through its in-memory snapshot; the restart
+        # below must preserve that property without the old snapshot.
+        assert old_key not in client.get("/api/sessions/redaction-session").text
+        assert old_key not in client.get("/api/sessions/redaction-session/messages").text
+
+    # Rotate every configured value and restart against the same database.
+    new_key, new_endpoint = "rotated-canary-9182", "https://current.invalid/v1"
+    env_file.write_text(
+        f"MODEL=current-model\nBASE_URL={new_endpoint}\nOPENAI_API_KEY={new_key}\n",
+        encoding="utf-8",
+    )
+    provider_calls = []
+
+    def current_client(*args, **kwargs):
+        provider_calls.append(1)
+        raise AssertionError("reading history must not open a provider connection")
+
+    monkeypatch.setattr(web_runtime, "create_client", current_client)
+    with TestClient(create_app(root, provider_env_file=env_file,
+                               database_path=database), base_url=BASE_URL) as client:
+        responses = {
+            "sessions": client.get("/api/sessions"),
+            "detail": client.get("/api/sessions/redaction-session"),
+            "messages": client.get("/api/sessions/redaction-session/messages"),
+            "events": client.get("/api/sessions/redaction-session/events/history"),
+            "run": client.get(f"/api/runs/{run_id}"),
+        }
+        for name, response in responses.items():
+            assert response.status_code == 200, name
+            assert old_key not in response.text, name
+            assert old_endpoint not in response.text, name
+        detail = responses["detail"].json()
+        run = responses["run"].json()
+        assert run["result"]["response"] == "Legacy answer mentions [REDACTED] at [REDACTED]."
+        assert any("Legacy answer mentions" in message["content"]
+                   for message in detail["messages"] if message["role"] == "assistant")
+        assert "[REDACTED]" in detail["session"]["title"]
+        assert provider_calls == []
+
+
 def test_subagent_inherits_workspace_write_and_is_not_redispatched(tmp_path, monkeypatch):
     from app.tools.builtin import BuiltinTools
 
@@ -616,3 +707,124 @@ def test_restart_settles_subagent_waiting_approval_without_redispatch(tmp_path, 
         audits = client.get("/api/audit?session_id=restart-subagent").json()["audits"]
         assert [row["action"] for row in audits].count("approval_expired") == 1
         assert executions == [] and not (root / "restart-write.txt").exists()
+
+
+def test_configured_credentials_never_reach_persisted_public_history(tmp_path, monkeypatch):
+    """A live run redacts its locked values; a restart must not lose that.
+
+    The credential is an arbitrary string (no ``sk-``-style pattern), so only the
+    per-turn private values can hide it.  Every persisted public row -- prompt,
+    title, assistant answer, tool projection, approval, event and run snapshot --
+    is read back by a second process whose configuration no longer contains the
+    old values.
+    """
+
+    import httpx
+    from openai import OpenAI
+
+    from app.web import runtime
+
+    root = tmp_path / "root"
+    root.mkdir()
+    database = tmp_path / "credential-restart.db"
+    env = tmp_path / ".env"
+    canary = "local-review-canary-4471"
+    old_endpoint = "https://old-provider.invalid/v1"
+    new_endpoint = "https://new-provider.invalid/v1"
+    env.write_text(f'MODEL="echo-model"\nBASE_URL="{old_endpoint}"\n'
+                   f'OPENAI_API_KEY="{canary}"\n', encoding="utf-8")
+
+    def response(content=None, tool_calls=None):
+        message = {"role": "assistant", "content": content}
+        if tool_calls:
+            message["tool_calls"] = tool_calls
+        return httpx.Response(200, json={
+            "choices": [{"finish_reason": "tool_calls" if tool_calls else "stop",
+                         "message": message}],
+            "usage": {"total_tokens": 2},
+        })
+
+    script = [
+        response(tool_calls=[{
+            "id": "write-secret", "type": "function",
+            "function": {"name": "write_file",
+                         "arguments": json.dumps({"file_path": "canary.txt",
+                                                  "content": f"write {canary}"})},
+        }]),
+        response(content=f"the configured key is {canary} at {old_endpoint}"),
+        response(content="plain follow-up answer"),
+    ]
+    seen = []
+
+    def build_client(config):
+        def complete(request):
+            seen.append((config["api_key"], json.loads(request.content)))
+            return script[min(len(seen) - 1, len(script) - 1)]
+
+        client = OpenAI(api_key=config["api_key"], base_url="https://provider.invalid/v1",
+                        max_retries=0,
+                        http_client=httpx.Client(transport=httpx.MockTransport(complete)))
+        # Mirror the real factory: the locked run reads these attributes back.
+        client._harness_model = config["model"]
+        client._harness_api_key = config["api_key"]
+        client._harness_base_url = config["base_url"]
+        return client
+
+    monkeypatch.setattr(runtime, "client_from_config", build_client)
+
+    run_id = None
+    with TestClient(create_app(root, offline=False, provider_env_file=env,
+                               database_path=database), base_url=BASE_URL) as client:
+        started = client.post("/api/runs", json={
+            "prompt": f"write the key {canary}", "session_id": "redaction",
+            "tools": ["write_file"],
+        }).json()
+        approval = started["pending_approval"]
+        assert started["run_status"] == "waiting_approval"
+        assert client.post(f"/api/approvals/{approval['id']}",
+                           json={"decision": "approved"}).status_code == 200
+        resumed = client.post(f"/api/runs/{started['result']['run_id']}/resume",
+                              json={"approval_id": approval["id"]})
+        assert resumed.status_code == 200 and resumed.json()["result"]["success"] is True
+        # The real tool still receives the raw content; only the public copy is
+        # masked.
+        assert (root / "canary.txt").read_text(encoding="utf-8") == f"write {canary}"
+        run_id = resumed.json()["result"]["run_id"]
+        follow_up = client.post("/api/runs", json={
+            "prompt": "plain follow-up prompt", "session_id": "redaction"})
+        assert follow_up.status_code == 200
+        # Both live projections and the durable rows already hide the values.
+        for path in ("/api/sessions", "/api/sessions/redaction",
+                     "/api/sessions/redaction/messages",
+                     "/api/sessions/redaction/tool-calls",
+                     "/api/sessions/redaction/events/history",
+                     f"/api/runs/{run_id}"):
+            assert canary not in client.get(path).text, path
+            assert old_endpoint not in client.get(path).text, path
+
+    # Rotate the configuration and restart: the old values are gone from the new
+    # process, so only already-redacted rows can keep them out of the history.
+    env.write_text(f'MODEL="echo-model"\nBASE_URL="{new_endpoint}"\n'
+                   'OPENAI_API_KEY="rotated-key"\n', encoding="utf-8")
+    with TestClient(create_app(root, offline=False, provider_env_file=env,
+                               database_path=database), base_url=BASE_URL) as client:
+        paths = ["/api/sessions", "/api/sessions/redaction",
+                 "/api/sessions/redaction/messages",
+                 "/api/sessions/redaction/tool-calls",
+                 "/api/sessions/redaction/turns",
+                 "/api/sessions/redaction/events/history",
+                 "/api/sessions/redaction/approvals",
+                 "/api/sessions/redaction/audit",
+                 f"/api/runs/{run_id}"]
+        for path in paths:
+            body = client.get(path).text
+            assert canary not in body, path
+            assert old_endpoint not in body, path
+            assert "old-provider" not in body, path
+        detail = client.get("/api/sessions/redaction").json()
+        assert "plain follow-up answer" in json.dumps(detail)
+        assert detail["session"]["status"] == "completed"
+        assert detail["tool_calls"][0]["status"] == "completed"
+        assert detail["tool_calls"][0]["arguments"]["file_path"] == "canary.txt"
+        assert detail["tool_calls"][0]["arguments"]["content"] == "[REDACTED]"
+        assert (root / "canary.txt").read_text(encoding="utf-8") == f"write {canary}"

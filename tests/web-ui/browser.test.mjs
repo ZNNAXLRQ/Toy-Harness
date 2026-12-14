@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, statSync } from 'node:fs';
 import { once } from 'node:events';
 import { mkdir, mkdtemp, open, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
@@ -62,6 +62,33 @@ const root = new URL('../../static/', import.meta.url);
 const repo = fileURLToPath(new URL('../../', import.meta.url));
 const mime = { html: 'text/html', css: 'text/css', js: 'application/javascript' };
 
+// The acceptance entry may be re-run against the same checkout.  The launcher
+// below always passes ``--database`` so a run never reads or writes the
+// project's default database (``data/harness.db``); each case records that
+// file's state and asserts it was left exactly as found, which is what proves
+// one run cannot see the previous run's sessions, approvals or subagent runs.
+const projectDatabase = join(repo, 'data', 'harness.db');
+
+function databaseState(path) {
+  try {
+    const info = statSync(path);
+    return { exists: true, size: info.size, mtimeMs: info.mtimeMs };
+  } catch (error) {
+    if (error.code === 'ENOENT') return { exists: false, size: 0, mtimeMs: 0 };
+    throw error;
+  }
+}
+
+// A browser case that just booted its own private database must see no
+// sessions until it creates one; a leftover row means the case inherited the
+// previous acceptance run's records.
+async function sessionIds(origin) {
+  const response = await fetch(`${origin}/api/sessions`);
+  assert.ok(response.ok, `session list failed (${response.status})`);
+  return (await response.json()).sessions.map((session) => session.id);
+}
+
+
 // A fresh worktree has no `.venv`, and the stage entry runs Python right after
 // these tests. Prepare the locked environment once, exactly like the entry script.
 function ensureProjectEnvironment() {
@@ -93,17 +120,31 @@ async function evaluateIn(run, expression) {
   return result.value;
 }
 
-async function offlineServer(t, { profiles = [] } = {}) {
+async function offlineServer(t, { profiles = [], database = null, workspace = null,
+  port: reservedPort = null } = {}) {
   ensureProjectEnvironment();
-  const reservation = createServer().listen(0, '127.0.0.1');
-  await once(reservation, 'listening');
-  const port = reservation.address().port;
-  await new Promise((resolve) => reservation.close(resolve));
+  let port = reservedPort;
+  if (port == null) {
+    const reservation = createServer().listen(0, '127.0.0.1');
+    await once(reservation, 'listening');
+    port = reservation.address().port;
+    await new Promise((resolve) => reservation.close(resolve));
+  }
   const temp = await mkdtemp(join(tmpdir(), 'toy-harness-web-'));
-  const workspace = join(temp, 'workspace');
+  // A restart case reuses both the launch root and the database of the server
+  // it replaces; every other case owns a fresh workspace.
+  const workspacePath = workspace ?? join(temp, 'workspace');
   const logPath = join(temp, 'server.log');
-  await mkdir(workspace);
-  await writeFile(join(workspace, 'hello.txt'), 'hello Web UI');
+  // Every case boots its own SQLite file, so re-running the acceptance suite
+  // never shows the previous run's sessions, approvals or subagent runs.  A
+  // restart case passes the ``database`` path returned by an earlier call to
+  // share exactly that file; nothing else ever shares state.
+  const databasePath = database ?? join(temp, 'state.db');
+  const projectDatabaseBefore = databaseState(projectDatabase);
+  if (workspace === null) {
+    await mkdir(workspacePath);
+    await writeFile(join(workspacePath, 'hello.txt'), 'hello Web UI');
+  }
   // Every test process gets its own managed model settings file.  The browser
   // cases therefore never read or write the checkout's real .env, and a model
   // profile created by a run is removed with this temporary directory.
@@ -115,8 +156,9 @@ async function offlineServer(t, { profiles = [] } = {}) {
   await writeFile(providerEnvFile, `${envLines.join('\n')}\n`, 'utf8');
   const { command, args: commandArgs } = pythonLauncher();
   const log = await open(logPath, 'w');
-  const server = spawn(command, [...commandArgs, 'app.web', '--workspace', workspace,
-    '--offline', '--port', String(port), '--provider-env-file', providerEnvFile],
+  const server = spawn(command, [...commandArgs, 'app.web', '--workspace', workspacePath,
+    '--offline', '--port', String(port), '--provider-env-file', providerEnvFile,
+    '--database', databasePath],
   { cwd: repo, stdio: ['ignore', log.fd, log.fd] });
   let launchError;
   server.once('error', (error) => { launchError = error; });
@@ -135,7 +177,15 @@ async function offlineServer(t, { profiles = [] } = {}) {
       await Promise.race([exited, sleep(10_000)]);
     }
   };
-  t.after(async () => { await stop(); await rm(temp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); });
+  t.after(async () => {
+    await stop();
+    // A browser launcher that fell back to ``database.path`` from
+    // config/config.yaml would create or touch this file; the acceptance suite
+    // must stay isolated from the checkout's default state.
+    assert.deepEqual(databaseState(projectDatabase), projectDatabaseBefore,
+      'the browser launcher must not write the project database');
+    await rm(temp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  });
   const origin = `http://127.0.0.1:${port}`;
   try {
     await until(async () => {
@@ -146,7 +196,7 @@ async function offlineServer(t, { profiles = [] } = {}) {
   } catch (error) {
     throw new Error(`${error.message}\n${(await readFile(logPath, 'utf8')).trim().split(/\r?\n/).slice(-10).join('\n')}`);
   }
-  return { origin, workspace };
+  return { origin, port, workspace: workspacePath, database: databasePath, stop };
 }
 
 const POLL_INTERVAL_MS = 50;
@@ -853,6 +903,9 @@ test('browser: real approval queue survives refresh, resumes once and records de
 }, async (t) => {
   assert.equal(typeof WebSocket, 'function', 'Browser acceptance requires Node.js 22+');
   const { origin, workspace } = await offlineServer(t);
+  // A fresh run owns a fresh SQLite file: a leftover row here would mean the
+  // case inherited the previous acceptance run's approvals.
+  assert.deepEqual(await sessionIds(origin), [], 'a fresh browser run must not inherit earlier sessions');
   const { tab, exceptions } = await browser(t, browserExecutable());
   const run = await tab();
   const evaluate = (expression) => evaluateIn(run, expression);
@@ -947,6 +1000,9 @@ test('browser: real subagent delegation streams, shows the summary and re-querie
 }, async (t) => {
   assert.equal(typeof WebSocket, 'function', 'Browser acceptance requires Node.js 22+');
   const { origin } = await offlineServer(t);
+  // A fresh run owns a fresh SQLite file: a leftover row here would mean the
+  // case inherited the previous acceptance run's subagent runs.
+  assert.deepEqual(await sessionIds(origin), [], 'a fresh browser run must not inherit earlier sessions');
   const { tab, exceptions } = await browser(t, browserExecutable());
   const run = await tab();
   const evaluate = (expression) => evaluateIn(run, expression);
@@ -1032,6 +1088,68 @@ test('browser: real subagent delegation streams, shows the summary and re-querie
   await until(() => text('#subagent-count').then((value) => value === '1 条'), 'workspace scope restores the run');
   assert.match(await text('#subagent-results'), /Offline subagent review complete\./);
   assert.match(await text('#subagent-detail'), /授权工具/);
+  assert.deepEqual(exceptions, []);
+});
+
+test('browser: an explicit shared database survives a restart while a new run stays isolated', {
+  // One cold Chrome launch plus three server boots; the default database is
+  // never touched, so re-running the acceptance suite starts clean every time.
+  timeout: 300_000,
+}, async (t) => {
+  assert.equal(typeof WebSocket, 'function', 'Browser acceptance requires Node.js 22+');
+  // Only this case opts into a shared database, and it owns the directory:
+  // restarting a process against the same file is the point of the check.
+  const shared = await mkdtemp(join(tmpdir(), 'toy-harness-restart-db-'));
+  const database = join(shared, 'state.db');
+  t.after(() => rm(shared, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
+  const first = await offlineServer(t, { database });
+  assert.deepEqual(await sessionIds(first.origin), []);
+  const { tab, exceptions } = await browser(t, browserExecutable());
+  const run = await tab();
+  const evaluate = (expression) => evaluateIn(run, expression);
+  const text = (selector) => evaluate(`document.querySelector(${JSON.stringify(selector)})?.textContent ?? ''`);
+  const ready = (page) => until(() => evaluate(`document.querySelector('#page[data-page="${page}"]:not([hidden])[aria-busy="false"]') !== null`), page);
+  const navigate = async (base, path, page) => {
+    await run('Page.navigate', { url: `${base}${path}` });
+    await ready(page);
+  };
+
+  await navigate(first.origin, '/html/index.html?mode=web#new-session', 'chat');
+  await evaluate('document.querySelector("#message").value = "restart history prompt"; ' +
+    'document.querySelector("#composer").requestSubmit()');
+  await until(() => text('#chat-stream').then((value) => value.includes('Offline demonstration finished')),
+    'first run answer');
+  await until(() => evaluate('!document.querySelector("#send").disabled'), 'first run settled');
+  const sessionId = await evaluate('document.querySelector("#session-history a").dataset.sessionId');
+  assert.ok(sessionId);
+  assert.deepEqual(await sessionIds(first.origin), [sessionId]);
+  await first.stop();
+
+  // Same file, same launch root and same origin, new process: the committed
+  // session and its message are read back (the browser keeps its per-origin
+  // history, exactly like a real service restart).
+  const second = await offlineServer(t, { database, workspace: first.workspace,
+    port: first.port });
+  assert.deepEqual(await sessionIds(second.origin), [sessionId]);
+  try {
+    await navigate(second.origin,
+      `/html/index.html?mode=web&session=${encodeURIComponent(sessionId)}`, 'chat');
+  } catch (error) {
+    const reason = await evaluate('document.querySelector("#error")?.textContent ?? ""')
+      .catch(() => '');
+    throw new Error(`${error.message} :: ${reason}`);
+  }
+  await until(() => text('#chat-stream').then((value) => value.includes('Offline demonstration finished')),
+    'restarted history is readable');
+
+  // A run that did not share that file never sees the restarted history.
+  const third = await offlineServer(t);
+  assert.notEqual(third.database, database);
+  assert.deepEqual(await sessionIds(third.origin), []);
+
+  // Stop every server before the hooks remove their temporary directories.
+  await second.stop();
+  await third.stop();
   assert.deepEqual(exceptions, []);
 });
 

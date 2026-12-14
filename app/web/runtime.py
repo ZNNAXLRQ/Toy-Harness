@@ -672,7 +672,8 @@ class Runtime:
             self._build_subagent_provider,
             approvals=self.subagent_approvals,
             claims=self.claims,
-            run_store=SqliteSubagentRunStore(self.state),
+            run_store=SqliteSubagentRunStore(self.state,
+                                             private_values_for=self._private_values_for),
             usage=self.state,
             audit_sink=self._record_subagent_audit,
         )
@@ -1013,8 +1014,9 @@ class Runtime:
 
     def _record_subagent_audit(self, *, action, actor, session_id, detail=None):
         try:
-            self.state.record_audit(action=action, actor=actor, session_id=session_id,
-                                    detail=detail)
+            self.state.record_audit(
+                action=action, actor=actor, session_id=session_id, detail=detail,
+                private_values=self._private_values_for(session_id))
         except Exception:  # noqa: BLE001 - auditing is best effort for a process-local queue
             pass
 
@@ -1074,8 +1076,9 @@ class Runtime:
             if row is None:
                 try:
                     row = self.state.create_session(
-                        session_id=session_id, title=self.session_title(prompt),
-                        workspace_id=workspace_id)
+                        session_id=session_id,
+                        title=self.session_title(self.public_text(prompt, private_values)),
+                        workspace_id=workspace_id, private_values=private_values)
                 except StateError:
                     if not session_id:
                         raise
@@ -1090,7 +1093,8 @@ class Runtime:
                     raise RunConflict("session directory is unavailable") from None
             tools = self.tools_for(selected_tools, permission, workspace=directory)
             tools.private_values = private_values
-            started = self.state.start_turn(session_id, compose_prompt(prompt, snapshot))
+            started = self.state.start_turn(session_id, compose_prompt(prompt, snapshot),
+                                            private_values)
             run_id = started.turn_id
             recorder = self.state.turn_recorder(
                 session_id, run_id, self._provider_name(provider),
@@ -1391,6 +1395,7 @@ class Runtime:
         cleaned = title.strip()
         if any(ord(char) < 0x20 or ord(char) == 0x7F for char in cleaned):
             raise ValueError("invalid session title")
+        cleaned = self.public_text(cleaned, self._private_values_for(session_id))
         self.state.update_session(session_id, title=cleaned)
         return self.session_snapshot(session_id)["session"]
 
