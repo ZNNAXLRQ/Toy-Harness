@@ -31,6 +31,15 @@ export function mountProviderSettings({ get, save, report }) {
   };
   async function load() {
     const data = await get();
+    // Render only the adapters the server actually reports as buildable.  The
+    // legacy ids stay available so an old .env/profile remains editable.
+    const choices = [...(data.legacy_providers ?? []),
+      ...(data.available_providers ?? [])].map(
+      (item) => new Option(item.label ?? item.id, item.id));
+    if (data.provider && !choices.some((option) => option.value === data.provider)) {
+      choices.push(new Option(data.provider, data.provider));
+    }
+    form.elements.provider.replaceChildren(...choices);
     form.elements.provider.value = data.provider;
     modelSelect.replaceChildren(...(data.available_models ?? []).map((value) => new Option(value, value)), new Option('手填模型', '__custom__'));
     if ((data.available_models ?? []).includes(data.model)) { modelSelect.value = data.model; custom.value = ''; }
@@ -59,8 +68,21 @@ export function mountModelProfiles({ list, create, update, remove, report, offli
   const listNode = $('profile-list');
   const form = $('profile-form');
   const status = $('profile-status');
-  const providerLabels = { 'openai-compatible': 'OpenAI-compatible', 'custom-gateway': '自定义兼容网关' };
+  let providerLabels = {
+    'openai-compatible': 'OpenAI-compatible', 'custom-gateway': '自定义兼容网关',
+    openai: 'OpenAI', deepseek: 'DeepSeek', claude: 'Claude',
+  };
+  let providers = [];
   let profiles = [];
+  const syncProviderChoices = (current) => {
+    const choices = providers.map((item) => new Option(
+      item.label ?? providerLabels[item.id] ?? item.id, item.id));
+    if (current && !choices.some((option) => option.value === current)) {
+      choices.push(new Option(providerLabels[current] ?? current, current));
+    }
+    form.elements.provider.replaceChildren(...choices);
+    form.elements.provider.value = current || choices[0]?.value || 'openai-compatible';
+  };
   const setStatus = (message) => { if (status) status.textContent = message; };
   const closeForm = () => {
     form.hidden = true;
@@ -73,7 +95,7 @@ export function mountModelProfiles({ list, create, update, remove, report, offli
     form.elements.id.value = profile?.id ?? '';
     form.elements.label.value = profile?.label ?? '';
     form.elements.model.value = profile?.model ?? '';
-    form.elements.provider.value = profile?.provider ?? 'openai-compatible';
+    syncProviderChoices(profile?.provider ?? providers[0]?.id ?? 'openai-compatible');
     // The legacy default keeps its fixed label; its model/provider stay editable.
     form.elements.label.readOnly = profile?.default === true;
     form.elements.label.focus();
@@ -140,7 +162,11 @@ export function mountModelProfiles({ list, create, update, remove, report, offli
   };
   async function load() {
     const data = await list();
+    providers = [...(data.legacy_providers ?? []), ...(data.available_providers ?? [])];
+    providerLabels = { ...providerLabels,
+      ...Object.fromEntries(providers.map((item) => [item.id, item.label ?? item.id])) };
     profiles = data.profiles ?? [];
+    syncProviderChoices(profiles[0]?.provider ?? providers[0]?.id ?? 'openai-compatible');
     render();
   }
   return { load };

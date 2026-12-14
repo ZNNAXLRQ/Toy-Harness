@@ -1,11 +1,15 @@
 # 来源：D:/Programs/Python/OOAD/Assignment1/agent.py:normalize_base_url/create_client 及响应解析（227–299 行）。
 # 功能：保留 OpenAI-compatible 调用、超时、usage 和 reasoning_content，增加独立适配器与假 Provider。
 # 后续：异步/流式响应、输出预算和其他供应商；代理沿用进程环境，不硬编码课程地址。
+import asyncio
+import inspect
 import os
 from copy import deepcopy
 from pathlib import Path
+from threading import Lock, Thread
 from urllib.parse import urlsplit
 
+from app.common.api.llm_provider import CompletionRequest
 from app.common.model.runtime import ModelResponse, ToolCall
 
 DEFAULT_MODEL = "deepseek-flash"
@@ -74,3 +78,91 @@ class FakeProvider:
             return next(self.responses)
         except StopIteration as error:
             raise RuntimeError("FakeProvider has no more scripted responses") from error
+
+
+_LOOP_LOCK = Lock()
+_LOOP = None
+
+
+def _adapter_loop():
+    """One long-lived loop for every async adapter client in this process.
+
+    The Web turn engine and its subagent scheduler are synchronous.  A fresh
+    loop per call would leave the SDK's pooled async HTTP client bound to a
+    closed loop, so all adapter coroutines (including ``close``) run on one
+    background loop owned by this module.
+    """
+
+    global _LOOP
+    with _LOOP_LOCK:
+        if _LOOP is None or _LOOP.is_closed():
+            loop = asyncio.new_event_loop()
+            thread = Thread(target=loop.run_forever, name="provider-adapter-loop",
+                            daemon=True)
+            thread.start()
+            _LOOP = loop
+        return _LOOP
+
+
+def run_adapter(coroutine):
+    """Run an adapter coroutine from synchronous Web code."""
+
+    return asyncio.run_coroutine_threadsafe(coroutine, _adapter_loop()).result()
+
+
+def _legacy_response(response) -> ModelResponse:
+    """Project the async adapter contract onto the synchronous Web contract."""
+
+    legacy = ModelResponse(
+        content=getattr(response, "content", None),
+        tool_calls=[ToolCall(str(getattr(call, "id", "") or ""),
+                             str(getattr(call, "name", "") or ""),
+                             str(getattr(call, "arguments", "") or ""))
+                    for call in (getattr(response, "tool_calls", None) or ())],
+        finish_reason=getattr(response, "finish_reason", None),
+        tokens=getattr(response, "tokens", 0) or 0,
+        reasoning_content=getattr(response, "reasoning_content", None),
+    )
+    # Keep vendor metadata available to the usage recorder without adding it to
+    # the historical message shape.  The dataclass accepts dynamic attributes.
+    for name in ("usage", "request_id", "provider", "model"):
+        if hasattr(response, name):
+            setattr(legacy, name, getattr(response, name))
+    return legacy
+
+
+class SyncProviderAdapter:
+    """Expose an async ``LLMProvider`` adapter to the synchronous Web loop.
+
+    The parent turn, its approval resume and every delegated subagent each own
+    one of these wrappers.  Configuration is never read here; the caller passes
+    the already-resolved adapter instance.
+    """
+
+    def __init__(self, provider, *, model=None, adapter=None):
+        self._provider = provider
+        self.adapter = (adapter or getattr(provider, "provider_name", None)
+                        or type(provider).__name__)
+        self.provider = self.adapter
+        self.provider_name = self.adapter
+        self.model = model or getattr(provider, "model", None)
+        self.client = provider
+
+    def complete(self, messages, tools):
+        history = [dict(message) for message in (messages or ())]
+        prefix = []
+        while history and history[0].get("role") == "system":
+            prefix.append(history.pop(0))
+        request = CompletionRequest(prefix=prefix, messages=history,
+                                    tools=list(tools or ()))
+        return _legacy_response(run_adapter(self._provider.complete(request)))
+
+    def close(self):
+        client = getattr(self._provider, "client", None)
+        closer = getattr(client, "close", None)
+        if callable(closer):
+            result = closer()
+            if inspect.isawaitable(result):
+                run_adapter(result)
+        self._provider = None
+        self.client = None

@@ -12,6 +12,7 @@ from uuid import uuid4
 from app.common.api.runtime import LLMProvider
 from app.common.exception import ConflictError, NotFoundError, StateError
 from app.common.model.runtime import ModelResponse, ToolCall, ToolResult
+from app.core.config.settings import ResolvedProvider
 from app.core.loop import (
     ApprovalConflict,
     ApprovalNotFound,
@@ -19,7 +20,13 @@ from app.core.loop import (
     TurnConflict,
     WebTurnEngine,
 )
-from app.core.provider import FakeProvider, OpenAIProvider, normalize_base_url
+from app.core.provider import (
+    FakeProvider,
+    OpenAIProvider,
+    SyncProviderAdapter,
+    normalize_base_url,
+)
+from app.core.provider_adapters.factory import DEFAULT_BASE_URLS, build_provider
 from app.core.subagent import DELEGATABLE_TOOLS, WorkspaceClaims
 from app.state.persistence.workspaces import WorkspaceError
 from app.tools.registry import create_builtin_registry, validate_arguments
@@ -27,8 +34,10 @@ from app.tools.workspace import Workspace
 
 from app.web.provider_settings import (
     ENV_FILE,
+    LEGACY_PROVIDERS,
     ProviderSettingsError,
     effective_config,
+    provider_adapter,
     resolve_profile,
 )
 from app.web.history import (
@@ -779,7 +788,13 @@ class Runtime:
         return _ConnectionSnapshot(base_url=base_url, api_key=api_key, model=model)
 
     def _build_provider(self, tools, profile=None):
-        """Create the per-run provider without changing process-wide settings."""
+        """Create the per-run provider without changing process-wide settings.
+
+        Adapter-native profiles go through the independent factory selected by
+        ``provider`` (``openai`` / ``deepseek`` / ``claude``); legacy
+        ``openai-compatible`` profiles keep the existing synchronous client so
+        old configurations and FakeProvider-based tests stay compatible.
+        """
 
         profile = profile or self.profile_for(None)
         if self.offline:
@@ -792,17 +807,44 @@ class Runtime:
             except Exception:  # noqa: BLE001 - a read-only fake may refuse attributes
                 pass
             return provider, (), None, None
-        client, connection = self._open_connection(profile)
+        if profile.get("provider") in LEGACY_PROVIDERS or not profile.get("adapter"):
+            client, connection = self._open_connection(profile)
+            private_values = connection.private_values()
+            tools.private_values = private_values
+            return OpenAIProvider(client, connection.model), private_values, client, connection
+        try:
+            config = effective_config(self.provider_env_file or ENV_FILE)
+            adapter = provider_adapter(profile.get("provider"))
+            base_url = (profile.get("base_url") or config["base_url"] or "").rstrip("/")
+            resolved = ResolvedProvider(
+                name=profile.get("provider") or adapter,
+                adapter=adapter,
+                api_key=config["api_key"],
+                base_url=base_url or None,
+                model=profile.get("model") or None,
+                timeout_seconds=60.0,
+                max_retries=0,
+            )
+            provider = build_provider(resolved)
+        except Exception:
+            raise ProviderUnavailable from None
+        bridge = SyncProviderAdapter(provider, model=resolved.model, adapter=adapter)
+        connection = _ConnectionSnapshot(
+            base_url=base_url or DEFAULT_BASE_URLS.get(adapter, ""),
+            api_key=config["api_key"], model=bridge.model,
+        )
         private_values = connection.private_values()
         tools.private_values = private_values
-        return OpenAIProvider(client, connection.model), private_values, client, connection
+        return bridge, private_values, bridge, connection
 
     def _build_subagent_provider(self, profile=None, connection=None):
         """Create an isolated provider for one subagent run (fresh script/connection).
 
         A delegated subagent reuses the parent run's locked connection snapshot
         rather than reading the managed settings again: only a new Web turn
-        resolves a new endpoint, credential or model.
+        resolves a new endpoint, credential or model.  Adapter-native profiles
+        build a new adapter/client instance from that snapshot, so parent and
+        subagent never share one mutable SDK client.
         """
 
         profile = profile or self.profile_for(None)
@@ -814,6 +856,33 @@ class Runtime:
             except Exception:  # noqa: BLE001 - scripted providers may be read-only
                 pass
             return provider
+        if profile.get("provider") not in LEGACY_PROVIDERS and profile.get("adapter"):
+            try:
+                adapter = provider_adapter(profile.get("provider"))
+                if connection is None:
+                    # No locked parent run (a standalone scheduler fallback):
+                    # resolve the current server-managed connection once.
+                    config = effective_config(self.provider_env_file or ENV_FILE)
+                    api_key = config["api_key"]
+                    base_url = (profile.get("base_url") or config["base_url"] or "").rstrip("/")
+                    model = profile.get("model") or None
+                else:
+                    api_key = connection.api_key
+                    base_url = (connection.base_url or profile.get("base_url") or "").rstrip("/")
+                    model = connection.model or profile.get("model") or None
+                resolved = ResolvedProvider(
+                    name=profile.get("provider") or adapter,
+                    adapter=adapter,
+                    api_key=api_key,
+                    base_url=base_url or None,
+                    model=model,
+                    timeout_seconds=60.0,
+                    max_retries=0,
+                )
+                provider = build_provider(resolved)
+            except Exception:
+                raise ProviderUnavailable from None
+            return SyncProviderAdapter(provider, model=resolved.model, adapter=adapter)
         if connection is None:
             # No locked parent run (a standalone scheduler fallback): build the
             # one client this provider owns and close it with the provider.
