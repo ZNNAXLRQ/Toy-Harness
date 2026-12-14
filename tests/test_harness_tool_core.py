@@ -7,6 +7,7 @@ Process checks use only ``sys.executable -c`` snippets with no side effects.
 import asyncio
 import gc
 import os
+import socket
 import ssl
 import sys
 import threading
@@ -334,6 +335,35 @@ def _http_tool(server, **overrides):
     return HttpTool(("127.0.0.1",), **options)
 
 
+class _BlockedResolver:
+    """System resolver stand-in that a task cancellation cannot interrupt.
+
+    ``socket.getaddrinfo`` runs on a worker thread, so a time budget has to be
+    enforced by the caller instead of by unwinding the lookup.
+    """
+
+    def __init__(self, address):
+        self.address = address
+        self.started = threading.Event()
+        self.released = threading.Event()
+        self.calls = 0
+
+    def __call__(self, host, port, *args, **kwargs):
+        self.calls += 1
+        self.started.set()
+        if not self.released.wait(5):
+            raise AssertionError("the fake resolver was never released")
+        return [
+            (
+                socket.AF_INET,
+                socket.SOCK_STREAM,
+                socket.IPPROTO_TCP,
+                "",
+                (self.address, port),
+            )
+        ]
+
+
 def test_http_is_disabled_by_default_and_rejects_out_of_scope_requests(http_server):
     port = http_server.server_address[1]
     assert HttpTool().http_get(f"http://127.0.0.1:{port}/ok").status == "error"
@@ -490,6 +520,62 @@ async def test_http_registry_execute_works_inside_a_running_loop(http_server):
         str(item.message) for item in caught if "never awaited" in str(item.message)
     ]
     assert unawaited == []
+
+
+def test_http_sync_call_stops_at_the_deadline_while_dns_is_blocked(http_server):
+    port = http_server.server_address[1]
+    resolver = _BlockedResolver("127.0.0.1")
+    tool = HttpTool(
+        ("blocked.invalid",), allowed_schemes=("http",), timeout=0.2, enabled=True
+    )
+
+    with patch("socket.getaddrinfo", resolver):
+        started = time.monotonic()
+        result = tool.http_get(f"http://blocked.invalid:{port}/ok")
+        elapsed = time.monotonic() - started
+
+        assert result.status == "error"
+        assert "timed out" in result.data
+        assert resolver.started.wait(1), "the fake resolver never ran"
+        # The lookup is still blocked, so the caller must have given up on its
+        # own monotonic deadline instead of waiting for resolver teardown.
+        assert resolver.released.is_set() is False
+        assert elapsed < 0.9
+
+    resolver.released.set()
+    # The late resolver answer must not start a request after the deadline.
+    time.sleep(0.3)
+    assert http_server.requests == []
+
+
+async def test_http_registry_call_in_a_running_loop_stops_at_the_deadline(http_server):
+    port = http_server.server_address[1]
+    resolver = _BlockedResolver("127.0.0.1")
+    tool = HttpTool(
+        ("blocked.invalid",), allowed_schemes=("http",), timeout=0.2, enabled=True
+    )
+    registry = LocalExtensionRegistry(allowed={"http_get"})
+    registry.register(extension_from(tool))
+
+    with patch("socket.getaddrinfo", resolver):
+        started = time.monotonic()
+        result = registry.execute(
+            "review", "http_get", {"url": f"http://blocked.invalid:{port}/ok"}
+        )
+        elapsed = time.monotonic() - started
+
+        assert result.status == "error"
+        assert "timed out" in result.data
+        assert resolver.started.wait(1), "the fake resolver never ran"
+        assert resolver.released.is_set() is False
+        assert elapsed < 0.9
+        # The surrounding loop keeps running after the blocking sync call.
+        await asyncio.sleep(0)
+        assert http_server.requests == []
+
+    resolver.released.set()
+    await asyncio.sleep(0.3)
+    assert http_server.requests == []
 
 
 def test_controlled_process_is_unavailable_without_an_allow_list(workspace):

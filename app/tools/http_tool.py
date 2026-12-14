@@ -9,15 +9,20 @@ Only ``GET`` is supported.  A request is made only when all of these hold:
 
 Redirects are never followed, environment proxies are ignored, credentials in
 URLs are refused, and both the response body and the timeout are bounded.  The
-tool is disabled by default; enabling it requires at least one allowed host.
+timeout is a single monotonic deadline for the whole exchange, starting before
+name resolution, and it is enforced by the synchronous caller as well, so an
+uninterruptible system lookup cannot make a synchronous call overrun.  The tool
+is disabled by default; enabling it requires at least one allowed host.
 
 Tool-directory assembly and approval policy belong to the wiring layer.
 """
 
 import asyncio
 import codecs
+import concurrent.futures
 import re
 import threading
+import time
 from urllib.parse import urlsplit
 
 import httpx
@@ -34,6 +39,8 @@ HTTP_MAX_HEADERS = 8
 HTTP_MAX_HEADER_VALUE_CHARS = 1024
 ALLOWED_REQUEST_HEADERS = frozenset({"accept", "accept-language", "user-agent"})
 DEFAULT_ALLOWED_SCHEMES = ("https",)
+HTTP_MAX_CONCURRENT_REQUESTS = 8
+_HTTP_LOOP_START_TIMEOUT = 5.0
 
 HTTP_SCHEMA = {
     "type": "function",
@@ -99,11 +106,22 @@ class HttpTool:
             return ToolResult("error", f"Invalid HTTP request: {error}")
 
         try:
+            # Building the shared TLS context is setup work, not request work, so
+            # it stays outside the monotonic request budget below.
+            verify = _verify_for(target)
+            loop = _background_loop()
             return _run_coroutine(
-                lambda: self._http_get(target, request_headers, _verify_for(target)),
-                join_timeout=self.timeout + 5.0,
+                loop,
+                lambda: self._http_get(target, request_headers, verify),
+                timeout=self.timeout,
             )
-        except (httpx.HTTPError, OSError, ValueError) as error:
+        except TimeoutError:
+            # ``TimeoutError`` subclasses ``OSError``; match it first so an
+            # exhausted budget keeps its dedicated message.
+            return ToolResult(
+                "error", f"HTTP request timed out after {self.timeout:g} seconds."
+            )
+        except (httpx.HTTPError, OSError, ValueError, RuntimeError) as error:
             return ToolResult("error", f"HTTP request failed: {error}")
 
     async def _http_get(self, target, request_headers, verify):
@@ -161,38 +179,116 @@ class HttpTool:
             )
 
 
-def _run_coroutine(factory, *, join_timeout=None):
-    """Run one coroutine factory to completion from synchronous code.
+_LOOP = None
+_LOOP_LOCK = threading.Lock()
+_SLOTS = threading.BoundedSemaphore(HTTP_MAX_CONCURRENT_REQUESTS)
 
-    ``asyncio.run`` cannot be used when the calling thread already drives an
-    event loop (for example a synchronous extension call made from async code),
-    so that case runs the coroutine on a private worker loop and hands the
-    outcome back to the blocked caller.  The coroutine itself owns the total
-    timeout, leaving the join only as a last-resort guard against a stuck
-    teardown.
+
+def _background_loop():
+    """Return the private event loop that runs HTTP coroutines for sync callers.
+
+    A dedicated loop is needed because ``asyncio.run`` cannot be used from a
+    thread that already drives a loop, and because its ``shutdown_default_executor``
+    step blocks on resolver threads that a cancellation cannot interrupt.  Here
+    the loop keeps living on a daemon thread, so a stalled name lookup never
+    holds the caller or the interpreter shutdown path hostage.
     """
 
+    global _LOOP
+    loop = _LOOP
+    if loop is not None and not loop.is_closed() and loop.is_running():
+        return loop
+    with _LOOP_LOCK:
+        loop = _LOOP
+        if loop is not None and not loop.is_closed() and loop.is_running():
+            return loop
+        loop = asyncio.new_event_loop()
+        # The loop's default executor only ever runs blocking
+        # ``socket.getaddrinfo`` lookups.  Capping it keeps the resolver threads
+        # behind repeated timeouts bounded instead of growing with every call.
+        loop.set_default_executor(
+            concurrent.futures.ThreadPoolExecutor(
+                max_workers=HTTP_MAX_CONCURRENT_REQUESTS,
+                thread_name_prefix="http-resolver",
+            )
+        )
+        ready = threading.Event()
+
+        def serve():
+            asyncio.set_event_loop(loop)
+            loop.call_soon(ready.set)
+            loop.run_forever()
+
+        thread = threading.Thread(target=serve, name="http-get-loop", daemon=True)
+        thread.start()
+        if not ready.wait(_HTTP_LOOP_START_TIMEOUT):
+            raise RuntimeError("HTTP worker loop did not start in time")
+        _LOOP = loop
+    return loop
+
+
+async def _run_and_release(awaitable, release):
+    """Await one coroutine and free its concurrency slot when it really ends."""
+
     try:
-        asyncio.get_running_loop()
-    except RuntimeError:
-        return asyncio.run(factory())
+        return await awaitable
+    finally:
+        release()
 
-    outcome = {}
 
-    def worker():
-        try:
-            outcome["result"] = asyncio.run(factory())
-        except BaseException as error:  # forwarded to the blocked caller below
-            outcome["error"] = error
+def _run_coroutine(loop, factory, *, timeout):
+    """Run one coroutine factory from synchronous code under one deadline.
 
-    thread = threading.Thread(target=worker, name="http-get-sync", daemon=True)
-    thread.start()
-    thread.join(join_timeout)
-    if thread.is_alive():
-        raise TimeoutError("HTTP request did not stop within its timeout budget")
-    if "error" in outcome:
-        raise outcome["error"]
-    return outcome["result"]
+    The budget is measured once on a monotonic clock in the calling thread and
+    covers name resolution, connecting, receiving the response head and reading
+    the body.  When it is spent the caller stops waiting immediately and cancels
+    the request, so a late resolver answer cannot start a request afterwards.
+    The coroutine keeps a bounded worker slot until it actually finishes, which
+    caps how many uninterruptible resolver threads can pile up behind repeated
+    timeouts.
+    """
+
+    deadline = time.monotonic() + timeout
+    if not _SLOTS.acquire(timeout=max(0.0, deadline - time.monotonic())):
+        raise TimeoutError("too many HTTP requests are still finishing")
+
+    release_lock = threading.Lock()
+    held = [True]
+
+    def release():
+        with release_lock:
+            if not held[0]:
+                return
+            held[0] = False
+        _SLOTS.release()
+
+    coroutine = None
+    wrapper = None
+    try:
+        coroutine = factory()
+        wrapper = _run_and_release(coroutine, release)
+        coroutine = None  # ownership moved to the wrapper coroutine
+        future = asyncio.run_coroutine_threadsafe(wrapper, loop)
+        wrapper = None  # ownership moved to the loop
+    except BaseException:
+        for pending in (wrapper, coroutine):
+            if pending is not None:
+                pending.close()
+        release()
+        raise
+
+    try:
+        return future.result(timeout=max(0.0, deadline - time.monotonic()))
+    except (
+        concurrent.futures.TimeoutError,
+        concurrent.futures.CancelledError,
+    ) as error:
+        # Either the budget ran out or the request was cancelled from outside;
+        # both mean no usable response, and the task must not keep going.
+        future.cancel()
+        raise TimeoutError(
+            f"HTTP request did not finish within {timeout:g} seconds"
+        ) from error
 
 
 def _timeout(value):
