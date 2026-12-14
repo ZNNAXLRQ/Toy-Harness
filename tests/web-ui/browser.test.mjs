@@ -1401,8 +1401,9 @@ uvicorn.run(create_app(a.workspace, offline=True, fake_provider_factory=provider
 test('browser: Harness跨模块验收 — SQLite recovery, approval, rollback and delegation', {
   timeout: 240_000,
 }, async (t) => {
-  // Only the model is scripted. Inspect its real input after restarting to
-  // verify the locked project instructions and explicitly selected skill.
+  // Inspect the scripted model's real input after restarting to verify the
+  // locked project instructions and explicitly selected skill.
+  const emptyId = 'harness-cross-module-empty';
   const script = (restarted) => `
 import argparse, json, uvicorn
 from pathlib import Path
@@ -1428,6 +1429,12 @@ class ResumeProvider:
         return ModelResponse(content='Original turn resumed', tokens=5)
 
 if ${restarted ? 'True' : 'False'}:
+    import asyncio
+    from app.state.persistence.store import SqliteStore
+    # The Web API creates sessions on first run. Seed a turnless session via
+    # the store without invoking a second startup recovery on this database.
+    store = SqliteStore(a.database, workspace=a.workspace)
+    asyncio.run(store.create_session(session_id='${emptyId}'))
     providers = iter([ResumeProvider(), offline_provider({'delegate_task'})])
 else:
     providers = iter([
@@ -1480,9 +1487,20 @@ uvicorn.run(create_app(a.workspace, offline=True, fake_provider_factory=lambda: 
   const scoped = (page) => `/html/${page}.html?session=${id}`;
   const summary = (label) => evaluate(`[...document.querySelectorAll('#session-summary dt')]
     .find((node) => node.textContent === ${JSON.stringify(label)})?.nextElementSibling.textContent`);
+  const contextLabels = ['AGENTS.md 版本', '稳定前缀哈希', '技能所属轮次', '本轮技能'];
+  const privateContent = /(?:LOCKED|CHANGED)-(?:PROJECT-RULE|SKILL-BODY)/;
+  const assertContext = async (context, skillLabel) => {
+    assert.deepEqual(await Promise.all(contextLabels.map(summary)), [
+      context.agents_md_version ?? '无记录', context.prefix_hash ?? '无记录',
+      context.turn_id ?? '无记录', skillLabel,
+    ]);
+    assert.doesNotMatch(await text('#page'), privateContent);
+  };
   const send = (prompt) => evaluate(`document.querySelector('#message').value = ${JSON.stringify(prompt)};
     document.querySelector('#composer').requestSubmit()`);
   const tool = (name) => `input[aria-label="${name} 工具开关"]`;
+  await look(scoped('sessions'), 'sessions');
+  assert.equal(await summary('本轮技能'), '未选择技能');
   await look(scoped('tools'), 'tools');
   await click(tool('write_file'));
   await look(scoped('index'), 'chat');
@@ -1494,6 +1512,18 @@ uvicorn.run(create_app(a.workspace, offline=True, fake_provider_factory=lambda: 
   const approval = waiting.approvals.find((row) => row.status === 'pending');
   assert.equal(approval?.tool_name, 'write_file');
   assert.equal(await readFile(note, 'utf8'), 'before approval');
+  const locked = waiting.project_context;
+  assert.deepEqual(locked, {
+    agents_md_version: locked.agents_md_version,
+    prefix_hash: locked.prefix_hash,
+    turn_id: approval.run_id,
+    selected_skills: ['review'],
+  });
+  assert.match(locked.agents_md_version, /^[0-9a-f]{16}$/);
+  assert.match(locked.prefix_hash, /^[0-9a-f]{16}$/);
+  assert.doesNotMatch(JSON.stringify(waiting), privateContent);
+  await look(scoped('sessions'), 'sessions');
+  await assertContext(locked, 'review');
   await first.stop();
   await writeFile(instructions, 'CHANGED-PROJECT-RULE');
   await writeFile(skill, skillText('CHANGED-SKILL-BODY'));
@@ -1504,7 +1534,12 @@ uvicorn.run(create_app(a.workspace, offline=True, fake_provider_factory=lambda: 
   await look(scoped('index'), 'chat');
   assert.match(await text('#chat-stream'), /Initial history answer/);
   assert.match(await text('#chat-stream'), /Use @review and write the note/);
-  await look(scoped('sessions'), 'sessions');
+  await look(scoped('context'), 'sessions');
+  assert.equal(await evaluate('location.pathname'), '/html/sessions.html');
+  await assertContext(locked, 'review');
+  const restarted = await json(detailPath);
+  assert.deepEqual(restarted.project_context, locked);
+  assert.doesNotMatch(JSON.stringify(restarted), privateContent);
   assert.match(await summary('恢复状态'), /可继续未完成轮次/);
   assert.equal(await summary('已报告 Tokens'), '8');
   await look(await href('#session-summary a[href*="approvals.html"]'), 'approvals');
@@ -1519,6 +1554,7 @@ uvicorn.run(create_app(a.workspace, offline=True, fake_provider_factory=lambda: 
   await look(scoped('sessions'), 'sessions');
   assert.equal(await summary('恢复状态'), '没有可恢复的轮次');
   assert.equal(await summary('已报告 Tokens'), '13');
+  await assertContext(locked, 'review');
 
   await look(`${await href('#session-checkpoint-link')}&checkpoint=${encodeURIComponent(pointId)}`, 'checkpoints');
   await until(() => evaluate(`!${query('#rollback-review')}.disabled`), 'rollback plan ready');
@@ -1549,7 +1585,17 @@ uvicorn.run(create_app(a.workspace, offline=True, fake_provider_factory=lambda: 
   await look(scoped('subagents'), 'subagents');
   assert.equal(await evaluate(`${query('#subagent-list [data-subagent-run-id]')}?.dataset.status`), 'success');
   assert.match(await text('#subagent-results'), /Offline subagent review complete/);
-  assert.equal((await json(detailPath)).turns.length, 3, 'continuation does not create a new turn');
+  const delegated = await json(detailPath);
+  assert.equal(delegated.turns.length, 3, 'continuation does not create a new turn');
+  assert.equal(delegated.project_context.turn_id, delegated.turns.at(-1).id);
+  assert.deepEqual(delegated.project_context.selected_skills, []);
+  await look(scoped('sessions'), 'sessions');
+  await assertContext(delegated.project_context, '未选择技能');
+
+  const emptyContext = { agents_md_version: null, prefix_hash: null, turn_id: null, selected_skills: null };
+  assert.deepEqual((await json(`/api/sessions/${emptyId}`)).project_context, emptyContext);
+  await look(`/html/sessions.html?session=${emptyId}`, 'sessions');
+  await assertContext(emptyContext, '无记录');
   assert.deepEqual(exceptions, []);
   await second.stop();
 });

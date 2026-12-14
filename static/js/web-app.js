@@ -374,6 +374,15 @@ function renderSessionDetail(session, detail = null) {
     ?? approvals.findLast((row) => row.resume_required && row.status === 'approved');
   const recoveryLink = approval && operationLink({ id: approval.call_id ?? approval.id,
     session_id: session.id, approvals: [approval], turn_id: approval.run_id });
+  const context = detail?.project_context;
+  const contextEmpty = detail ? '无记录' : '未加载';
+  const skills = context?.selected_skills;
+  const contextRows = [
+    ['AGENTS.md 版本', context?.agents_md_version || contextEmpty],
+    ['稳定前缀哈希', context?.prefix_hash || contextEmpty],
+    ['技能所属轮次', context?.turn_id || contextEmpty],
+    ['本轮技能', skills == null ? contextEmpty : (skills.join('、') || '未选择技能')],
+  ];
   const usage = detail?.usage;
   const usageRows = !usage ? [['模型用量', '未加载']]
     : [
@@ -388,7 +397,7 @@ function renderSessionDetail(session, detail = null) {
     ['实际目录', cwd ?? '—'],
     ['恢复状态', recoveryLink ? el('span', {}, recovery, ' · ',
       el('a', { href: recoveryLink }, '查看审批并继续')) : recovery],
-    ...(session.server ? usageRows : []),
+    ...(session.server ? [...contextRows, ...usageRows] : []),
     ['最近更新', new Date(session.updated_at || Date.now()).toLocaleString()],
   ].flatMap(([key, value]) => [el('dt', {}, key), el('dd', {}, value)]));
   const form = $('session-rename-form');

@@ -829,7 +829,22 @@ class WebState:
         row = self.load_session(session_id)
         if row is None:
             return None
+        # Use the latest persisted turn (also the resumable turn), not the
+        # last item of the paginated history or the current workspace files.
+        turn = self.call("latest_turn", session_id)
+        resume = self.call("load_turn_resume", turn.id) if turn is not None else None
+        skills = _json(getattr(resume, "skills_json", None))
+        selected_skills = None  # No recorded selection (distinct from an empty selection).
+        if isinstance(skills, list):
+            selected_skills = [public_text(name, private_values) for name in skills
+                               if isinstance(name, str)]
         return {
+            "project_context": {
+                "agents_md_version": public_data(row.agents_md_version, private_values),
+                "prefix_hash": public_data(row.prefix_hash, private_values),
+                "turn_id": turn.id if turn is not None else None,
+                "selected_skills": selected_skills,
+            },
             "session": self.public_session_row(row, resumable=resumable,
                                                active=active,
                                                private_values=private_values),
