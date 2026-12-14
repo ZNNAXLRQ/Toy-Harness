@@ -46,6 +46,42 @@ def workspace_key(path):
     return os.path.normcase(os.path.normpath(str(path)))
 
 
+def session_cwd_keys(root, cwd):
+    """Candidate workspace keys for a session's fixed ``cwd``, in priority order.
+
+    Registered workspaces store a canonical absolute ``path_key``.  Sessions
+    written before canonicalization may hold a relative path (for example
+    ``team``) or a canonical absolute path whose directory has since been
+    removed.  The raw key is tried first so a stale canonical path keeps its
+    owner; then the path is joined to the launch root without touching the
+    filesystem; finally the link-checked canonical directory is tried when it
+    still exists.
+    """
+
+    if not isinstance(cwd, (str, os.PathLike)):
+        return ()
+    text = os.fspath(cwd)
+    if not isinstance(text, str) or not text.strip():
+        return ()
+    keys = [workspace_key(text)]
+    lexical = text
+    if not os.path.isabs(lexical):
+        if not root:
+            return tuple(keys)
+        lexical = os.path.join(os.fspath(root), lexical)
+    lexical = workspace_key(os.path.normpath(lexical))
+    if lexical not in keys:
+        keys.append(lexical)
+    try:
+        resolved = workspace_key(_canonical_directory(root, text))
+    except WorkspaceError:
+        pass
+    else:
+        if resolved not in keys:
+            keys.append(resolved)
+    return tuple(keys)
+
+
 def _canonical_directory(root, value):
     """Resolve ``value`` to an existing directory under ``root``.
 
@@ -213,8 +249,9 @@ class WorkspaceStore(Database):
 
         An explicit workspace id wins, then an explicit ``cwd``, then the
         default workspace.  Without a registry entry the launch root remains
-        the implicit fallback.  The chosen path is copied into ``sessions.cwd``
-        and never changes afterwards.
+        the implicit fallback while it exists; a missing launch root is refused
+        exactly like an unavailable default workspace.  The chosen path is
+        copied into ``sessions.cwd`` and never changes afterwards.
         """
 
         if workspace_id is not None:
@@ -233,11 +270,22 @@ class WorkspaceStore(Database):
         if self.workspace:
             try:
                 return str(_canonical_directory(self.workspace, self.workspace))
-            except WorkspaceInvalid:
-                # The configuration may point at a directory that is currently
-                # missing.  Keep the fixed path for history, but the session is
-                # not runnable until session_directory() can resolve it.
-                return os.path.abspath(os.fspath(self.workspace))
+            except WorkspaceError as exc:
+                # A configured launch root that disappeared is as unusable as a
+                # stale default workspace: history stays queryable, new sessions
+                # are refused explicitly instead of pinning an unverified path.
+                raise WorkspaceUnavailable(
+                    f"Workspace directory is unavailable: {self.workspace}"
+                ) from exc
+        return None
+
+    def _workspace_row_for_cwd(self, db, cwd):
+        for key in session_cwd_keys(self.workspace, cwd):
+            row = db.execute(
+                "SELECT * FROM workspaces WHERE path_key=?", (key,)
+            ).fetchone()
+            if row is not None:
+                return row
         return None
 
     @operation()
@@ -247,34 +295,30 @@ class WorkspaceStore(Database):
         session = require(db, "sessions", session_id)
         if not session.cwd:
             return None
-        row = db.execute(
-            "SELECT * FROM workspaces WHERE path_key=?",
-            (workspace_key(session.cwd),),
-        ).fetchone()
-        if row is None:
-            # Legacy rows may predate canonicalization but still use a
-            # directory inside the launch root.
-            try:
-                target = _canonical_directory(self.workspace, session.cwd)
-            except WorkspaceError:
-                return None
-            row = db.execute(
-                "SELECT * FROM workspaces WHERE path_key=?",
-                (workspace_key(target),),
-            ).fetchone()
-        return self._decorate(row)
+        return self._decorate(self._workspace_row_for_cwd(db, session.cwd))
 
     @operation()
     def list_workspace_sessions(self, db, workspace_id, *, limit=50):
         row = require(db, "workspaces", workspace_id)
-        return [
-            session
-            for session in db.execute(
-                """SELECT * FROM sessions WHERE cwd IS NOT NULL
-                ORDER BY updated_at DESC, rowid DESC"""
-            ).fetchall()
-            if workspace_key(session.cwd) == row.path_key
-        ][:limit]
+        if limit is not None and limit <= 0:
+            return []
+        keys = {}
+        sessions = []
+        for session in db.execute(
+            """SELECT * FROM sessions WHERE cwd IS NOT NULL
+            ORDER BY updated_at DESC, rowid DESC"""
+        ).fetchall():
+            candidates = keys.get(session.cwd)
+            if candidates is None:
+                candidates = keys[session.cwd] = session_cwd_keys(
+                    self.workspace, session.cwd
+                )
+            if row.path_key not in candidates:
+                continue
+            sessions.append(session)
+            if limit is not None and len(sessions) >= limit:
+                break
+        return sessions
 
     @operation()
     def session_directory(self, db, session_id):
@@ -310,6 +354,7 @@ __all__ = [
     "WorkspaceInvalid",
     "WorkspaceStore",
     "WorkspaceUnavailable",
+    "session_cwd_keys",
     "workspace_key",
     "workspace_view",
 ]

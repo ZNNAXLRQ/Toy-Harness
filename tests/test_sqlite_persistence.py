@@ -166,8 +166,14 @@ async def test_independent_stores_claim_once_and_recover_unknown(tmp_path):
 async def test_factory_opens_configured_database(tmp_path):
     settings = HarnessSettings()
     settings.database.path = str(tmp_path / "configured.db")
+    # The configured launch root must exist: a missing one is refused like a
+    # stale default workspace rather than silently pinned as a session cwd.
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    settings.workspace.path = str(workspace)
     state, _ = create_stores(settings)
     session = await state.create_session(title="factory")
+    assert session.cwd == str(workspace.resolve())
     reopened, _ = create_stores(settings)
     assert (await reopened.load_session(session.id)).title == "factory"
 

@@ -173,6 +173,10 @@ async def test_sessions_keep_their_workspace_when_default_changes(tmp_path):
         by_cwd.id,
         second.id,
     ]
+    # Matching happens in the existing time order before the limit is applied.
+    assert [
+        row.id for row in await reopened.list_workspace_sessions(a.id, limit=1)
+    ] == [explicit.id]
 
     with pytest.raises(WorkspaceInvalid):
         await store.create_session(workspace_id=a.id, cwd=beta)
@@ -197,6 +201,48 @@ async def test_registration_after_session_claims_existing_history(tmp_path):
     assert workspace_view(owner)["default"] is False
 
 
+async def test_legacy_relative_cwd_keeps_owner_and_listing(tmp_path):
+    root = create_workspace_root(tmp_path)
+    team_dir = root / "team"
+    team_dir.mkdir()
+    path = tmp_path / "state.db"
+    store = SqliteStore(path, workspace=root)
+    session = await store.create_session(title="legacy")
+    await store.append_message(session.id, "user", "old history")
+    other = await store.create_session(title="other")
+    # An older build stored the directory relative to the launch root.
+    with sqlite3.connect(path) as db:
+        db.execute("UPDATE sessions SET cwd='team' WHERE id=?", (session.id,))
+    team = await store.register_workspace(team_dir, name="Team")
+    launch = await store.register_workspace(root, name="Launch root")
+
+    reopened = SqliteStore(path, workspace=root)
+    owner = await reopened.workspace_for_session(session.id)
+    assert (owner.id, owner.available) == (team.id, True)
+    assert [row.id for row in await reopened.list_workspace_sessions(team.id)] == [
+        session.id
+    ]
+    launch_ids = [row.id for row in await reopened.list_workspace_sessions(launch.id)]
+    assert session.id not in launch_ids
+    assert other.id in launch_ids
+    assert (await reopened.workspace_for_session(other.id)).id == launch.id
+    assert [message.content for message in await reopened.list_messages(session.id)] == [
+        "old history"
+    ]
+
+    # A relative legacy path whose directory vanished keeps its owner and its
+    # listing, but cannot run.
+    team_dir.rmdir()
+    stale = await reopened.workspace_for_session(session.id)
+    assert (stale.id, stale.available) == (team.id, False)
+    assert [row.id for row in await reopened.list_workspace_sessions(team.id)] == [
+        session.id
+    ]
+    assert await reopened.session_runnable(session.id) is False
+    with pytest.raises(WorkspaceUnavailable):
+        await reopened.session_directory(session.id)
+
+
 async def test_invalid_directory_keeps_history_but_refuses_new_runs(tmp_path):
     root = create_workspace_root(tmp_path)
     alpha = root / "alpha"
@@ -215,6 +261,10 @@ async def test_invalid_directory_keeps_history_but_refuses_new_runs(tmp_path):
     ]
     owner = await store.workspace_for_session(session.id)
     assert (owner.id, owner.available) == (row.id, False)
+    # A stale canonical absolute path keeps a queryable owner and listing.
+    assert [item.id for item in await store.list_workspace_sessions(row.id)] == [
+        session.id
+    ]
     assert await store.session_runnable(session.id) is False
     with pytest.raises(WorkspaceUnavailable):
         await store.session_directory(session.id)
@@ -234,6 +284,40 @@ async def test_invalid_directory_keeps_history_but_refuses_new_runs(tmp_path):
     alpha.mkdir()
     assert await store.session_runnable(session.id) is True
     assert (await store.list_workspaces())[0].available is True
+
+
+async def test_missing_implicit_root_refuses_new_sessions_and_keeps_history(tmp_path):
+    root = create_workspace_root(tmp_path)
+    path = tmp_path / "state.db"
+    store = SqliteStore(path, workspace=root)
+    session = await store.create_session(title="implicit")
+    await store.append_message(session.id, "user", "keep this history")
+    with sqlite3.connect(path) as db:
+        assert db.execute("SELECT count(*) FROM workspaces").fetchone()[0] == 0
+        before = db.execute("SELECT count(*) FROM sessions").fetchone()[0]
+
+    root.rmdir()
+
+    # A missing launch root without a default registry entry is refused exactly
+    # like a stale default workspace.
+    with pytest.raises(WorkspaceUnavailable):
+        await store.create_session(title="new")
+    with sqlite3.connect(path) as db:
+        assert db.execute("SELECT count(*) FROM sessions").fetchone()[0] == before
+    assert len(await store.list_sessions()) == before
+    assert [message.content for message in await store.list_messages(session.id)] == [
+        "keep this history"
+    ]
+    assert (await store.load_session(session.id)).cwd == str(root.resolve())
+    assert await store.session_runnable(session.id) is False
+    with pytest.raises(WorkspaceUnavailable):
+        await store.session_directory(session.id)
+    assert (await store.workspace_for_session(session.id)) is None
+
+    # A state-only database without any launch root keeps its independent
+    # contract and can still create sessions.
+    plain = SqliteStore(tmp_path / "plain.db")
+    assert (await plain.create_session(title="independent")).cwd is None
 
 
 async def test_outside_file_traversal_and_links_are_rejected(tmp_path):
