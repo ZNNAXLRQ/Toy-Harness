@@ -792,6 +792,7 @@ class Runtime:
         self.rollback = RollbackManager(
             self.state,
             self.workspace,
+            workspace_for=self._rollback_workspace,
             claims=self.claims,
             text_for=self._rollback_text,
             audit_sink=self._record_rollback_audit,
@@ -1179,8 +1180,25 @@ class Runtime:
         except Exception:  # noqa: BLE001 - auditing is best effort for a process-local queue
             pass
 
-    def _rollback_text(self, session_id, value):
-        return public_text(value, self._private_values_for(session_id))
+    def _rollback_workspace(self, session_id):
+        """Canonical directory owned by one session, or None when unavailable."""
+
+        try:
+            directory = self.state.session_directory(session_id)
+        except Exception:  # noqa: BLE001 - no fallback to the launch root
+            return None
+        if not directory:
+            return None
+        try:
+            return Workspace(directory)
+        except (OSError, TypeError, ValueError):
+            return None
+
+    def _rollback_text(self, session_id, value, run_id=None):
+        values = self._private_values_for(session_id)
+        if run_id is not None:
+            values = _merge_private(values, self._private_values_for_turn(run_id))
+        return public_text(value, values)
 
     def _record_rollback_audit(self, *, session_id, actor, detail, payload):
         try:
@@ -1315,7 +1333,7 @@ class Runtime:
                 stored_id = f"{run_id}:{call_id}"
                 compensation_id = self.rollback.prepare_write(
                     session_id, run_id=run_id, call_id=stored_id,
-                    tool_name=name, arguments=arguments)
+                    tool_name=name, arguments=arguments, workspace=directory)
                 if compensation_id:
                     with compensation_lock:
                         compensation_ids[stored_id] = compensation_id
@@ -1325,7 +1343,8 @@ class Runtime:
                 with compensation_lock:
                     compensation_id = compensation_ids.pop(stored_id, None)
                 if compensation_id:
-                    self.rollback.record_result(compensation_id, result)
+                    self.rollback.record_result(
+                        compensation_id, result, workspace=directory)
 
             tools.write_guard = guard
             tools.write_sink = sink

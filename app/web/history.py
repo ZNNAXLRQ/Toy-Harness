@@ -609,8 +609,17 @@ class WebState:
     def record_rollback_action(self, action_id, **fields):
         return self.call("record_rollback_action", action_id, **fields)
 
+    def finish_rollback_action(self, action_id, **fields):
+        return self.call("finish_rollback_action", action_id, **fields)
+
     def list_rollback_actions(self, session_id, *, checkpoint_id=None):
         return self.call("list_rollback_actions", session_id, checkpoint_id=checkpoint_id)
+
+    def open_rollback_action(self, compensation_id):
+        return self.call("open_rollback_action", compensation_id)
+
+    def list_open_rollback_actions(self):
+        return self.call("list_open_rollback_actions")
 
     def record_rollback(self, *, session_id, actor, detail=None, payload=None,
                         private_values=()):

@@ -114,6 +114,7 @@ class RollbackManager:
         storage,
         workspace,
         *,
+        workspace_for=None,
         claims=None,
         text_for=None,
         audit_sink=None,
@@ -121,19 +122,74 @@ class RollbackManager:
     ):
         self.storage = storage
         self.workspace = workspace if isinstance(workspace, Workspace) else Workspace(workspace)
+        # Kept for compatibility only: session writes/rollbacks always resolve
+        # the owning session's canonical directory and never fall back to the
+        # launch root.
         self.writer = FileWrite(self.workspace)
+        self._workspace_for = workspace_for
         self.claims = claims
         self._text_for = text_for or (lambda session_id, value: redact(str(value)))
         self._audit_sink = audit_sink
         self._claim_timeout = claim_timeout
         self._lock = RLock()
 
+    # --- session workspace binding ------------------------------------
+    def _resolve_workspace(self, session_id, workspace=None):
+        if workspace is not None:
+            try:
+                return workspace if isinstance(workspace, Workspace) else Workspace(workspace)
+            except (OSError, TypeError, ValueError):
+                return None
+        if self._workspace_for is not None:
+            try:
+                resolved = self._workspace_for(session_id)
+            except Exception:  # noqa: BLE001 - unavailable stays unavailable
+                return None
+            if isinstance(resolved, Workspace):
+                return resolved
+            if not resolved:
+                return None
+            try:
+                return Workspace(resolved)
+            except (OSError, TypeError, ValueError):
+                return None
+        resolver = getattr(self.storage, "session_directory", None)
+        if not callable(resolver):
+            return None
+        try:
+            directory = resolver(session_id)
+        except Exception:  # noqa: BLE001 - never fall back to the launch root
+            return None
+        if not directory:
+            return None
+        try:
+            return Workspace(directory)
+        except (OSError, TypeError, ValueError):
+            return None
+
+    def _writer_for(self, session_id, workspace=None):
+        target = self._resolve_workspace(session_id, workspace)
+        return FileWrite(target) if target is not None else None
+
+    def _row_writer(self, row):
+        session_id = getattr(row, "session_id", None)
+        if not session_id:
+            return None
+        return self._writer_for(session_id)
+
     # --- public projections -------------------------------------------
-    def _text(self, session_id, value):
+    def _text(self, session_id, value, run_id=None):
         if value is None:
             return None
         try:
+            if run_id is not None:
+                return self._text_for(session_id, str(value), run_id=run_id)
             return self._text_for(session_id, str(value))
+        except TypeError:
+            try:
+                return self._text_for(session_id, str(value))
+            except Exception:  # noqa: BLE001 - a redactor failure must not leak
+                return "[REDACTED]"
         except Exception:  # noqa: BLE001 - a redactor failure must not leak
             return "[REDACTED]"
 
@@ -142,17 +198,58 @@ class RollbackManager:
         detail = _loads(getattr(row, "detail", None)) or {}
         return detail
 
+    @staticmethod
+    def _state(row):
+        return _loads(getattr(row, "state_json", None)) or {}
+
+    def _public_path(self, row):
+        """The persisted, server-redacted path; legacy rows hide it."""
+
+        detail = self._detail(row)
+        if "public_file_path" in detail:
+            value = detail.get("public_file_path")
+            return value if isinstance(value, str) and value else None
+        state = self._state(row)
+        if "public_target" in state:
+            value = state.get("public_target")
+            return value if isinstance(value, str) and value else None
+        return None
+
+    def _merge_public(self, row, detail):
+        """Keep a safe public path in backend detail and drop legacy raw paths."""
+
+        merged = dict(detail or {})
+        merged.pop("file_path", None)
+        public = self._public_path(row)
+        if public is not None:
+            merged["public_file_path"] = public
+        else:
+            merged.pop("public_file_path", None)
+        return merged
+
     def checkpoint_view(self, row):
-        state = _loads(getattr(row, "state_json", None)) or {}
+        state = self._state(row)
+        kind = state.get("kind") or "checkpoint"
+        if kind == "write":
+            target = state.get("public_target")
+            if not isinstance(target, str) or not target:
+                target = None
+            # A legacy write row without a persisted safe path hides both the
+            # target and the description that may embed it.
+            description = row.description if target is not None else None
+        else:
+            target = None
+            description = (self._text(row.session_id, row.description)
+                           if row.description else None)
         return {
             "id": row.id,
             "session_id": row.session_id,
             "seq": row.seq,
-            "description": self._text(row.session_id, row.description),
+            "description": description,
             "created_at": row.created_at,
-            "kind": state.get("kind") or "checkpoint",
+            "kind": kind,
             "phase": getattr(row, "next_phase", None),
-            "target": self._text(row.session_id, state.get("target")),
+            "target": target,
             "call_id": state.get("call_id"),
             "tool_name": state.get("tool_name"),
         }
@@ -175,7 +272,8 @@ class RollbackManager:
         return self.checkpoint_view(checkpoint_row)
 
     # --- write-before / write-after ledger ----------------------------
-    def prepare_write(self, session_id, *, run_id, call_id, tool_name, arguments):
+    def prepare_write(self, session_id, *, run_id, call_id, tool_name, arguments,
+                      workspace=None):
         """Persist a checkpoint + prepared recovery row before a write runs."""
         if tool_name not in REVERSIBLE_TOOLS:
             return None
@@ -187,22 +285,31 @@ class RollbackManager:
             raise WriteCheckpointError("invalid_write_arguments")
         if not isinstance(content, str):
             raise WriteCheckpointError("invalid_write_arguments")
-        prepared = self.writer.prepare(file_path)
+        writer = self._writer_for(session_id, workspace)
+        if writer is None:
+            raise WriteCheckpointError("session_workspace_unavailable")
+        prepared = writer.prepare(file_path)
         if prepared.status != "success" or not isinstance(prepared.data, dict):
             raise WriteCheckpointError("write_target_unavailable")
         target = prepared.data.get("file_path")
+        if not isinstance(target, str) or not target:
+            raise WriteCheckpointError("write_target_unavailable")
         before_version = prepared.data.get("version")
+        public_target = self._text(session_id, target, run_id=run_id)
+        if not isinstance(public_target, str) or not public_target:
+            public_target = "[REDACTED]"
         state = {
             "kind": "write",
             "call_id": call_id,
             "tool_name": tool_name,
             "target": target,
+            "public_target": public_target,
             "before_version": before_version,
             "before_exists": prepared.data.get("exists"),
             "expected_content_hash": hashlib.sha256(
                 content.encode("utf-8")).hexdigest(),
         }
-        description = self._text(session_id, f"before write {target}")
+        description = f"before write {public_target}"
         try:
             _, compensation = self.storage.start_write(
                 session_id,
@@ -214,35 +321,52 @@ class RollbackManager:
                 pre_version=before_version,
                 state_json=json.dumps(state, ensure_ascii=False),
                 description=description,
+                detail=json.dumps({"public_file_path": public_target},
+                                  ensure_ascii=False),
             )
         except Exception as error:  # noqa: BLE001 - never write without a ledger row
             raise WriteCheckpointError("checkpoint_unavailable") from error
         return compensation.id
 
-    def record_result(self, compensation_id, result):
+    def record_result(self, compensation_id, result, *, workspace=None):
         """Persist the receipt / non-applied outcome of one prepared write."""
         if not compensation_id:
             return None
+        row = None
+        try:
+            row = self.storage.load_compensation(compensation_id)
+        except Exception:  # noqa: BLE001 - fall through to a conservative outcome
+            row = None
+        session_id = getattr(row, "session_id", None) if row is not None else None
+        existing = self._merge_public(row, {}) if row is not None else {}
+        public_path = existing.get("public_file_path")
+        writer = (self._writer_for(session_id, workspace)
+                  if session_id else None)
         receipt = getattr(result, "receipt", None)
         data = result.data if isinstance(result.data, dict) else {}
         if result.status == "success" and receipt:
-            preview = self.writer.preview_rollback(receipt)
-            if preview.status == "success" and isinstance(preview.data, dict):
-                detail = {
-                    "file_path": preview.data.get("file_path"),
-                    "action": preview.data.get("action"),
-                }
+            if writer is None:
+                status = "unknown"
+                detail = {"code": "workspace_unavailable"}
             else:
-                code = (preview.data.get("code")
-                        if isinstance(preview.data, dict) else "unverified_write")
-                detail = {"code": code or "unverified_write"}
-            status = "applied"
+                preview = writer.preview_rollback(receipt)
+                if preview.status == "success" and isinstance(preview.data, dict):
+                    # Never derive the public path from the raw receipt when a
+                    # legacy row lacks the persisted safe field; it stays hidden.
+                    detail = {"action": preview.data.get("action")}
+                else:
+                    code = (preview.data.get("code")
+                            if isinstance(preview.data, dict) else "unverified_write")
+                    detail = {"code": code or "unverified_write"}
+                status = "applied"
         elif result.status == "success":
             status = "unknown"
             detail = {"code": "missing_receipt"}
         else:
             status, detail = self._failed_result_status(
                 compensation_id, data.get("code") or "write_not_applied")
+        if public_path:
+            detail["public_file_path"] = public_path
         try:
             return self.storage.finish_write(
                 compensation_id, status=status, receipt=receipt,
@@ -258,33 +382,50 @@ class RollbackManager:
             return "unknown", {"code": "unverified_write"}
         if row is None:
             return "unknown", {"code": "unverified_write"}
+        existing = self._merge_public(row, {})
+        writer = self._row_writer(row)
         target = getattr(row, "target", None)
+        if writer is None:
+            detail = {"code": "workspace_unavailable"}
+            detail.update(existing)
+            return "unknown", detail
         if not isinstance(target, str) or not target:
-            return "unknown", {"code": "unverified_write"}
-        prepared = self.writer.prepare(target)
+            detail = {"code": "unverified_write"}
+            detail.update(existing)
+            return "unknown", detail
+        prepared = writer.prepare(target)
         if prepared.status == "success" and isinstance(prepared.data, dict):
             if prepared.data.get("version") == getattr(row, "pre_version", None):
-                return "not_applied", {"code": code}
-        return "unknown", {"code": "unverified_write"}
+                detail = {"code": code}
+                detail.update(existing)
+                return "not_applied", detail
+        detail = {"code": "unverified_write"}
+        detail.update(existing)
+        return "unknown", detail
 
     def reconcile(self):
-        """Classify write-before rows left by a previous process."""
+        """Classify write-before rows and settle open rollback attempts."""
         for row in self.storage.list_prepared_compensations():
-            status, detail, receipt = self._reconcile_row(row)
             try:
+                status, detail, receipt = self._reconcile_row(row)
+                detail = self._merge_public(row, detail)
                 self.storage.finish_write(
                     row.id, status=status, receipt=receipt,
                     detail=json.dumps(detail, ensure_ascii=False))
             except Exception:  # noqa: BLE001 - best effort at startup
                 continue
+        self._reconcile_attempts()
 
     def _reconcile_row(self, row):
-        state = _loads(getattr(row, "state_json", None)) or {}
+        state = self._state(row)
         target = state.get("target") or getattr(row, "target", None)
         before_version = state.get("before_version") or getattr(row, "pre_version", None)
+        writer = self._row_writer(row)
+        if writer is None:
+            return "unknown", {"code": "workspace_unavailable"}, None
         if not isinstance(target, str) or not target:
             return "unknown", {"code": "target_unavailable"}, None
-        prepared = self.writer.prepare(target)
+        prepared = writer.prepare(target)
         if prepared.status != "success" or not isinstance(prepared.data, dict):
             return "unknown", {"code": "target_unavailable"}, None
         current = prepared.data.get("version")
@@ -301,10 +442,9 @@ class RollbackManager:
             except Exception:  # noqa: BLE001 - absence means unknown
                 receipt = None
         if receipt:
-            preview = self.writer.preview_rollback(receipt)
+            preview = writer.preview_rollback(receipt)
             if preview.status == "success" and isinstance(preview.data, dict):
                 return "applied", {
-                    "file_path": preview.data.get("file_path"),
                     "action": preview.data.get("action"),
                 }, receipt
             code = (preview.data.get("code")
@@ -314,6 +454,127 @@ class RollbackManager:
                 # later rollback to report a conflict instead of overwriting.
                 return "applied", {"code": code or "rollback_conflict"}, receipt
         return "unknown", {"code": "unverified_write"}, None
+
+    # --- interrupted rollback attempts --------------------------------
+    @staticmethod
+    def _matches_before(current, before):
+        if before is None:
+            return current is None
+        return current is not None and (
+            current.data, current.mode, current.modified_ns
+        ) == (before.data, before.mode, before.modified_ns)
+
+    def _action_detail(self, action, status, code):
+        try:
+            parsed = _loads(getattr(action, "detail", None)) or {}
+        except Exception:  # noqa: BLE001
+            parsed = {}
+        detail = dict(parsed)
+        detail["action_id"] = getattr(action, "id", None)
+        if getattr(action, "compensation_id", None):
+            detail["compensation_id"] = action.compensation_id
+        detail["status"] = status
+        detail["code"] = code
+        return detail
+
+    def _finish_action(self, action_id, *, status, code=None, detail=None):
+        finisher = getattr(self.storage, "finish_rollback_action", None)
+        if not callable(finisher):
+            return None
+        return finisher(action_id, status=status, code=code, detail=detail)
+
+    def _reconcile_attempt(self, action):
+        """Resolve one persisted compensation attempt without touching files."""
+
+        compensation_id = getattr(action, "compensation_id", None)
+        if not compensation_id:
+            return "unknown"
+        try:
+            row = self.storage.load_compensation(compensation_id)
+        except Exception:  # noqa: BLE001
+            return "unknown"
+        if row is None:
+            return "unknown"
+        if getattr(row, "status", None) == "reverted":
+            detail = self._action_detail(action, "reverted", None)
+            try:
+                self._finish_action(action.id, status="reverted", code=None,
+                                    detail=json.dumps(detail, ensure_ascii=False))
+            except Exception:  # noqa: BLE001
+                pass
+            return "reverted"
+        if getattr(row, "status", None) != "applied":
+            return "unknown"
+        receipt = self._receipt(row)
+        writer = self._row_writer(row)
+        if not receipt or writer is None:
+            return "unknown"
+        try:
+            path, before, written = writer._read_receipt(receipt)
+            current = _snapshot(path)
+        except Exception:  # noqa: BLE001 - leave the attempt open and unknown
+            return "unknown"
+        if self._matches_before(current, before):
+            detail = self._merge_public(row, self._detail(row))
+            detail["reverted"] = True
+            try:
+                self.storage.finish_write(
+                    compensation_id, status="reverted",
+                    detail=json.dumps(detail, ensure_ascii=False))
+            except Exception:  # noqa: BLE001 - retry can conclude later
+                return "unknown"
+            return "reverted"
+        if current is not None and current.fingerprint() == written:
+            # The previous attempt never changed the file; it stays applied and
+            # a later rollback may safely try again.
+            code = "rollback_interrupted"
+            detail = self._action_detail(action, "failed", code)
+            try:
+                self._finish_action(action.id, status="failed", code=code,
+                                    detail=json.dumps(detail, ensure_ascii=False))
+            except Exception:  # noqa: BLE001
+                pass
+            return "retryable"
+        # External modification after an unconfirmed attempt: keep unknown and
+        # never overwrite.
+        if (getattr(action, "status", None) != "unknown"
+                or getattr(action, "code", None) != "rollback_unverified"):
+            code = "rollback_unverified"
+            detail = self._action_detail(action, "unknown", code)
+            try:
+                self._finish_action(action.id, status="unknown", code=code,
+                                    detail=json.dumps(detail, ensure_ascii=False))
+            except Exception:  # noqa: BLE001
+                pass
+        return "unknown"
+
+    def _reconcile_attempts(self, session_id=None):
+        lister = getattr(self.storage, "list_open_rollback_actions", None)
+        if not callable(lister):
+            return
+        try:
+            attempts = lister()
+        except Exception:  # noqa: BLE001 - history stays available
+            return
+        for action in attempts:
+            if session_id is not None and getattr(action, "session_id", None) != session_id:
+                continue
+            try:
+                self._reconcile_attempt(action)
+            except Exception:  # noqa: BLE001 - one failed row must not block others
+                continue
+
+    def _open_attempt(self, row):
+        compensation_id = getattr(row, "id", None)
+        if not compensation_id:
+            return None
+        getter = getattr(self.storage, "open_rollback_action", None)
+        if callable(getter):
+            try:
+                return getter(compensation_id)
+            except Exception:  # noqa: BLE001
+                return None
+        return None
 
     # --- checkpoint ownership and selection ---------------------------
     def _checkpoint(self, session_id, checkpoint_id):
@@ -353,7 +614,7 @@ class RollbackManager:
 
     def _plan_item(self, row) -> RollbackPlanItem:
         detail = self._detail(row)
-        file_path = detail.get("file_path") or getattr(row, "target", None)
+        file_path = self._public_path(row)
         action = detail.get("action")
         code = detail.get("code")
         status = getattr(row, "status", None)
@@ -371,15 +632,27 @@ class RollbackManager:
             return RollbackPlanItem(row.id, row.call_id, row.tool_name,
                                     file_path, action, "unknown",
                                     code or "unverified_write")
+        attempt = self._open_attempt(row)
+        if attempt is not None:
+            attempt_code = (getattr(attempt, "code", None)
+                            or "rollback_unverified")
+            return RollbackPlanItem(row.id, row.call_id, row.tool_name,
+                                    file_path, action, "unknown",
+                                    attempt_code, self._receipt(row))
         receipt = self._receipt(row)
         if not receipt:
             return RollbackPlanItem(row.id, row.call_id, row.tool_name,
                                     file_path, action, "unknown", "missing_receipt")
-        preview = self.writer.preview_rollback(receipt)
+        writer = self._row_writer(row)
+        if writer is None:
+            return RollbackPlanItem(row.id, row.call_id, row.tool_name,
+                                    file_path, action, "unavailable",
+                                    "workspace_unavailable", receipt)
+        preview = writer.preview_rollback(receipt)
         if preview.status == "success" and isinstance(preview.data, dict):
             return RollbackPlanItem(
                 row.id, row.call_id, row.tool_name,
-                preview.data.get("file_path") or file_path,
+                file_path,
                 preview.data.get("action") or action,
                 "ready", None, receipt,
             )
@@ -399,7 +672,7 @@ class RollbackManager:
             "compensation_id": item.compensation_id,
             "call_id": self._text(session_id, _display_call_id(item.call_id)),
             "tool_name": item.tool_name,
-            "file_path": self._text(session_id, item.file_path),
+            "file_path": item.file_path,
             "action": item.action,
             "status": item.status,
             "code": item.code,
@@ -424,16 +697,29 @@ class RollbackManager:
                 plan.append(self._plan_item(row))
                 continue
             detail = self._detail(row)
-            file_path = detail.get("file_path") or getattr(row, "target", None)
+            file_path = self._public_path(row)
             action = detail.get("action")
+            attempt = self._open_attempt(row)
+            if attempt is not None:
+                plan.append(RollbackPlanItem(
+                    row.id, row.call_id, row.tool_name, file_path, action,
+                    "unknown", getattr(attempt, "code", None) or "rollback_unverified",
+                    self._receipt(row)))
+                continue
             receipt = self._receipt(row)
             if not receipt:
                 plan.append(RollbackPlanItem(
                     row.id, row.call_id, row.tool_name, file_path, action,
                     "unknown", "missing_receipt"))
                 continue
+            writer = self._row_writer(row)
+            if writer is None:
+                plan.append(RollbackPlanItem(
+                    row.id, row.call_id, row.tool_name, file_path, action,
+                    "unavailable", "workspace_unavailable", receipt))
+                continue
             try:
-                path, before, written = self.writer._read_receipt(receipt)
+                path, before, written = writer._read_receipt(receipt)
             except Exception:  # noqa: BLE001 - unreadable receipt is a conflict
                 plan.append(RollbackPlanItem(
                     row.id, row.call_id, row.tool_name, file_path,
@@ -469,6 +755,7 @@ class RollbackManager:
     def preview(self, session_id, checkpoint_id):
         with self._lock:
             checkpoint = self._checkpoint(session_id, checkpoint_id)
+            self._reconcile_attempts(session_id=session_id)
             plan = self._chain_plan(self._selection(checkpoint))
             items = [self._public_item(session_id, item) for item in plan]
             counts = self._counts(plan)
@@ -483,9 +770,34 @@ class RollbackManager:
                 "ok": True,
             }
 
+    def _record_action(self, action_id, session_id, checkpoint, rollback_id,
+                       item, *, status, code, detail):
+        self.storage.record_rollback_action(
+            action_id,
+            session_id=session_id,
+            checkpoint_id=checkpoint.id,
+            rollback_id=rollback_id,
+            compensation_id=item.compensation_id,
+            call_id=item.call_id,
+            tool_name=item.tool_name,
+            target=item.file_path,
+            status=status,
+            code=code,
+            detail=json.dumps(detail, ensure_ascii=False),
+        )
+
+    def _safe_record(self, action_id, session_id, checkpoint, rollback_id,
+                     item, status, code, public):
+        try:
+            self._record_action(action_id, session_id, checkpoint, rollback_id,
+                                item, status=status, code=code, detail=public)
+        except Exception:  # noqa: BLE001 - keep the remaining compensations going
+            pass
+
     def execute(self, session_id, checkpoint_id, *, actor="web-user"):
         with self._lock:
             checkpoint = self._checkpoint(session_id, checkpoint_id)
+            self._reconcile_attempts(session_id=session_id)
             rollback_id = uuid4().hex
             rows = list(reversed(self._selection(checkpoint)))
             reverted, failed, skipped, results = [], [], [], []
@@ -495,40 +807,50 @@ class RollbackManager:
                 item = self._plan_item(row)
                 action_id = uuid4().hex
                 status, code = item.status, item.code
-                if item.status == "ready":
-                    status, code = self._compensate(item)
-                elif item.status == "conflict":
-                    status, code = "failed", "rollback_conflict"
-                elif item.status == "failed":
-                    status = "failed"
-                elif item.status in {"unavailable", "unknown", "not_applied", "skipped"}:
-                    status = "skipped"
-
                 public = self._public_item(session_id, item)
                 public.update({"action_id": action_id, "status": status, "code": code})
+                if item.status == "ready":
+                    attempt = dict(public)
+                    attempt.update({"status": "attempting", "code": None})
+                    attempted = False
+                    try:
+                        self._record_action(
+                            action_id, session_id, checkpoint, rollback_id, item,
+                            status="attempting", code=None, detail=attempt)
+                        attempted = True
+                    except Exception:  # noqa: BLE001 - never touch disk without a ledger
+                        status, code = "failed", "rollback_ledger_unavailable"
+                        public.update({"status": status, "code": code})
+                    if attempted:
+                        status, code = self._compensate(item, row)
+                        public.update({"status": status, "code": code})
+                        if status != "reverted":
+                            action_status = "unknown" if status == "unknown" else "failed"
+                            try:
+                                self._finish_action(
+                                    action_id, status=action_status, code=code,
+                                    detail=json.dumps(public, ensure_ascii=False))
+                            except Exception:  # noqa: BLE001 - attempt row stays open
+                                pass
+                else:
+                    if item.status == "conflict":
+                        status, code = "failed", "rollback_conflict"
+                    elif item.status == "failed":
+                        status = "failed"
+                    elif item.status in {"unavailable", "unknown",
+                                         "not_applied", "skipped"}:
+                        status = "skipped"
+                    public.update({"status": status, "code": code})
+                    self._safe_record(action_id, session_id, checkpoint, rollback_id,
+                                      item, status, code, public)
+
                 results.append(public)
                 if status == "reverted":
                     reverted.append(public)
-                elif status == "failed":
+                elif status in {"failed", "unknown"}:
                     failed.append(public)
                 else:
                     skipped.append(public)
-                try:
-                    self.storage.record_rollback_action(
-                        action_id,
-                        session_id=session_id,
-                        checkpoint_id=checkpoint.id,
-                        rollback_id=rollback_id,
-                        compensation_id=item.compensation_id,
-                        call_id=item.call_id,
-                        tool_name=item.tool_name,
-                        target=item.file_path,
-                        status=status,
-                        code=code,
-                        detail=json.dumps(public, ensure_ascii=False),
-                    )
-                except Exception:  # noqa: BLE001 - keep the remaining compensations going
-                    pass
 
             counts = {"reverted": len(reverted), "failed": len(failed),
                       "skipped": len(skipped), "ready": 0}
@@ -546,39 +868,38 @@ class RollbackManager:
             self._audit(session_id, actor, checkpoint, rollback_id, summary)
             return summary
 
-    def _compensate(self, item: RollbackPlanItem):
+    def _compensate(self, item: RollbackPlanItem, row=None):
         if not item.receipt:
             return "skipped", "missing_receipt"
+        writer = self._row_writer(row) if row is not None else None
+        if writer is None:
+            return "failed", "workspace_unavailable"
         try:
-            path, _, _ = self.writer._read_receipt(item.receipt)
+            path, _, _ = writer._read_receipt(item.receipt)
         except Exception:  # noqa: BLE001 - receipt no longer matches this workspace
             return "failed", "rollback_conflict"
         guard = (self.claims.claim(path, timeout=self._claim_timeout)
                  if self.claims is not None else nullcontext())
         try:
             with guard:
-                result = self.writer.rollback(item.receipt, retry=True)
+                result = writer.rollback(item.receipt, retry=True)
         except TimeoutError:
             return "failed", "rollback_busy"
         except Exception:  # noqa: BLE001 - report the failure, never claim success
             return "failed", "rollback_unavailable"
         if result.status == "success":
-            self._mark_reverted(item.compensation_id)
+            detail = self._merge_public(row, self._detail(row))
+            detail["reverted"] = True
+            try:
+                self.storage.finish_write(
+                    item.compensation_id, status="reverted",
+                    detail=json.dumps(detail, ensure_ascii=False))
+            except Exception:  # noqa: BLE001 - file restored, DB conclusion pending
+                return "unknown", "settlement_unconfirmed"
             return "reverted", None
         code = (result.data.get("code")
                 if isinstance(result.data, dict) else "rollback_unavailable")
         return "failed", code or "rollback_unavailable"
-
-    def _mark_reverted(self, compensation_id):
-        try:
-            row = self.storage.load_compensation(compensation_id)
-            detail = self._detail(row) if row is not None else {}
-            detail["reverted"] = True
-            self.storage.finish_write(
-                compensation_id, status="reverted",
-                detail=json.dumps(detail, ensure_ascii=False))
-        except Exception:  # noqa: BLE001 - the file was restored; retry will skip it
-            pass
 
     @staticmethod
     def _counts(plan):

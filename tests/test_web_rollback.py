@@ -9,8 +9,10 @@ import json
 import sqlite3
 from pathlib import Path
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
+from openai import OpenAI
 
 from app.common.model.runtime import ModelResponse, ToolCall
 from app.core.provider import FakeProvider
@@ -18,7 +20,9 @@ from app.state.persistence.store import SqliteStore
 from app.tools.builtin import BuiltinTools
 from app.tools.file_write import FileWrite
 from app.tools.workspace import Workspace
+from app.web import runtime as web_runtime
 from app.web.api import create_app
+from app.web.history import WebState
 from app.web.subagents import DELEGATE_TOOL
 
 BASE_URL = "http://127.0.0.1:8080"
@@ -582,3 +586,275 @@ def test_parent_and_subagent_writes_share_one_workspace_ledger(tmp_path):
         executed = rollback(client, session_id, point["id"]).json()
         assert executed["counts"]["reverted"] == 1
         assert not (root / "sub.txt").exists()
+
+
+def test_registered_subworkspace_restart_rolls_back_its_own_scope(tmp_path):
+    root = tmp_path / "root"
+    root.mkdir()
+    team = root / "team"
+    team.mkdir()
+    root_notes = root / "notes.txt"
+    team_notes = team / "notes.txt"
+    root_notes.write_text("root original\n", encoding="utf-8")
+    team_notes.write_text("team original\n", encoding="utf-8")
+    database = tmp_path / "subworkspace.db"
+
+    async def register():
+        store = SqliteStore(database, workspace=root)
+        return await store.register_workspace(team, name="Team")
+
+    team_id = asyncio.run(register()).id
+    factory = provider_factory(
+        FakeProvider([ModelResponse(content="ready")]),
+        write_provider(("notes.txt", "team after\n", "write-1")),
+    )
+    with make_client(root, database, factory=factory) as client:
+        started = client.post("/api/runs", json={
+            "prompt": "prepare", "session_id": "team-session",
+            "workspace_id": team_id, "tools": ["read_file"],
+        })
+        assert started.status_code == 200, started.text
+        point = checkpoint(client, "team-session", "before team write")
+        written = client.post("/api/runs", json={
+            "prompt": "write team notes", "session_id": "team-session",
+            "tools": ["write_file"], "permission": "workspace_write",
+        })
+        assert written.status_code == 200, written.text
+        assert written.json()["result"]["success"] is True, written.text
+        assert team_notes.read_text(encoding="utf-8") == "team after\n"
+        assert root_notes.read_text(encoding="utf-8") == "root original\n"
+
+        plan = preview(client, "team-session", point["id"]).json()
+        assert plan["counts"]["ready"] == 1
+        assert plan["items"][0]["file_path"] == "notes.txt"
+        assert plan["items"][0]["action"] == "restore"
+
+    with make_client(root, database) as client:
+        body = preview(client, "team-session", point["id"])
+        assert body.status_code == 200, body.text
+        assert body.json()["counts"]["ready"] == 1
+        assert body.json()["items"][0]["status"] == "ready"
+        executed = rollback(client, "team-session", point["id"])
+        assert executed.status_code == 200, executed.text
+        result = executed.json()
+        assert result["ok"] is True
+        assert result["counts"]["reverted"] == 1
+        assert team_notes.read_text(encoding="utf-8") == "team original\n"
+        assert root_notes.read_text(encoding="utf-8") == "root original\n"
+
+        repeated = rollback(client, "team-session", point["id"]).json()
+        assert repeated["counts"]["skipped"] == 1
+        assert repeated["skipped"][0][1] == "already_reverted"
+        assert team_notes.read_text(encoding="utf-8") == "team original\n"
+        assert root_notes.read_text(encoding="utf-8") == "root original\n"
+
+
+def test_settlement_failure_after_rollback_is_recovered_without_replay(
+        tmp_path, monkeypatch):
+    root = tmp_path / "root"
+    root.mkdir()
+    target = root / "notes.txt"
+    target.write_text("before\n", encoding="utf-8")
+    database = tmp_path / "settle.db"
+    factory = provider_factory(
+        FakeProvider([ModelResponse(content="ready")]),
+        write_provider(("notes.txt", "after\n", "write-1")),
+    )
+    with make_client(root, database, factory=factory) as client:
+        session_id = create_session(client, "settle-session")
+        point = checkpoint(client, session_id, "before settle write")
+        started = client.post("/api/runs", json={
+            "prompt": "write notes", "session_id": session_id,
+            "tools": ["write_file"], "permission": "workspace_write",
+        })
+        assert started.status_code == 200, started.text
+        assert target.read_text(encoding="utf-8") == "after\n"
+
+        original_finish = WebState.finish_write
+        failures = []
+
+        def fail_settlement(self, compensation_id, *, status, receipt=None,
+                            detail=None):
+            if status == "reverted" and not failures:
+                failures.append(compensation_id)
+                raise OSError("simulated state store failure after restore")
+            return original_finish(self, compensation_id, status=status,
+                                   receipt=receipt, detail=detail)
+
+        monkeypatch.setattr(WebState, "finish_write", fail_settlement)
+        first = rollback(client, session_id, point["id"])
+        assert first.status_code == 200, first.text
+        first_body = first.json()
+        assert first_body["ok"] is False
+        assert first_body["results"][0]["status"] == "unknown"
+        assert first_body["results"][0]["code"] == "settlement_unconfirmed"
+        assert target.read_text(encoding="utf-8") == "before\n"
+        assert failures == [first_body["results"][0]["compensation_id"]]
+
+        with sqlite3.connect(database) as db:
+            status = db.execute(
+                "SELECT status FROM compensations WHERE id=?",
+                (first_body["results"][0]["compensation_id"],)).fetchone()[0]
+        assert status == "applied"
+        audits = client.get(f"/api/sessions/{session_id}/audit").json()["audits"]
+        first_audit = next(row for row in audits
+                           if row["action"] == "rollback_performed")
+        assert first_body["results"][0]["action_id"] in first_audit["detail"]
+        assert "settlement_unconfirmed" in first_audit["detail"]
+        assert '"status": "reverted"' not in first_audit["detail"]
+
+    monkeypatch.setattr(WebState, "finish_write", original_finish)
+    file_rollbacks = []
+    original_rollback = FileWrite.rollback
+
+    def spy_rollback(self, receipt, *, retry=False):
+        file_rollbacks.append(receipt)
+        return original_rollback(self, receipt, retry=retry)
+
+    monkeypatch.setattr(FileWrite, "rollback", spy_rollback)
+    with make_client(root, database) as client:
+        body = preview(client, session_id, point["id"])
+        assert body.status_code == 200, body.text
+        plan = body.json()
+        assert plan["counts"]["ready"] == 0
+        assert plan["counts"]["conflict"] == 0
+        assert plan["items"][0]["status"] == "skipped"
+        assert plan["items"][0]["code"] == "already_reverted"
+
+        repeated = rollback(client, session_id, point["id"])
+        assert repeated.status_code == 200, repeated.text
+        again = repeated.json()
+        assert again["ok"] is True
+        assert again["counts"]["skipped"] == 1
+        assert again["skipped"][0][1] == "already_reverted"
+        assert file_rollbacks == []
+        assert target.read_text(encoding="utf-8") == "before\n"
+
+        first_action_id = first_body["results"][0]["action_id"]
+        second_action_id = again["results"][0]["action_id"]
+        with sqlite3.connect(database) as db:
+            comp = db.execute(
+                "SELECT status FROM compensations WHERE id=?",
+                (first_body["results"][0]["compensation_id"],)).fetchone()[0]
+            actions = dict(db.execute(
+                "SELECT id,status FROM rollback_actions WHERE session_id=?",
+                (session_id,)).fetchall())
+        assert comp == "reverted"
+        assert actions[first_action_id] == "reverted"
+        assert actions[second_action_id] == "skipped"
+        audits = client.get(f"/api/sessions/{session_id}/audit").json()["audits"]
+        rollbacks = [row for row in audits
+                     if row["action"] == "rollback_performed"]
+        assert len(rollbacks) == 2
+        assert first_action_id in rollbacks[0]["detail"]
+        assert second_action_id in rollbacks[1]["detail"]
+
+
+def test_restart_hides_config_credentials_from_checkpoints_and_rollback(
+        tmp_path, monkeypatch):
+    root = tmp_path / "root"
+    root.mkdir()
+    visible = root / "visible.txt"
+    visible.write_text("visible original\n", encoding="utf-8")
+    database = tmp_path / "redaction.db"
+    secret = "tok_rollback_secret_7c41d9"
+    credential_path = f"note-{secret}.txt"
+    seen = []
+
+    def complete(request):
+        seen.append(json.loads(request.content))
+        if len(seen) == 1:
+            calls = [
+                {"id": "call-visible", "type": "function", "function": {
+                    "name": "write_file",
+                    "arguments": json.dumps({
+                        "file_path": "visible.txt", "content": "visible after\n"})}},
+                {"id": "call-secret", "type": "function", "function": {
+                    "name": "write_file",
+                    "arguments": json.dumps({
+                        "file_path": credential_path, "content": "secret file\n"})}},
+            ]
+            message = {"role": "assistant", "content": None, "tool_calls": calls}
+            finish = "tool_calls"
+        else:
+            message = {"role": "assistant", "content": "done"}
+            finish = "stop"
+        return httpx.Response(200, json={
+            "choices": [{"index": 0, "finish_reason": finish, "message": message}],
+            "usage": {"total_tokens": 3},
+        })
+
+    def configured(api_key):
+        sdk = OpenAI(api_key=api_key, base_url="https://provider.invalid/v1",
+                     http_client=httpx.Client(transport=httpx.MockTransport(complete)))
+        sdk._harness_model = "mock-model"
+        sdk._harness_api_key = api_key
+        sdk._harness_base_url = "https://provider.invalid/v1"
+        return sdk
+
+    async def seed():
+        store = SqliteStore(database, workspace=root)
+        return await store.create_session(session_id="cred-session", title="cred")
+
+    asyncio.run(seed())
+    sdk = configured(secret)
+    monkeypatch.setattr(web_runtime, "create_client", lambda *args, **kwargs: sdk)
+    with TestClient(create_app(root, offline=False, database_path=database),
+                    base_url=BASE_URL) as client:
+        point = checkpoint(client, "cred-session", "before credential path write")
+        started = client.post("/api/runs", json={
+            "prompt": "write two files", "session_id": "cred-session",
+            "tools": ["write_file"], "permission": "workspace_write",
+        })
+        assert started.status_code == 200, started.text
+        assert started.json()["result"]["success"] is True, started.text
+        assert visible.read_text(encoding="utf-8") == "visible after\n"
+        assert (root / credential_path).read_text(encoding="utf-8") == "secret file\n"
+
+        listed = client.get("/api/sessions/cred-session/checkpoints")
+        assert listed.status_code == 200
+        assert secret not in listed.text
+        live_preview = preview(client, "cred-session", point["id"])
+        assert live_preview.status_code == 200
+        assert secret not in live_preview.text
+
+    rotated = configured("rotated-key-after-restart")
+    monkeypatch.setattr(web_runtime, "create_client", lambda *args, **kwargs: rotated)
+    with TestClient(create_app(root, offline=False, database_path=database),
+                    base_url=BASE_URL) as client:
+        listed = client.get("/api/sessions/cred-session/checkpoints")
+        assert listed.status_code == 200, listed.text
+        assert secret not in listed.text
+        rows = listed.json()["checkpoints"]
+        write_rows = [row for row in rows if row["kind"] == "write"]
+        assert len(write_rows) == 2
+        targets = {row["target"] for row in write_rows}
+        assert "visible.txt" in targets
+        assert all(secret not in str(row.get("target") or "")
+                   and secret not in str(row.get("description") or "")
+                   for row in write_rows)
+
+        body = preview(client, "cred-session", point["id"])
+        assert body.status_code == 200, body.text
+        assert secret not in body.text
+        plan = body.json()
+        assert plan["counts"]["ready"] == 2
+        by_path = {item["file_path"]: item for item in plan["items"]}
+        assert "visible.txt" in by_path
+        assert any("[REDACTED]" in path for path in by_path)
+        assert all(secret not in str(path) for path in by_path)
+
+        executed = rollback(client, "cred-session", point["id"])
+        assert executed.status_code == 200, executed.text
+        assert secret not in executed.text
+        result = executed.json()
+        assert result["ok"] is True
+        assert result["counts"]["reverted"] == 2
+        assert "visible.txt" in {item["file_path"] for item in result["results"]}
+        assert visible.read_text(encoding="utf-8") == "visible original\n"
+        assert not (root / credential_path).exists()
+
+        audits = client.get("/api/sessions/cred-session/audit")
+        assert audits.status_code == 200
+        assert secret not in audits.text
+        assert "visible.txt" in audits.text
