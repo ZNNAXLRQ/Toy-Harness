@@ -260,6 +260,61 @@ def test_budgeted_context_never_splits_a_tool_pair():
         raise AssertionError("protected current input exceeded budget silently")
 
 
+def test_current_prompt_with_summary_marker_is_preserved(tmp_path):
+    root = tmp_path / "root"
+    root.mkdir()
+    database = tmp_path / "marker.db"
+    provider = FakeProvider([ModelResponse(content="done", tokens=1)])
+    runtime = make_runtime(root, database, provider)
+    prompt = "[历史摘要] " + "x" * 800 + " KEEP-LAST-CLAUSE"
+    turn = run_turn(runtime, prompt, "marker-session", context_budget=4000)
+    assert turn.outcome.status == "completed"
+    assert turn.outcome.error is None
+    sent = provider.requests[0]["messages"]
+    assert sent[-1] == {"role": "user", "content": prompt}
+    assert sent[-1]["content"].endswith("KEEP-LAST-CLAUSE")
+
+
+def test_summary_coverage_uses_persisted_sequences_across_system_rows(tmp_path):
+    root = tmp_path / "root"
+    root.mkdir()
+    database = tmp_path / "coverage.db"
+    queued = [
+        FakeProvider([ModelResponse(content="first answer", tokens=1)]),
+        FakeProvider([ModelResponse(content="B" * 4000, tokens=1)]),
+        FakeProvider([ModelResponse(content="final answer", tokens=1)]),
+    ]
+    runtime = Runtime(root, offline=True,
+                      fake_provider_factory=lambda: queued.pop(0),
+                      database_path=database)
+    first = run_turn(runtime, "first question", "coverage")
+    assert first.outcome.status == "completed"
+    inserted = runtime.state.append_message(
+        "coverage", "system", "hidden system row")
+    assert inserted.seq == 3
+    second = run_turn(runtime, "second question", "coverage")
+    assert second.outcome.status == "completed"
+    rows = runtime.state.messages("coverage")
+    assistant = next(row for row in rows
+                     if row.role == "assistant"
+                     and str(row.content or "").startswith("BBBB"))
+    assert assistant.seq == 5
+    third = run_turn(runtime, "third question", "coverage", context_budget=4000)
+    assert third.outcome.status == "completed"
+    assert third.outcome.error is None
+
+    rows = runtime.state.messages("coverage")
+    persisted = [row for row in rows if row.role == "summary"]
+    assert len(persisted) == 1
+    assert persisted[0].seq == 7
+    assert persisted[0].content.startswith("消息 5；")
+    assert "消息 4" not in persisted[0].content
+    sent = third.engine.provider.requests[0]["messages"]
+    summaries = [item["content"] for item in sent
+                 if item["role"] == "user" and item["content"].startswith("[历史摘要]")]
+    assert summaries and "消息 5" in summaries[0]
+
+
 def test_long_history_is_summarized_without_losing_the_current_turn(tmp_path):
     root = tmp_path / "root"
     root.mkdir()

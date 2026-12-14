@@ -89,6 +89,7 @@ class WebTurnEngine:
         context=None,
         context_prefix=None,
         history_messages=None,
+        history_sources=None,
         extra_messages=None,
         token_budget: int | None = None,
         summary_sink: Callable[[str], None] | None = None,
@@ -118,16 +119,24 @@ class WebTurnEngine:
         self.token_budget = token_budget
         self.summary_sink = summary_sink
         self.history_messages = list(history_messages or ())
+        self.history_sources = [tuple(source) for source in (history_sources or ())]
+        if history_sources is not None and len(self.history_sources) != len(self.history_messages):
+            raise ValueError("history sources must match history messages")
+        self._persisted_count = 0
         self.extra_messages = list(extra_messages or ())
         self.last_prepared = None
         self._persisted_summaries: set[str] = set()
         self._effective_summary: str | None = None
-        for message in self.history_messages:
+        for (_, role, _), message in zip(self.history_sources, self.history_messages):
+            if role != "summary":
+                # A user prompt that merely starts with the summary marker is
+                # ordinary input; only persisted summary metadata counts.
+                continue
             content = str(message.get("content") or "")
             if content.startswith("[历史摘要]"):
-                summary = content[len("[历史摘要]"):].lstrip(" ")
-                self._persisted_summaries.add(summary)
-                self._effective_summary = summary
+                content = content[len("[历史摘要]"):].lstrip(" ")
+            self._persisted_summaries.add(content)
+            self._effective_summary = content
         self._current_user_index: int | None = None
         self.messages: list[dict] = []
         self.trace: list[dict] = []
@@ -157,6 +166,7 @@ class WebTurnEngine:
             # was built, so this branch must not duplicate the same user message.
             history.append({"role": "user", "content": prompt})
         self._current_user_index = len(history) - 1
+        self._persisted_count = len(self.history_sources)
         if self.extra_messages:
             # Explicit project-skill bodies follow the current user prompt as
             # reference data, never as a system/prefix instruction.
@@ -260,13 +270,19 @@ class WebTurnEngine:
         sources = []
         reviewed = set()
         protected = self._current_user_index
+        persisted = min(self._persisted_count, len(self.history_sources), len(self.messages))
+        temp_base = 1_000_000_000
         for index, message in enumerate(self.messages):
-            content = str(message.get("content") or "")
-            role = "summary" if content.startswith("[历史摘要]") else str(
-                message.get("role") or "user"
-            )
-            seq = index + 1
-            sources.append((seq, role, f"turn-{seq}"))
+            if index < persisted:
+                seq, role, message_id = self.history_sources[index]
+            else:
+                # In-turn messages have no persisted row yet.  They get an
+                # independent temporary source whose id and sequence can never
+                # be mistaken for a stored message sequence.
+                seq = temp_base + (index - persisted)
+                role = str(message.get("role") or "user")
+                message_id = f"turn-{index - persisted + 1}"
+            sources.append((seq, role, message_id))
             if role == "user" and protected is not None and index < protected:
                 reviewed.add(seq)
         return HistoryInfo(

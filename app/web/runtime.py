@@ -1263,7 +1263,7 @@ class Runtime:
                 if next_seq <= after_seq:
                     break
                 after_seq = next_seq
-            history_messages, _ = wire_messages(
+            history_messages, history_sources = wire_messages(
                 history_rows, self.state.list_tool_calls(session_id))
             skill_messages = build_skill_messages(prompt, project_document)
             context = create_context_manager(budget=context_budget)
@@ -1285,6 +1285,7 @@ class Runtime:
                 context=context,
                 context_prefix=prefix,
                 history_messages=history_messages,
+                history_sources=history_sources,
                 extra_messages=skill_messages,
                 token_budget=context.budget,
                 summary_sink=summary_sink,

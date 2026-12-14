@@ -88,10 +88,7 @@ def sources_for_messages(
 
     sources: list[tuple[int, str, str]] = []
     for offset, message in enumerate(messages):
-        content = str(message.get("content") or "")
-        role = "summary" if content.startswith("[历史摘要]") else str(
-            message.get("role") or "user"
-        )
+        role = str(message.get("role") or "user")
         seq = start_seq + offset
         sources.append((seq, role, f"turn-{seq}"))
     return sources

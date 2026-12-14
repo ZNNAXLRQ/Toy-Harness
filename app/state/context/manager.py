@@ -33,10 +33,6 @@ def referenced_terms(text: str) -> set[str]:
 SUMMARY_MARKER = "[历史摘要]"
 
 
-def is_summary_message(message: Mapping[str, Any]) -> bool:
-    return str(message.get("content") or "").startswith(SUMMARY_MARKER)
-
-
 def summary_text(message: Mapping[str, Any]) -> str:
     """Return the stored summary text without the wire marker."""
 
@@ -192,15 +188,11 @@ class BudgetedContext:
         # input.  The raw source messages stay in SQLite, so this request is
         # rebuilt from them and only one bounded summary is inserted.  Keeping
         # every old summary would eventually exhaust the budget forever.
-        summary_rows = [
-            row for row in rows
-            if row[1] == "summary" or is_summary_message(row[3])
-        ]
+        # Only explicit summary-role metadata identifies a prior summary; a
+        # user prompt that happens to start with the marker is ordinary input.
+        summary_rows = [row for row in rows if row[1] == "summary"]
         prior_summaries = [summary_text(row[3]) for row in summary_rows]
-        raw_rows = [
-            row for row in rows
-            if not (row[1] == "summary" or is_summary_message(row[3]))
-        ]
+        raw_rows = [row for row in rows if row[1] != "summary"]
         current = next((row for row in reversed(raw_rows) if row[1] == "user"), None)
         reviewed = set(history.requirements.get("reviewed_seqs", ()))
         rules = [
