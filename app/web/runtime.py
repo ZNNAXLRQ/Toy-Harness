@@ -1378,10 +1378,10 @@ class Runtime:
         # refused below so a live write cannot race the compensation.
         return self.rollback.preview(session_id, checkpoint_id)
 
-    def execute_rollback(self, session_id, checkpoint_id, *, actor="web-user"):
+    def execute_rollback(self, session_id, checkpoint_id, *, actor="web-user", plan_id=None):
         self._checkpoint_session(session_id)
         self._reject_active_rollback(session_id)
-        return self.rollback.execute(session_id, checkpoint_id, actor=actor)
+        return self.rollback.execute(session_id, checkpoint_id, actor=actor, plan_id=plan_id)
 
     @staticmethod
     def _provider_name(provider) -> str:

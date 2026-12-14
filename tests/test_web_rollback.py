@@ -92,6 +92,67 @@ def rollback(client, session_id, checkpoint_id):
                        f"{checkpoint_id}/rollback", json={})
 
 
+@pytest.mark.parametrize("change", ["new_write", "file_conflict"])
+def test_stale_rollback_plan_does_not_touch_files_or_ledger(tmp_path, change):
+    root = tmp_path / "root"
+    root.mkdir()
+    database = tmp_path / "stale.db"
+    factory = provider_factory(
+        FakeProvider([ModelResponse(content="ready")]),
+        write_provider(("first.txt", "first version", "first-write")),
+        write_provider(("later.txt", "new file", "later-write")),
+    )
+    with make_client(root, database, factory=factory) as client:
+        session_id = create_session(client, "stale-session")
+        base = f"/api/sessions/{session_id}"
+        point = checkpoint(client, session_id)
+        endpoint = f"{base}/checkpoints/{point['id']}/rollback"
+
+        def write(prompt):
+            response = client.post("/api/runs", json={
+                "prompt": prompt, "session_id": session_id,
+                "tools": ["write_file"], "permission": "workspace_write",
+            })
+            assert response.status_code == 200 and response.json()["result"]["success"], response.text
+
+        def ledger():
+            with sqlite3.connect(database) as db:
+                return tuple(db.execute(f"SELECT * FROM {table} ORDER BY rowid").fetchall()
+                             for table in ("compensations", "rollback_actions"))
+
+        write("first write")
+        old = preview(client, session_id, point["id"]).json()
+        assert old["counts"]["ready"] == 1
+        if change == "new_write":
+            write("write after preview")
+        else:
+            (root / "first.txt").write_text("external edit", encoding="utf-8")
+
+        files_before = {path.name: path.read_bytes() for path in root.iterdir()}
+        ledger_before = ledger()
+        audit_before = client.get(f"{base}/audit").json()
+        stale_body = {"plan_id": old["plan_id"]}
+        for url, payload in [(endpoint, stale_body),
+                             (f"{base}/rollback", {**stale_body, "checkpoint_id": point["id"]})]:
+            rejected = client.post(url, json=payload)
+            assert rejected.status_code == 409, rejected.text
+            assert rejected.json() == {"error": "rollback_plan_changed"}
+            assert {path.name: path.read_bytes() for path in root.iterdir()} == files_before
+            assert ledger() == ledger_before
+            assert client.get(f"{base}/audit").json() == audit_before
+
+        fresh = preview(client, session_id, point["id"]).json()
+        assert fresh["plan_id"] != old["plan_id"]
+        if change == "new_write":
+            assert [item["file_path"] for item in fresh["items"]] == ["later.txt", "first.txt"]
+            executed = client.post(endpoint, json={"plan_id": fresh["plan_id"]})
+            assert executed.status_code == 200, executed.text
+            assert executed.json()["counts"]["reverted"] == 2
+            assert not (root / "first.txt").exists() and not (root / "later.txt").exists()
+        else:
+            assert fresh["items"][0]["status"] == "conflict"
+
+
 def test_restart_preview_reverse_rollback_and_repeated_request(tmp_path):
     root = tmp_path / "root"
     root.mkdir()

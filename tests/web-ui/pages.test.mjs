@@ -62,7 +62,7 @@ test('one inert sidebar fragment owns the navigation markup and link targets', a
   assert.doesNotMatch(css, /\.sidebar > [^{]*\{[^}]*\border\s*:/);
   const nav = html.match(/<nav class="task-nav"[^>]*>([\s\S]+?)<\/nav>/)[1];
   assert.deepEqual([...nav.matchAll(/<a href="([^"]+)"/g)].map(([, href]) => href),
-    ['tasks.html', 'approvals.html', 'sessions.html', 'subagents.html', 'tools.html', 'audit.html']);
+    ['tasks.html', 'approvals.html', 'sessions.html', 'checkpoints.html', 'subagents.html', 'tools.html', 'audit.html']);
   assert.ok(nav.indexOf('tasks.html') < nav.indexOf('approvals.html'));
   assert.equal((html.match(/href="settings\.html"/g) ?? []).length, 1);
   assert.match(html, /<\/nav>\s*<a class="sidebar-foot" href="settings\.html"[^>]*>.*<\/a>\s*<\/aside>/);
@@ -114,9 +114,9 @@ test('session detail keeps the history switcher, one title-row chat link and no 
   // The left history column is the session switcher on the detail page; the
   // navigation code must not hide it and must link back to sessions.html there.
   assert.doesNotMatch(js, /history\.hidden = route === 'sessions'/);
-  assert.match(js, /function sessionHref\(id, anchor = ''\) \{\s*return route === 'sessions' \? detailUrl\(id, anchor\) : sessionUrl\(id, anchor\);/);
+  assert.match(js, /function sessionHref\(id, anchor = ''\) \{\s*if \(route === 'checkpoints'\) return checkpointUrl\(id\);\s*return route === 'sessions' \? detailUrl\(id, anchor\) : sessionUrl\(id, anchor\);/);
   assert.match(js, /history\.hidden = false/);
-  // The chat transcript is the only cross-page entry and closes the title row.
+  // The chat transcript remains in the title row, with recovery in the detail body.
   assert.ok(html.indexOf('id="sessions-title"') < html.indexOf('id="session-chat-link"'));
   assert.match(html, /<div class="section-head">\s*<div>[\s\S]*?id="sessions-title"[\s\S]*?<\/div>\s*<a href="index\.html" id="session-chat-link"[^>]*hidden>查看聊天历史<\/a>\s*<\/div>/);
   assert.match(css, /\.chat-history-link \{ flex: none; margin-inline-start: auto; \}/);
@@ -124,6 +124,7 @@ test('session detail keeps the history switcher, one title-row chat link and no 
   // cards were the duplicate or non-functional entries this page must drop.
   assert.doesNotMatch(html, /href="#context"|id="checkpoint-rollback"|id="context"|data-current-session/);
   assert.doesNotMatch(html, /创建检查点|审阅并恢复检查点/);
+  assert.match(html, /id="session-checkpoint-link" href="checkpoints\.html" hidden/);
   assert.match(html, /id="session-empty"[^>]*>未选择会话/);
   assert.equal((html.match(/class="card panel/g) ?? []).length, 2, 'current session and workspace cards only');
 });

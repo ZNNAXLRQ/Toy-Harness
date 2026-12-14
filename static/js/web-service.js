@@ -22,10 +22,13 @@ const errors = new Map([
   ['invalid_workspace', '工作区目录无效：必须是启动根目录内已存在的目录。'],
   ['workspace_unavailable', '工作区目录不可用（可能已被移动或删除）。'],
   ['workspace_error', '工作区操作失败。'],
+  ['active_turn', '会话仍在运行或等待审批，暂不能回滚。'],
+  ['rollback_unavailable', '回滚不可用，请检查工作区状态。'],
 ]);
 
 const object = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 const invalid = () => new Error('Web 服务返回了无效的数据。');
+const validPlanId = (value) => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
 
 function validResult(result, events, error) {
   const waiting = result?.error === 'approval_required';
@@ -53,6 +56,11 @@ const sessionRow = (row) => typeof row?.id === 'string' &&
   (row.title === null || row.title === undefined || typeof row.title === 'string') &&
   (row.workspace_id === null || row.workspace_id === undefined || typeof row.workspace_id === 'string');
 
+const checkpointPath = (sessionId, checkpointId) => `/api/sessions/${encodeURIComponent(sessionId)}/checkpoints` +
+  (checkpointId === undefined ? '' : `/${encodeURIComponent(checkpointId)}`);
+const checkpointRow = (row, sessionId, checkpointId = row?.id) => typeof row?.id === 'string' &&
+  row.id === checkpointId && row.session_id === sessionId && Number.isInteger(row.seq) && typeof row.kind === 'string';
+
 export function createWebService(fetcher = globalThis.fetch.bind(globalThis)) {
   async function request(path, { prompt, tools, method, body } = {}) {
     const options = { mode: 'same-origin', redirect: 'error', cache: 'no-store' };
@@ -66,10 +74,13 @@ export function createWebService(fetcher = globalThis.fetch.bind(globalThis)) {
 
     const data = await response.json().catch(() => null);
     const result = data?.result;
+    const code = result?.error ?? data?.error;
     const error = !response.ok
-      ? `${errors.get(result?.error ?? data?.error) ?? 'Web 请求失败。'}（HTTP ${response.status}）`
+      ? `${errors.get(code) ?? 'Web 请求失败。'}（HTTP ${response.status}）`
       : null;
-    if (error && !(object(result) && typeof result.success === 'boolean')) throw new Error(error);
+    if (error && !(object(result) && typeof result.success === 'boolean')) {
+      throw Object.assign(new Error(error), { code, status: response.status });
+    }
     if (!object(data)) throw invalid();
     return { data, error };
   }
@@ -182,6 +193,32 @@ export function createWebService(fetcher = globalThis.fetch.bind(globalThis)) {
     },
     async getSession(session_id) {
       const { data } = await request(`/api/sessions/${encodeURIComponent(session_id)}`);
+      return data;
+    },
+    async listCheckpoints(sessionId) {
+      const { data } = await request(checkpointPath(sessionId));
+      if (data.session_id !== sessionId || !Array.isArray(data.checkpoints) ||
+          !data.checkpoints.every((row) => checkpointRow(row, sessionId))) throw invalid();
+      return data.checkpoints;
+    },
+    async createCheckpoint(sessionId, description) {
+      const { data } = await request(checkpointPath(sessionId), { method: 'POST', body: { description } });
+      if (!checkpointRow(data.checkpoint, sessionId)) throw invalid();
+      return data.checkpoint;
+    },
+    async previewRollback(sessionId, checkpointId) {
+      const { data } = await request(`${checkpointPath(sessionId, checkpointId)}/preview`);
+      if (!checkpointRow(data.checkpoint, sessionId, checkpointId) || !object(data.counts) ||
+          !Array.isArray(data.items) || typeof data.can_execute !== 'boolean' || !validPlanId(data.plan_id)) throw invalid();
+      return data;
+    },
+    async executeRollback(sessionId, checkpointId, planId) {
+      if (!validPlanId(planId)) throw invalid();
+      const { data } = await request(`${checkpointPath(sessionId, checkpointId)}/rollback`, {
+        method: 'POST', body: { plan_id: planId },
+      });
+      if (!checkpointRow(data.checkpoint, sessionId, checkpointId) || !object(data.counts) ||
+          !Array.isArray(data.results) || typeof data.rollback_id !== 'string' || typeof data.ok !== 'boolean') throw invalid();
       return data;
     },
     async run(prompt, tools, options = {}) {

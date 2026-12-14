@@ -17,13 +17,15 @@
   --risk: #fae5e6;
 }
 .checkpoint-grid { grid-template-columns: minmax(0, 1.42fr) minmax(0, 1fr); }
-.stack.side-panels { align-content: stretch; grid-template-rows: minmax(min-content, 1.28fr) minmax(min-content, 1fr); gap: 16px; }
-#checkpoint-list .item { min-height: 72px; align-content: center; }
-#checkpoint-list .avatar { background: transparent; }
-#rollback-target { border-radius: 12px; }
-.card.warning-panel { background: var(--warn); border-color: var(--warn); }
-.warning-panel h2 { color: #794a12; }
-.warning-panel .notice { background: transparent; border: 0; padding: 0; }
+.checkpoint-grid { align-items: start; }
+#checkpoint-list button { justify-self: start; }
+#checkpoint-list button[aria-pressed="true"] { background: var(--info); }
+.compensation-list { margin: 0; padding-inline-start: 24px; }
+.compensation-list .item { display: list-item; }
+.compensation-list .row-head { flex-wrap: wrap; gap: 6px; }
+.compensation-list strong, #checkpoint-list h3 { overflow-wrap: anywhere; }
+#rollback-result { border-top: 1px solid var(--line); padding-top: 12px; }
+.badge.conflict { background: var(--warn); color: #6f4410; }
 *, *::before, *::after { box-sizing: border-box; }
 [hidden] { display: none !important; }
 body { margin: 0; min-height: 100vh; min-height: 100dvh; padding: 18px; display: grid; grid-template-columns: 198px minmax(0, 1fr); gap: 18px; border: 2px solid #dbe0e6; border-radius: 27px; }
