@@ -87,26 +87,28 @@ def migrate(db, path, schema):
                 yield statement
                 statement = ""
 
-    def workspace_statements():
+    def additive_statements():
         """The additive part of the schema introduced after database version 2.
 
-        Version 2 databases predate the workspace registry.  Keep their version
-        and history untouched, but apply the idempotent workspace DDL so
-        manually initialised and upgraded databases converge on the same
-        tables.
+        Version 2 databases predate the workspace registry and the write
+        compensation ledger.  Keep their version and history untouched, but
+        apply the idempotent DDL so manually initialised and upgraded
+        databases converge on the same tables.
         """
 
+        tokens = ("workspaces", "one_default_workspace", "compensations",
+                  "rollback_actions")
         for statement in statements():
             lowered = statement.lower()
-            if "workspaces" in lowered or "one_default_workspace" in lowered:
+            if any(token in lowered for token in tokens):
                 yield statement
 
-    def ensure_workspaces():
+    def ensure_additive():
         with db:
             db.execute("BEGIN IMMEDIATE")
             if db.execute("PRAGMA user_version").fetchone()[0] != 2:
                 return
-            for statement in workspace_statements():
+            for statement in additive_statements():
                 db.execute(statement)
 
     version = db.execute("PRAGMA user_version").fetchone()[0]
@@ -116,7 +118,7 @@ def migrate(db, path, schema):
     if version == 2:
         if existing and not {"sessions", "messages", "tool_calls", "approvals"} <= existing:
             raise StateError("Unrecognized database")
-        ensure_workspaces()
+        ensure_additive()
         return
     if version not in (0, 1):
         raise StateError(f"Unsupported database version {version}")

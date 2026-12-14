@@ -769,6 +769,148 @@ class SqliteStore(HistoryStore, WorkspaceStore):
     def load_checkpoint(self, db, checkpoint_id):
         return get(db, "checkpoints", checkpoint_id)
 
+    # --- write compensation ledger ------------------------------------
+    #
+    # ``start_write`` is the write-before boundary: the checkpoint and the
+    # prepared compensation row commit in one transaction *before* the
+    # filesystem tool runs.  ``finish_write`` records the tool receipt (a
+    # backend-only credential) after the tool returns.  A process that dies in
+    # between leaves a ``prepared`` row that startup reconciliation classifies
+    # as ``not_applied`` or ``unknown``; it is never silently retried.
+    @operation(write=True)
+    def start_write(
+        self,
+        db,
+        session_id,
+        *,
+        compensation_id,
+        call_id,
+        tool_name,
+        target,
+        pre_version,
+        seq=None,
+        state_json=None,
+        description=None,
+        run_id=None,
+    ):
+        require(db, "sessions", session_id)
+        if seq is None:
+            seq = message_seq(db, session_id)
+        row = checkpoint(
+            db,
+            session_id,
+            seq,
+            None,
+            state_json=state_json,
+            description=description,
+        )
+        stamp = now()
+        compensation = insert(
+            db,
+            "compensations",
+            id=compensation_id,
+            session_id=session_id,
+            turn_id=row.turn_id,
+            run_id=run_id,
+            checkpoint_id=row.id,
+            call_id=call_id,
+            tool_name=tool_name,
+            target=target,
+            seq=seq,
+            pre_version=pre_version,
+            receipt=None,
+            status="prepared",
+            detail=None,
+            created_at=stamp,
+            updated_at=stamp,
+        )
+        return row, compensation
+
+    @operation(write=True)
+    def finish_write(self, db, compensation_id, *, status, receipt=None, detail=None):
+        require(db, "compensations", compensation_id)
+        db.execute(
+            """UPDATE compensations SET status=?,receipt=coalesce(?,receipt),
+            detail=coalesce(?,detail),updated_at=? WHERE id=?""",
+            (status, receipt, detail, now(), compensation_id),
+        )
+        return get(db, "compensations", compensation_id)
+
+    @operation()
+    def load_compensation(self, db, compensation_id):
+        return get(db, "compensations", compensation_id)
+
+    @operation()
+    def list_compensations(self, db, session_id):
+        return db.execute(
+            "SELECT * FROM compensations WHERE session_id=? ORDER BY created_at,rowid",
+            (session_id,),
+        ).fetchall()
+
+    @operation()
+    def list_prepared_compensations(self, db):
+        return db.execute(
+            "SELECT * FROM compensations WHERE status='prepared' ORDER BY created_at,rowid"
+        ).fetchall()
+
+    @operation(write=True)
+    def record_rollback_action(
+        self,
+        db,
+        action_id,
+        *,
+        session_id,
+        checkpoint_id,
+        rollback_id=None,
+        compensation_id=None,
+        call_id=None,
+        tool_name=None,
+        target=None,
+        status,
+        code=None,
+        detail=None,
+    ):
+        require(db, "sessions", session_id)
+        return insert(
+            db,
+            "rollback_actions",
+            id=action_id,
+            session_id=session_id,
+            checkpoint_id=checkpoint_id,
+            rollback_id=rollback_id,
+            compensation_id=compensation_id,
+            call_id=call_id,
+            tool_name=tool_name,
+            target=target,
+            status=status,
+            code=code,
+            detail=detail,
+        )
+
+    @operation()
+    def list_rollback_actions(self, db, session_id, *, checkpoint_id=None):
+        return db.execute(
+            """SELECT * FROM rollback_actions WHERE session_id=?
+            AND (? IS NULL OR checkpoint_id=?) ORDER BY created_at,rowid""",
+            (session_id, checkpoint_id, checkpoint_id),
+        ).fetchall()
+
+    @operation(write=True)
+    def record_rollback(self, db, *, session_id, actor, detail=None, payload=None):
+        """Append the structured rollback audit and its session event atomically."""
+        require(db, "sessions", session_id)
+        audit = insert(
+            db,
+            "audit_logs",
+            session_id=session_id,
+            turn_id=getattr(active_turn(db, session_id), "id", None),
+            actor=actor,
+            action="rollback_performed",
+            detail=detail,
+        )
+        event = emit(db, session_id, "rollback_performed", payload=payload or {})
+        return audit, event
+
     @operation()
     def load_requirements(self, db, session_id, *, version=None):
         require(db, "sessions", session_id)

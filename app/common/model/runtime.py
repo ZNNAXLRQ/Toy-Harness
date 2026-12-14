@@ -40,6 +40,9 @@ class ToolResult:
     status: Literal["success", "error", "denied"]
     data: Any
     approved: bool | None = None
+    # Backend-only compensation credential.  It is deliberately excluded from
+    # ``to_dict``/``to_content`` so the model can never read pre-write bytes.
+    receipt: str | None = None
 
     def to_dict(self):
         result = {"status": self.status, "result": self.data}

@@ -573,6 +573,55 @@ class WebState:
     def list_tool_calls(self, session_id):
         return self.call("list_tool_calls", session_id)
 
+    # --- checkpoints / write compensation ledger ----------------------
+    def latest_message_seq(self, session_id):
+        return self.call("latest_message_seq", session_id)
+
+    def save_checkpoint(self, session_id, *, seq, state_json=None, description=None):
+        return self.call("save_checkpoint", session_id, seq=seq, state_json=state_json,
+                         description=description)
+
+    def list_checkpoints(self, session_id):
+        return self.call("list_checkpoints", session_id)
+
+    def load_checkpoint(self, checkpoint_id):
+        return self.call("load_checkpoint", checkpoint_id)
+
+    def start_write(self, session_id, **fields):
+        return self.call("start_write", session_id, **fields)
+
+    def finish_write(self, compensation_id, *, status, receipt=None, detail=None):
+        return self.call("finish_write", compensation_id, status=status,
+                         receipt=receipt, detail=detail)
+
+    def load_compensation(self, compensation_id):
+        return self.call("load_compensation", compensation_id)
+
+    def list_compensations(self, session_id):
+        return self.call("list_compensations", session_id)
+
+    def list_prepared_compensations(self):
+        return self.call("list_prepared_compensations")
+
+    def get_receipt(self, call_id):
+        return self.call("get_receipt", call_id)
+
+    def record_rollback_action(self, action_id, **fields):
+        return self.call("record_rollback_action", action_id, **fields)
+
+    def list_rollback_actions(self, session_id, *, checkpoint_id=None):
+        return self.call("list_rollback_actions", session_id, checkpoint_id=checkpoint_id)
+
+    def record_rollback(self, *, session_id, actor, detail=None, payload=None,
+                        private_values=()):
+        values = tuple(private_values or ())
+        detail_text = (json.dumps(public_data(detail, values), ensure_ascii=False)
+                       if isinstance(detail, dict) else
+                       (public_text(str(detail), values) if detail is not None else None))
+        payload_value = public_data(payload or {}, values)
+        return self.call("record_rollback", session_id=session_id, actor=actor,
+                         detail=detail_text, payload=payload_value)
+
     def dispatch_call(self, session_id, run_id, call_id):
         stored = f"{run_id}:{call_id}"
         row = next((item for item in self.list_tool_calls(session_id) if item.id == stored), None)

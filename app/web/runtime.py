@@ -23,6 +23,12 @@ from app.core.provider import FakeProvider, OpenAIProvider, normalize_base_url
 from app.core.subagent import DELEGATABLE_TOOLS, WorkspaceClaims
 from app.state.persistence.workspaces import WorkspaceError
 from app.tools.registry import create_builtin_registry, validate_arguments
+from app.tools.rollback import (
+    CheckpointConflict,
+    CheckpointNotFound,
+    RollbackManager,
+    WriteCheckpointError,
+)
 from app.tools.workspace import Workspace
 
 from app.web.provider_settings import (
@@ -343,6 +349,11 @@ class ReadOnlyTools:
         self.subagents = subagents
         self.claims = claims if claims is not None else WorkspaceClaims()
         self.delegator = None
+        # Set per accepted Web run.  Both the parent engine and every subagent
+        # share this tool view, so the checkpoint/ledger hook fires once for
+        # each real write dispatch, after approval and before the file change.
+        self.write_guard = None
+        self.write_sink = None
         if permission not in PERMISSIONS:
             raise ToolSelectionError("Invalid Web permission")
         self.permission = permission
@@ -462,19 +473,49 @@ class ReadOnlyTools:
             with self._lock:
                 if call_id not in self.approved:
                     return ToolResult("denied", "Operation requires approval before dispatch.", False)
+        if name in APPROVAL_TOOLS and callable(self.write_guard):
+            # Persist the checkpoint and the pre-write recovery row first.
+            # If that fails the file mutation must not start.
+            try:
+                self.write_guard(call_id, name, arguments)
+            except Exception:
+                with self._lock:
+                    self.approved.discard(call_id)
+                return ToolResult("error", "Write was not started because its checkpoint "
+                                            "could not be recorded.")
         target = self._path_target(name, arguments)
         guard = (self.claims.claim(target, subtree=self._claim_is_recursive(name))
                  if target is not None else nullcontext())
         try:
             with guard:
                 result = self.registry.execute(call_id, name, arguments)
+                if name in APPROVAL_TOOLS and callable(self.write_sink):
+                    try:
+                        self.write_sink(call_id, name, arguments, result)
+                    except Exception:
+                        # The pre-write row remains and startup reconciliation
+                        # will classify it instead of silently forgetting it.
+                        pass
                 if result.status != "error":
+                    # Keep the backend-only receipt for the state store; public
+                    # content still comes from public_data().
                     return ToolResult(result.status, public_data(result.data, self.private_values),
-                                      result.approved)
+                                      result.approved, getattr(result, "receipt", None))
         except TimeoutError:
+            if name in APPROVAL_TOOLS and callable(self.write_sink):
+                try:
+                    self.write_sink(call_id, name, arguments,
+                                    ToolResult("error", "Workspace target is busy."))
+                except Exception:
+                    pass
             return ToolResult("error", "Workspace target is busy; retry after the other operation.")
         except Exception:
-            pass
+            if name in APPROVAL_TOOLS and callable(self.write_sink):
+                try:
+                    self.write_sink(call_id, name, arguments,
+                                    ToolResult("error", "Write dispatch failed."))
+                except Exception:
+                    pass
         finally:
             if name in APPROVAL_TOOLS:
                 with self._lock:
@@ -745,6 +786,20 @@ class Runtime:
         self._runs: dict[str, WebRun] = {}
         self._active: dict[str, str] = {}
         self._runs_lock = RLock()
+        # Write compensation shares the same WorkspaceClaims as the parent and
+        # every subagent.  Startup reconciliation classifies prepared rows left
+        # by a previous process (not_applied vs unknown); it never writes files.
+        self.rollback = RollbackManager(
+            self.state,
+            self.workspace,
+            claims=self.claims,
+            text_for=self._rollback_text,
+            audit_sink=self._record_rollback_audit,
+        )
+        try:
+            self.rollback.reconcile()
+        except Exception:  # noqa: BLE001 - history must stay available
+            pass
 
     @contextmanager
     def configured_provider_context(self, tools):
@@ -1124,6 +1179,49 @@ class Runtime:
         except Exception:  # noqa: BLE001 - auditing is best effort for a process-local queue
             pass
 
+    def _rollback_text(self, session_id, value):
+        return public_text(value, self._private_values_for(session_id))
+
+    def _record_rollback_audit(self, *, session_id, actor, detail, payload):
+        try:
+            self.state.record_rollback(
+                session_id=session_id, actor=actor, detail=detail, payload=payload,
+                private_values=self._private_values_for(session_id))
+        except Exception:  # noqa: BLE001 - compensation already happened
+            pass
+
+    # --- checkpoints / rollback API -----------------------------------
+    def _checkpoint_session(self, session_id):
+        if not self.session_exists(session_id):
+            raise CheckpointNotFound(session_id)
+
+    def _reject_active_rollback(self, session_id):
+        with self._runs_lock:
+            active = any(run.session_id == session_id
+                         and run.status in {"running", "waiting_approval"}
+                         for run in self._runs.values())
+        if active:
+            raise RunConflict("session has an active turn")
+
+    def list_checkpoints(self, session_id):
+        self._checkpoint_session(session_id)
+        return self.rollback.list_checkpoints(session_id)
+
+    def create_checkpoint(self, session_id, description=None, *, actor="web-user"):
+        self._checkpoint_session(session_id)
+        return self.rollback.create_checkpoint(session_id, description, actor=actor)
+
+    def preview_rollback(self, session_id, checkpoint_id):
+        self._checkpoint_session(session_id)
+        # Preview is read-only and safe while a turn is active; execution is
+        # refused below so a live write cannot race the compensation.
+        return self.rollback.preview(session_id, checkpoint_id)
+
+    def execute_rollback(self, session_id, checkpoint_id, *, actor="web-user"):
+        self._checkpoint_session(session_id)
+        self._reject_active_rollback(session_id)
+        return self.rollback.execute(session_id, checkpoint_id, actor=actor)
+
     @staticmethod
     def _provider_name(provider) -> str:
         return getattr(provider, "provider", None) or type(provider).__name__
@@ -1207,6 +1305,30 @@ class Runtime:
             run_id = started.turn_id
             session_values = self._remember_private_values(
                 session_id, session_values, run_id=run_id)
+            # Both the parent engine and this turn's subagents dispatch through
+            # ``tools``.  The guard writes the checkpoint + prepared recovery
+            # row before the file changes; the sink stores the receipt after.
+            compensation_ids: dict[str, str] = {}
+            compensation_lock = RLock()
+
+            def guard(call_id, name, arguments):
+                stored_id = f"{run_id}:{call_id}"
+                compensation_id = self.rollback.prepare_write(
+                    session_id, run_id=run_id, call_id=stored_id,
+                    tool_name=name, arguments=arguments)
+                if compensation_id:
+                    with compensation_lock:
+                        compensation_ids[stored_id] = compensation_id
+
+            def sink(call_id, name, arguments, result):
+                stored_id = f"{run_id}:{call_id}"
+                with compensation_lock:
+                    compensation_id = compensation_ids.pop(stored_id, None)
+                if compensation_id:
+                    self.rollback.record_result(compensation_id, result)
+
+            tools.write_guard = guard
+            tools.write_sink = sink
             recorder = self.state.turn_recorder(
                 session_id, run_id, self._provider_name(provider),
                 self._resolved_model(provider, profile), session_values)
