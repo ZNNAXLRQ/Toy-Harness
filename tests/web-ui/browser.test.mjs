@@ -939,8 +939,31 @@ test('browser: detail history switches sessions, server titles persist and works
   await until(() => evaluate('document.querySelector("#workspace-clear-default").disabled'), 'clear default disabled');
   assert.equal((await api(`/api/sessions/${firstId}`)).session.cwd.toLowerCase(),
     launchWorkspace.toLowerCase(), 'an existing session keeps its directory');
+
+  // Without a server default a new session keeps the launch root option selected
+  // and omits workspace_id, so the server falls back to the real launch root.
+  await navigate('/html/index.html?mode=web#new-session', 'chat');
+  assert.equal(await evaluate('document.querySelector("#workspace-select").value'), '',
+    'no server default leaves the launch root option selected');
+  assert.equal(await evaluate('document.querySelector("#workspace-select").disabled'), false);
+  const beforeRoot = new Set((await api('/api/sessions')).sessions.map((row) => row.id));
+  await submitPrompt('session after clearing workspace default');
+  const createdRoot = (await api('/api/sessions')).sessions
+    .find((row) => !beforeRoot.has(row.id));
+  assert.ok(createdRoot, 'the launch-root prompt created a server session');
+  const launchRootRow = workspaces.find((row) =>
+    row.path.toLowerCase() === launchWorkspace.toLowerCase());
+  assert.equal(createdRoot.workspace_id,
+    launchRootRow?.id ?? null, 'the new session belongs to the launch root, not a registered default');
+  assert.equal((await api(`/api/sessions/${createdRoot.id}`)).session.cwd.toLowerCase(),
+    launchWorkspace.toLowerCase());
+
   await navigate(`/html/index.html?mode=web&session=${encodeURIComponent(firstId)}`, 'chat');
   assert.match(await text('#chat-session'), /Manual release plan/);
+  const firstWorkspaceId = (await api(`/api/sessions/${firstId}`)).session.workspace_id ?? '';
+  assert.equal(await evaluate('document.querySelector("#workspace-select").value'),
+    firstWorkspaceId, 'an existing session shows its own fixed workspace');
+  assert.equal(await evaluate('document.querySelector("#workspace-select").disabled'), true);
   const stored = await evaluate('JSON.parse(sessionStorage.getItem("toy-harness.web.sessions.v3"))');
   assert.equal(stored.web.find((session) => session.id === firstId).title, 'Manual release plan');
 

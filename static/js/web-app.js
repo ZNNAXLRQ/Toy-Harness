@@ -614,11 +614,13 @@ async function initChat(runtimeInfo) {
   const workspaceSelect = $('workspace-select');
   const workspaceNote = $('workspace-note');
   const workspaceRows = serverWorkspaces;
-  workspaceSelect.replaceChildren(...(workspaceRows.length ? workspaceRows.map((workspace) =>
-    new Option(`${workspace.name}${workspace.default ? '（默认）' : ''} · ${workspace.path}`, workspace.id))
-    : [new Option('未登记工作区（使用启动根目录）', '')]));
-  const defaultWorkspaceId = workspaceRows.find((workspace) => workspace.default)?.id
-    ?? workspaceRows[0]?.id ?? '';
+  workspaceSelect.replaceChildren(
+    new Option('启动根目录（未指定工作区）', ''),
+    ...workspaceRows.map((workspace) =>
+      new Option(`${workspace.name}${workspace.default ? '（默认）' : ''} · ${workspace.path}`, workspace.id)));
+  // Only a real server default preselects a registered directory; without one
+  // the launch root stays selected so the request omits workspace_id.
+  const defaultWorkspaceId = workspaceRows.find((workspace) => workspace.default)?.id ?? '';
   workspaceSelect.value = session?.workspace_id ?? defaultWorkspaceId;
   // A created session's directory is fixed by the server; only a new (or
   // tab-local legacy) session may choose its workspace for the first server run.
