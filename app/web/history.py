@@ -415,9 +415,9 @@ class WebState:
         self.recover()
 
     # --- bridge --------------------------------------------------------
-    def call(self, name, *args, **kwargs):
+    def call(self, method, *args, **kwargs):
         future = asyncio.run_coroutine_threadsafe(
-            getattr(self.store, name)(*args, **kwargs), _shared_loop()
+            getattr(self.store, method)(*args, **kwargs), _shared_loop()
         )
         return future.result()
 
@@ -530,6 +530,31 @@ class WebState:
 
     def get_workspace(self, workspace_id):
         return self.call("get_workspace", workspace_id)
+
+    def default_workspace(self):
+        return self.call("default_workspace")
+
+    def register_workspace(self, path, name=None):
+        """Register one directory below the launch root (repeat is idempotent)."""
+
+        return self.call("register_workspace", path, name=name)
+
+    def rename_workspace(self, workspace_id, name):
+        return self.call("rename_workspace", workspace_id, name)
+
+    def set_default_workspace(self, workspace_id):
+        return self.call("set_default_workspace", workspace_id)
+
+    def clear_default_workspace(self, workspace_id=None):
+        if workspace_id is None:
+            return self.call("clear_default_workspace")
+        # The default is unique; clearing one specific row equals clearing the
+        # current default only when that row owns it.  A missing id is reported
+        # by the store (NotFoundError) instead of silently succeeding.
+        row = self.call("get_workspace", workspace_id)
+        if row is None or not row.is_default:
+            return 0
+        return self.call("clear_default_workspace")
 
     def list_session_rows(self, *, workspace_id=None, limit=50):
         limit = _page(limit, default=50)

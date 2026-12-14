@@ -21,7 +21,7 @@ from app.core.loop import (
 )
 from app.core.provider import FakeProvider, OpenAIProvider, normalize_base_url
 from app.core.subagent import DELEGATABLE_TOOLS, WorkspaceClaims
-from app.state.persistence.workspaces import WorkspaceError
+from app.state.persistence.workspaces import WorkspaceError, workspace_view
 from app.tools.registry import create_builtin_registry, validate_arguments
 from app.tools.workspace import Workspace
 
@@ -1556,19 +1556,47 @@ class Runtime:
         return public_usage(self.state.usage(session_id))
 
     def list_workspaces(self):
-        result = []
-        for row in self.state.list_workspaces():
-            result.append({
-                "id": row.id,
-                "name": row.name,
-                "title": row.name,
-                "path": public_text(row.path),
-                "default": bool(row.is_default),
-                "available": getattr(row, "available", None),
-                "unavailable_reason": getattr(row, "unavailable_reason", None),
-                "sessions": self.list_sessions(workspace_id=row.id, limit=50),
-            })
-        return result
+        return [self.workspace_view(row) for row in self.state.list_workspaces()]
+
+    def workspace_view(self, row):
+        """Project one registered workspace plus its sessions.
+
+        The public view keeps the canonical directory (the UI shows the actual
+        run directory), the registry label and the default/availability flags.
+        Sessions are grouped by their fixed creation directory, never by the
+        current default.
+        """
+
+        view = workspace_view(row)
+        view["title"] = view["name"]
+        view["path"] = public_text(view["path"])
+        view["sessions"] = self.list_sessions(workspace_id=row.id, limit=50)
+        return view
+
+    def register_workspace(self, path, name=None):
+        row = self.state.register_workspace(path, name=name)
+        return self.workspace_view(row)
+
+    def rename_workspace(self, workspace_id, name):
+        row = self.state.rename_workspace(workspace_id, name)
+        return self.workspace_view(row)
+
+    def set_default_workspace(self, workspace_id):
+        row = self.state.set_default_workspace(workspace_id)
+        return self.workspace_view(row)
+
+    def clear_default_workspace(self, workspace_id=None):
+        if workspace_id is not None:
+            # Raise a stable not-found before the idempotent clear below.
+            if self.state.get_workspace(workspace_id) is None:
+                raise NotFoundError(workspace_id)
+        removed = self.state.clear_default_workspace(workspace_id)
+        return {"cleared": bool(removed),
+                "default_workspace": self.default_workspace_view()}
+
+    def default_workspace_view(self):
+        row = self.state.default_workspace()
+        return self.workspace_view(row) if row is not None else None
 
     def search_sessions(self, query, scope="workspace", session_id=None,
                         *, workspace_id=None, limit=50):

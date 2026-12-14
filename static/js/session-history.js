@@ -113,7 +113,11 @@ export function loadSessionHistory() {
 }
 
 export function saveSessionHistory(sessions) {
-  globalThis.sessionStorage.setItem(STORAGE_KEY, JSON.stringify({ web: sessions }));
+  // Tab records never carry the merged view's back-pointers; dropping them here
+  // keeps a display cache (or an accidental in-memory link) out of the stored
+  // payload and avoids a circular JSON write.
+  globalThis.sessionStorage.setItem(STORAGE_KEY, JSON.stringify({ web: sessions }, (key, value) =>
+    key === 'local' || key === 'detail' ? undefined : value));
 }
 
 export function createBrowserSession(title = '新会话', { titleSource = 'default' } = {}) {
@@ -174,4 +178,152 @@ export function turnAnchor(sessionId, turnId) {
     ? turnId.id ?? (turnId.run_id ? `run-${turnId.run_id}` : `turn-${Number(turnId.created_at) || 0}`)
     : turnId;
   return `turn-${sessionId}-${id}`;
+}
+
+// --- server-backed session views ---------------------------------------
+//
+// The SQLite history is the source for every session created through the Web
+// API.  The browser keeps its old tab-local records as an independent, view-only
+// group: they are never uploaded and never overwrite a server row.  These pure
+// projections keep the merge rule testable without a DOM.
+
+const SERVER_TITLE_FALLBACK = '未命名会话';
+
+export function serverSessionView(row) {
+  const title = typeof row?.title === 'string' && row.title.trim() ? row.title : SERVER_TITLE_FALLBACK;
+  return {
+    id: String(row?.id ?? ''),
+    title,
+    // The server does not persist a title source; the detail page can compare
+    // the title with the first prompt to tell a manual name from the auto one.
+    title_source: 'server',
+    created_at: Number(row?.created_at) || 0,
+    updated_at: Number(row?.updated_at) || Number(row?.created_at) || 0,
+    turns: [],
+    server: true,
+    workspace_id: row?.workspace_id ?? null,
+    cwd: row?.cwd ?? null,
+    status: row?.status ?? 'unknown',
+    resumable: Boolean(row?.resumable),
+    active: Boolean(row?.active),
+    local: null,
+  };
+}
+
+/**
+ * Merge server rows with the tab-local records.
+ *
+ * A server row always wins the identity, title and timestamps.  A local record
+ * with the same id contributes only its display cache (`turns`, attachments,
+ * model/permission choices); a local-only record stays visible in its own group
+ * with `server: false`.  Nothing here writes to the server.
+ */
+export function mergeSessionViews(localSessions, serverRows) {
+  const merged = new Map();
+  for (const row of Array.isArray(serverRows) ? serverRows : []) {
+    if (row == null || typeof row !== 'object' || typeof row.id !== 'string') continue;
+    const view = serverSessionView(row);
+    merged.set(view.id, view);
+  }
+  for (const record of Array.isArray(localSessions) ? localSessions : []) {
+    if (record == null || typeof record !== 'object' || typeof record.id !== 'string') continue;
+    const turns = Array.isArray(record.turns) ? record.turns : [];
+    const existing = merged.get(record.id);
+    if (existing) {
+      // A continued legacy record keeps its un-uploaded title in this tab; the
+      // server row still wins status, workspace, timestamps and history.
+      const keepTitle = record.keep_title === true && typeof record.title === 'string' && record.title.trim();
+      merged.set(record.id, { ...existing, local: record, turns,
+        ...(keepTitle ? { title: record.title, title_source: record.title_source } : {}) });
+    } else merged.set(record.id, {
+      ...record, turns, server: false, workspace_id: null, cwd: null,
+      status: 'local', resumable: false, active: false, local: record,
+      title: typeof record.title === 'string' && record.title.trim() ? record.title : SERVER_TITLE_FALLBACK,
+    });
+  }
+  return [...merged.values()].sort((left, right) =>
+    (Number(right.updated_at) || 0) - (Number(left.updated_at) || 0));
+}
+
+/**
+ * Project the durable session detail into chat turns.
+ *
+ * `detail.turns[].id` is the run id the SSE stream uses, so operation links and
+ * chat anchors stay stable across a reload.  User and assistant messages are
+ * grouped by `turn_id`; events keep their server sequence.
+ */
+export function turnsFromServerDetail(detail) {
+  const messages = Array.isArray(detail?.messages) ? detail.messages : [];
+  const events = Array.isArray(detail?.events) ? detail.events : [];
+  return (Array.isArray(detail?.turns) ? detail.turns : []).map((turn) => {
+    const id = String(turn?.id ?? '');
+    const rows = messages.filter((message) => String(message?.turn_id ?? '') === id);
+    const user = rows.find((message) => message?.role === 'user');
+    const assistant = [...rows].reverse().find((message) => message?.role === 'assistant');
+    const status = turn?.status ?? 'completed';
+    let response = typeof assistant?.content === 'string' ? assistant.content : '';
+    if (!response && status === 'waiting_approval') {
+      response = '本轮已暂停，等待审批。请到审批队列批准或拒绝后继续。';
+    } else if (!response && status === 'failed') {
+      response = '本轮失败；服务端已记录该轮状态。';
+    }
+    return {
+      id,
+      run_id: id,
+      prompt: typeof user?.content === 'string' ? user.content : '（历史轮次）',
+      response,
+      status,
+      created_at: Number(turn?.started_at) || Number(turn?.finished_at) || 0,
+      events: events.filter((event) => String(event?.run_id ?? '') === id),
+      server: true,
+    };
+  });
+}
+
+/**
+ * Merge the durable turns with the tab's display cache.
+ *
+ * The server keeps prompt/response/status/events; a matching local turn only
+ * re-attaches display-only metadata (attachment labels, model and permission
+ * snapshot) that the public history contract deliberately does not store.  A
+ * local turn that the server has not persisted yet (the live round) is appended
+ * so an in-flight request never disappears from the page.
+ */
+export function mergeTurnViews(serverTurns, localTurns) {
+  const cached = Array.isArray(localTurns) ? localTurns : [];
+  const byRun = new Map();
+  for (const turn of cached) {
+    for (const key of [turn?.run_id, turn?.id]) {
+      if (key == null || key === '') continue;
+      const text = String(key);
+      if (!byRun.has(text)) byRun.set(text, turn);
+    }
+  }
+  const merged = (Array.isArray(serverTurns) ? serverTurns : []).map((turn) => {
+    const local = byRun.get(String(turn?.id ?? '')) ?? byRun.get(String(turn?.run_id ?? ''));
+    if (!local) return turn;
+    return {
+      ...turn,
+      ...(local.attachments?.length ? { attachments: local.attachments } : {}),
+      ...(local.model ? { model: local.model } : {}),
+      ...(local.permission ? { permission: local.permission } : {}),
+    };
+  });
+  const known = new Set(merged.flatMap((turn) =>
+    [turn?.id, turn?.run_id].filter((value) => value != null && value !== '').map(String)));
+  for (const turn of cached) {
+    const keys = [turn?.id, turn?.run_id]
+      .filter((value) => value != null && value !== '').map(String);
+    if (keys.some((key) => known.has(key))) continue;
+    merged.push(turn);
+  }
+  return merged;
+}
+
+/** The title source shown on the detail page for one server session. */
+export function serverTitleSource(title, detail) {
+  const user = (Array.isArray(detail?.messages) ? detail.messages : [])
+    .find((message) => message?.role === 'user');
+  const summary = summarizePrompt(user?.content);
+  return summary && summary === String(title ?? '').trim() ? 'auto' : 'manual';
 }

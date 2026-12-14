@@ -38,11 +38,13 @@
                 <button type="button" id="attach" class="button capsule" aria-controls="attachment-input">添加附件</button>
                 <span id="attachment-hint" class="meta">文本/代码 · 最多 5 个</span>
                 <span class="composer-spacer" aria-hidden="true"></span>
+                <label class="field compact" for="workspace-select"><span>工作区</span><select id="workspace-select" disabled><option>加载中…</option></select></label>
                 <label class="field compact" for="model-select"><span>模型</span><select id="model-select" disabled><option>加载中…</option></select></label>
                 <label class="field compact" for="permission-select"><span>权限</span><select id="permission-select"><option value="read_only">只读（默认）</option><option value="workspace_write">工作区内放权</option><option value="full_access">完全权限</option></select></label>
                 <button type="submit" id="send" class="primary" data-focus="send">发送消息</button>
               </div>
               <p id="permission-note" class="meta composer-note">只读：读取直接执行，写入等操作需要审批。当前服务仅授权启动时的工作区根目录，区外路径始终拒绝。</p>
+              <p id="workspace-note" class="meta composer-note">首轮发送会在所选工作区创建服务端会话；旧标签历史不会上传。</p>
             </form>
           </section>
           <section class="card panel event-panel" aria-labelledby="operations-title">
