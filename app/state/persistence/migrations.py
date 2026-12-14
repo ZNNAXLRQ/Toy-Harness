@@ -77,14 +77,49 @@ def backfill(db):
 
 
 def migrate(db, path, schema):
+    def statements():
+        """Yield complete SQL statements from the canonical schema file."""
+
+        statement = ""
+        for line in schema.splitlines(keepends=True):
+            statement += line
+            if sqlite3.complete_statement(statement):
+                yield statement
+                statement = ""
+
+    def workspace_statements():
+        """The additive part of the schema introduced after database version 2.
+
+        Version 2 databases predate the workspace registry.  Keep their version
+        and history untouched, but apply the idempotent workspace DDL so
+        manually initialised and upgraded databases converge on the same
+        tables.
+        """
+
+        for statement in statements():
+            lowered = statement.lower()
+            if "workspaces" in lowered or "one_default_workspace" in lowered:
+                yield statement
+
+    def ensure_workspaces():
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            if db.execute("PRAGMA user_version").fetchone()[0] != 2:
+                return
+            for statement in workspace_statements():
+                db.execute(statement)
+
     version = db.execute("PRAGMA user_version").fetchone()[0]
-    if version == 2:
-        return
-    if version not in (0, 1):
-        raise StateError(f"Unsupported database version {version}")
     existing = {
         r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")
     }
+    if version == 2:
+        if existing and not {"sessions", "messages", "tool_calls", "approvals"} <= existing:
+            raise StateError("Unrecognized database")
+        ensure_workspaces()
+        return
+    if version not in (0, 1):
+        raise StateError(f"Unsupported database version {version}")
     if existing:
         if not {"sessions", "messages", "tool_calls", "approvals"} <= existing:
             raise StateError("Unrecognized database")
@@ -110,11 +145,7 @@ def migrate(db, path, schema):
                     ):
                         if name not in columns:
                             db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {kind}")
-        statement = ""
-        for line in schema.splitlines(keepends=True):
-            statement += line
-            if sqlite3.complete_statement(statement):
-                db.execute(statement)
-                statement = ""
+        for statement in statements():
+            db.execute(statement)
         if existing:
             backfill(db)

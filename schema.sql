@@ -22,6 +22,26 @@ CREATE TABLE IF NOT EXISTS sessions (
     updated_at INTEGER
 );
 
+-- 工作区登记：稳定 ID + 规范化目录（path_key）用于去重和会话归组。
+-- sessions.cwd 仍保存会话首次创建时固定下来的实际目录，这里只登记目录。
+-- path_key 使用平台路径规则归一化（Windows 不区分大小写），path 保留规范展示路径。
+-- 这是对 version 2 的增量表；migrations.migrate 在打开已有 version 2 库时幂等补建，
+-- 因此数据库版本号保持 2，不重写旧表和历史。
+CREATE TABLE IF NOT EXISTS workspaces (
+    id TEXT PRIMARY KEY,
+    path TEXT NOT NULL,
+    path_key TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL,
+    is_default INTEGER NOT NULL DEFAULT 0 CHECK (is_default IN (0, 1)),
+    created_at INTEGER,
+    updated_at INTEGER
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS one_default_workspace
+    ON workspaces(is_default) WHERE is_default=1;
+CREATE INDEX IF NOT EXISTS workspaces_updated
+    ON workspaces(updated_at DESC, path);
+
 CREATE TABLE IF NOT EXISTS messages (
     turn_id TEXT,
     step_id TEXT,

@@ -2,5 +2,6 @@
 
 from app.state.persistence.factory import create_stores
 from app.state.persistence.store import SqliteStore
+from app.state.persistence.workspaces import WorkspaceStore
 
-__all__ = ["SqliteStore", "create_stores"]
+__all__ = ["SqliteStore", "WorkspaceStore", "create_stores"]

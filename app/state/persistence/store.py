@@ -15,7 +15,7 @@ from app.common.api.state_store import (
 )
 from app.common.exception import ApprovalError, ConflictError, NotFoundError, StateError
 
-from .database import Database, operation
+from .database import operation
 from .history import (
     HistoryStore,
     active_turn,
@@ -26,6 +26,7 @@ from .history import (
     step,
 )
 from .records import active_session, get, insert, message_seq, now, require
+from .workspaces import WorkspaceStore
 
 
 def append(db, sid, role, content, call_id=None):
@@ -61,13 +62,23 @@ def transition(current, target):
         raise StateError(f"illegal tool transition {current} -> {target}")
 
 
-class SqliteStore(HistoryStore, Database):
+class SqliteStore(HistoryStore, WorkspaceStore):
     @operation(write=True)
-    def create_session(self, db, *, title=None, agents_md_version=None):
+    def create_session(self, db, *, title=None, agents_md_version=None,
+                       cwd=None, workspace_id=None):
+        """Create a session with its directory fixed at creation time.
+
+        ``workspace_id`` selects a registered workspace, ``cwd`` selects a
+        legal directory under the launch root, and otherwise the current
+        default workspace (or the launch root) is used.  Later default changes
+        only affect new sessions.
+        """
+
+        directory = self.new_session_directory(db, cwd=cwd, workspace_id=workspace_id)
         row = insert(
             db,
             "sessions",
-            cwd=self.workspace,
+            cwd=directory,
             title=title,
             agents_md_version=agents_md_version,
             status="idle",
@@ -78,7 +89,7 @@ class SqliteStore(HistoryStore, Database):
             db,
             row.id,
             "session_created",
-            payload={"title": title, "cwd": self.workspace},
+            payload={"title": title, "cwd": directory},
         )
         return row
 

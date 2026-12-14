@@ -42,3 +42,16 @@ class Workspace:
         if not resolved.is_relative_to(self.root):
             raise ValueError("Path is outside the workspace")
         return resolved
+
+    def resolve_directory(self, value):
+        """Resolve a path that must be an existing directory inside this root.
+
+        Registration and session ownership need a real directory, not merely a
+        path that would be legal for a future write.  The link and traversal
+        checks stay identical to :meth:`resolve`.
+        """
+
+        resolved = self.resolve(value)
+        if not resolved.is_dir():
+            raise NotADirectoryError(str(resolved))
+        return resolved
