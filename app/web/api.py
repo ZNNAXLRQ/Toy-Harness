@@ -122,10 +122,10 @@ def reject(status, code):
 
 
 def create_app(workspace, *, offline=False, fake_provider_factory=None, provider_env_file=None,
-               fake_subagent_factory=None, database_path=None):
+               fake_subagent_factory=None, database_path=None, tool_config=None):
     runtime = Runtime(workspace, offline, fake_provider_factory, provider_env_file,
                       fake_subagent_factory=fake_subagent_factory,
-                      database_path=database_path)
+                      database_path=database_path, tool_config=tool_config)
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False)
 
     @app.middleware("http")
@@ -206,6 +206,7 @@ def create_app(workspace, *, offline=False, fake_provider_factory=None, provider
                     "text_extensions": sorted(ATTACHMENT_TEXT_SUFFIXES),
                     "note": "当前 Provider 只接受文本/代码附件；媒体附件会被拒绝，也不会外连。",
                 },
+                "managed_tools": runtime.tools.capability_view(),
             },
         }
 

@@ -1981,32 +1981,44 @@ const defaultToolSelection = () => ['read_file', 'list_files'];
 function initTools(tools) {
   $('tools-title').textContent = '已注册的 Web 工具';
   page.querySelector('.meta').textContent = '来自实际工具注册表；只能通过聊天由 Agent 调用 Web 允许的工具。';
-  page.querySelector('.panel-foot').textContent = '默认只读；write_file 只有显式启用、并在 Web 审批队列批准后才会执行，拒绝则不执行。子代理只拿到父轮本次已启用且可委派的后台工具，写入仍需审批，且不能继续委派。';
+  page.querySelector('.panel-foot').textContent = '默认只读；写入、进程、网络与敏感扩展只有显式启用并在服务端本机配置允许、且经 Web 审批队列批准后才会执行，拒绝则不执行。子代理只拿到父轮本次已启用且可委派的后台工具，写入仍需审批，且不能继续委派或获得进程/网络能力。';
   const columns = page.querySelector('thead tr');
   columns.deleteCell(2);
   const input = $('tool-search');
   const sortedTools = sortToolsByName(tools);
+  const selectableNames = new Set(tools
+    .filter((tool) => tool.selectable)
+    .map(({ schema }) => schema?.function?.name)
+    .filter(Boolean));
   const render = () => {
     const term = input.value.trim().toLowerCase();
     const rows = sortedTools.filter(({ schema: { function: { name, description } } }) =>
       `${name} ${description ?? ''}`.toLowerCase().includes(term))
-       .map(({ schema: { function: { name, description, parameters } }, selectable, delegatable }) => {
-         const checked = selectedTools().includes(name);
-         const label = (on) => APPROVAL_TOOL.has(name)
-           ? (on ? '已启用 · 写入（需审批 · 可委派）' : '未启用 · 写入（需审批）')
-           : DELEGATION_TOOL.has(name) ? (on ? '已启用 · 委派（仅父轮）' : '未启用 · 委派（仅父轮）')
-             : delegatable ? (on ? '已启用 · 可委派' : '未启用 · 可委派')
-               : (on ? '已启用 · 只读' : '未启用');
+       .map(({ schema: { function: { name, description, parameters } }, selectable, delegatable,
+                approval_required: approvalRequired, server_enabled: serverEnabled, kind }) => {
+         const canSelect = Boolean(selectable) && serverEnabled !== false;
+         const checked = canSelect && selectedTools().includes(name);
+         const needsApproval = approvalRequired ?? APPROVAL_TOOL.has(name);
+         const label = (on) => DELEGATION_TOOL.has(name) || kind === 'delegation'
+           ? (on ? '已启用 · 委派（仅父轮）' : '未启用 · 委派（仅父轮）')
+           : kind === 'process' || name === 'execute_command' || name === 'run_python'
+             ? (on ? '已启用 · 进程（需审批 · 不可委派）' : '未启用 · 进程（需审批）')
+             : kind === 'network' || name === 'http_get'
+               ? (on ? '已启用 · 网络（需审批 · 不可委派）' : '未启用 · 网络（需审批）')
+               : needsApproval
+                 ? (on ? '已启用 · 需审批' : '未启用 · 需审批')
+                 : delegatable ? (on ? '已启用 · 可委派' : '未启用 · 可委派')
+                   : (on ? '已启用 · 只读' : '未启用');
          const toggle = el('label', { class: 'tool-toggle' },
-           el('input', { type: 'checkbox', checked, disabled: !selectable, 'aria-label': `${name} 工具开关` }));
+           el('input', { type: 'checkbox', checked, disabled: !canSelect,
+             'aria-label': `${name} 工具开关` }));
           const status = el('span', { class: 'badge' },
-            selectable ? label(checked) : '受限 · 不可用');
+            canSelect ? label(checked) : '受限 · 不可用');
           toggle.querySelector('input').onchange = (event) => {
            const current = new Set(selectedTools());
            if (event.target.checked) current.add(name); else current.delete(name);
            if (!current.size) defaultToolSelection().forEach((item) => current.add(item));
-           writeToolPrefs([...current].filter((item) => tools.some(({ schema }) => schema.function.name === item &&
-             schema.function.name && SELECTABLE.has(item))));
+           writeToolPrefs([...current].filter((item) => selectableNames.has(item)));
             status.textContent = label(event.target.checked);
          };
          return [name, description ?? '—',

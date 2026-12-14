@@ -4,7 +4,7 @@ import re
 import time
 from collections.abc import Callable
 from contextlib import contextmanager, nullcontext
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from threading import RLock
 from uuid import uuid4
@@ -40,13 +40,21 @@ from app.state.cache.project_context import ProjectContextCache
 from app.state.context.factory import create_context_manager
 from app.state.context.history import wire_messages
 from app.state.persistence.workspaces import WorkspaceError, workspace_view
-from app.tools.registry import create_builtin_registry, validate_arguments
+from app.tools.http_tool import HTTP_NAME
+from app.tools.registry import (
+    SHELL_TOOLS,
+    coerce_tool_config,
+    create_builtin_registry,
+    load_tool_config,
+    validate_arguments,
+)
 from app.tools.rollback import (
     CheckpointConflict,
     CheckpointNotFound,
     RollbackManager,
     WriteCheckpointError,
 )
+from app.tools.search import SEARCH_NAME
 from app.tools.workspace import Workspace
 
 from app.web.provider_settings import (
@@ -136,6 +144,7 @@ _TARGET_FIELDS = {
     "read_file": "file_path",
     "write_file": "file_path",
     "list_files": "directory",
+    "search_files": "directory",
 }
 
 
@@ -370,11 +379,13 @@ class ReadOnlyTools:
     """
 
     def __init__(self, workspace, enabled=None, *, subagents=None, claims=None,
-                 permission=DEFAULT_PERMISSION):
+                 permission=DEFAULT_PERMISSION, config=None):
         self._lock = RLock()
         self.approved: set[str] = set()
         self.scope = Workspace(workspace)
-        self.registry = create_builtin_registry(workspace, approval=_CallGate(self))
+        self.config = coerce_tool_config(config) if config is not None else coerce_tool_config(None)
+        self.registry = create_builtin_registry(
+            workspace, approval=_CallGate(self), tool_config=self.config)
         self.private_values = ()
         self.subagents = subagents
         self.claims = claims if claims is not None else WorkspaceClaims()
@@ -387,17 +398,85 @@ class ReadOnlyTools:
         if permission not in PERMISSIONS:
             raise ToolSelectionError("Invalid Web permission")
         self.permission = permission
+        self.extension_names = frozenset(getattr(self.registry, "extension_names", ()))
+        builtin_sensitive = {"write_file"} | SHELL_TOOLS | {HTTP_NAME}
+        self._sensitive_extensions = frozenset(set(self.registry.sensitive) - builtin_sensitive)
+        self._approval_tools = frozenset(
+            {"write_file"} | SHELL_TOOLS | {HTTP_NAME} | self._sensitive_extensions)
+        available = set(READ_TOOLS) | {"write_file", DELEGATE_TOOL}
+        registry_available = getattr(self.registry, "available_tools", None)
+        if registry_available is not None:
+            # Per-tool server capability: e.g. run_python stays unavailable
+            # unless the allow-list authorizes the actual interpreter path.
+            available |= set(registry_available)
+        else:
+            search_available = bool(getattr(self.registry, "search_enabled", self.config.search_enabled))
+            shell_available = bool(getattr(self.registry, "shell_enabled", self.config.shell_available))
+            http_available = bool(getattr(self.registry, "http_enabled", self.config.http_enabled))
+            if search_available:
+                available.add(SEARCH_NAME)
+            if shell_available:
+                available |= set(SHELL_TOOLS)
+            if http_available:
+                available.add(HTTP_NAME)
+            available |= set(self.extension_names)
+        available |= set(self.extension_names)
+        self.selectable_names = frozenset(available)
         if enabled is None:
             self.enabled = set(READ_TOOLS)
         else:
             selected = set(enabled)
-            if len(selected) != len(enabled) or not selected <= AVAILABLE_TOOLS:
+            if len(selected) != len(enabled) or not selected <= self.selectable_names:
                 raise ToolSelectionError("Invalid Web tool selection")
             self.enabled = selected
 
     @property
     def approval_tools(self):
-        return APPROVAL_TOOLS
+        return self._approval_tools
+
+    def is_server_enabled(self, name):
+        return name in self.selectable_names
+
+    def tool_kind(self, name):
+        if name in READ_TOOLS or name == SEARCH_NAME:
+            return "read"
+        if name == "write_file":
+            return "write"
+        if name in SHELL_TOOLS:
+            return "process"
+        if name == HTTP_NAME:
+            return "network"
+        if name == DELEGATE_TOOL:
+            return "delegation"
+        if name in self.extension_names:
+            return "extension"
+        return "other"
+
+    def capability_view(self):
+        """Local capability summary for the runtime read model (no credentials)."""
+
+        return {
+            "search": {
+                "configured": bool(self.config.search_enabled),
+                "available": SEARCH_NAME in self.selectable_names,
+            },
+            "shell": {
+                "configured": bool(self.config.shell_enabled),
+                "available": bool(SHELL_TOOLS & self.selectable_names),
+                "allowed_commands": list(self.config.shell_allowed_commands),
+                "timeout": self.config.shell_timeout,
+                "max_output_bytes": self.config.shell_max_output_bytes,
+            },
+            "http": {
+                "configured": bool(self.config.http_enabled),
+                "available": HTTP_NAME in self.selectable_names,
+                "allowed_hosts": list(self.config.http_allowed_hosts),
+                "allowed_schemes": list(self.config.http_allowed_schemes),
+                "timeout": self.config.http_timeout,
+                "max_response_bytes": self.config.http_max_response_bytes,
+            },
+            "extensions": sorted(self.extension_names),
+        }
 
     def approval_decision(self, name, arguments):
         """Server-side policy: ``direct``, ``approval`` or ``deny``.
@@ -407,9 +486,13 @@ class ReadOnlyTools:
         tool outside the workspace is never auto-approved by a permission mode.
         """
 
-        if name not in self.enabled:
+        if name not in self.enabled or name not in self.selectable_names:
             return "deny"
-        if name not in APPROVAL_TOOLS:
+        if name in SHELL_TOOLS or name == HTTP_NAME or name in self._sensitive_extensions:
+            # Process and network access are never released by a workspace
+            # permission mode: each dispatch requires an explicit approval.
+            return "approval"
+        if name not in self._approval_tools:
             return "direct"
         field = _TARGET_FIELDS.get(name)
         value = arguments.get(field) if isinstance(arguments, dict) else None
@@ -465,6 +548,11 @@ class ReadOnlyTools:
             inspect.signature(self.registry.functions[name]).bind(**arguments)
             if name in {"write_file", "run_python"}:
                 self.scope.resolve(arguments["file_path"])
+            elif name == SEARCH_NAME:
+                directory = arguments.get("directory", ".")
+                if not isinstance(directory, str) or not directory.strip():
+                    raise ValueError("directory must be a non-empty string")
+                self.scope.resolve_directory(directory)
         except Exception:
             return "Tool arguments are invalid for this workspace."
         return None
@@ -485,9 +573,9 @@ class ReadOnlyTools:
 
     @staticmethod
     def _claim_is_recursive(name):
-        """``list_files`` walks the whole subtree below its directory target."""
+        """``list_files``/``search_files`` walk the whole directory subtree."""
 
-        return name == "list_files"
+        return name in {"list_files", SEARCH_NAME}
 
     def execute(self, call_id, name, arguments):
         if name not in self.enabled:
@@ -499,7 +587,7 @@ class ReadOnlyTools:
                 return self.delegator(call_id, arguments)
             except Exception:
                 return ToolResult("error", "Subagent delegation failed.")
-        if name in APPROVAL_TOOLS:
+        if name in self._approval_tools:
             with self._lock:
                 if call_id not in self.approved:
                     return ToolResult("denied", "Operation requires approval before dispatch.", False)
@@ -516,6 +604,7 @@ class ReadOnlyTools:
         target = self._path_target(name, arguments)
         guard = (self.claims.claim(target, subtree=self._claim_is_recursive(name))
                  if target is not None else nullcontext())
+        verbose = name in SHELL_TOOLS or name == HTTP_NAME or name in self.extension_names
         try:
             with guard:
                 result = self.registry.execute(call_id, name, arguments)
@@ -526,11 +615,9 @@ class ReadOnlyTools:
                         # The pre-write row remains and startup reconciliation
                         # will classify it instead of silently forgetting it.
                         pass
-                if result.status != "error":
-                    # Keep the backend-only receipt for the state store; public
-                    # content still comes from public_data().
-                    return ToolResult(result.status, public_data(result.data, self.private_values),
-                                      result.approved, getattr(result, "receipt", None))
+                if result.status != "error" or verbose:
+                    # Redact public data without dropping the backend-only receipt.
+                    return replace(result, data=public_data(result.data, self.private_values))
         except TimeoutError:
             if name in APPROVAL_TOOLS and callable(self.write_sink):
                 try:
@@ -547,11 +634,12 @@ class ReadOnlyTools:
                 except Exception:
                     pass
         finally:
-            if name in APPROVAL_TOOLS:
+            if name in self._approval_tools:
                 with self._lock:
                     self.approved.discard(call_id)
         # Keep registry diagnostics, which can include paths and exceptions, out of the model history too.
-        return ToolResult("error", "Read operation failed." if name in READ_TOOLS else "Tool operation failed.")
+        return ToolResult("error", "Read operation failed."
+                          if name in READ_TOOLS or name == SEARCH_NAME else "Tool operation failed.")
 
 
 class ProviderUnavailable(Exception):
@@ -774,7 +862,7 @@ class WebRun:
 class Runtime:
     def __init__(self, workspace, offline=False, fake_provider_factory: Callable[[], LLMProvider] | None = None,
                  provider_env_file=None, fake_subagent_factory: Callable[[], LLMProvider] | None = None,
-                 database_path=None):
+                 database_path=None, tool_config=None):
         if fake_provider_factory is not None and not offline:
             raise ValueError("A fake provider factory requires offline mode")
         if fake_subagent_factory is not None and not offline:
@@ -813,7 +901,10 @@ class Runtime:
             usage=self.state,
             audit_sink=self._record_subagent_audit,
         )
-        self.tools = ReadOnlyTools(workspace, subagents=self.subagents, claims=self.claims)
+        self.tool_config = (coerce_tool_config(tool_config)
+                            if tool_config is not None else load_tool_config())
+        self.tools = ReadOnlyTools(workspace, subagents=self.subagents, claims=self.claims,
+                                   config=self.tool_config)
         self._runs: dict[str, WebRun] = {}
         self._active: dict[str, str] = {}
         self._recovering: set[str] = set()
@@ -999,15 +1090,28 @@ class Runtime:
 
     @staticmethod
     def directory_for(tools):
-        return [{"schema": schema,
-                 "enabled": schema["function"]["name"] in tools.enabled,
-                 "selectable": schema["function"]["name"] in AVAILABLE_TOOLS,
-                 "delegatable": schema["function"]["name"] in DELEGATABLE_TOOLS}
-                for schema in tools.all_schemas]
+        selectable = getattr(tools, "selectable_names", AVAILABLE_TOOLS)
+        approval = getattr(tools, "approval_tools", APPROVAL_TOOLS)
+        server_enabled = getattr(tools, "is_server_enabled", lambda name: True)
+        tool_kind = getattr(tools, "tool_kind", lambda name: "other")
+        directory = []
+        for schema in tools.all_schemas:
+            name = schema["function"]["name"]
+            directory.append({
+                "schema": schema,
+                "enabled": name in tools.enabled,
+                "selectable": name in selectable,
+                "delegatable": name in DELEGATABLE_TOOLS,
+                "approval_required": name in approval,
+                "server_enabled": bool(server_enabled(name)),
+                "kind": tool_kind(name),
+            })
+        return directory
 
     def tools_for(self, selected, permission=DEFAULT_PERMISSION, *, workspace=None):
         return ReadOnlyTools(workspace or self.workspace, selected, subagents=self.subagents,
-                             claims=self.claims, permission=permission)
+                             claims=self.claims, permission=permission,
+                             config=self.tool_config)
 
     @staticmethod
     def public_text(text, private_values=()):
