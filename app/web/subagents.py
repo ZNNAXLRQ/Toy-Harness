@@ -100,8 +100,41 @@ def _error(message: str) -> ToolResult:
     return ToolResult("error", message)
 
 
+class _UsageRecordingProvider:
+    """Wrap a background provider so each model call persists measured usage."""
+
+    def __init__(self, provider, usage, *, session_id: str, run_id: str) -> None:
+        self._provider = provider
+        self._usage = usage
+        self._session_id = session_id
+        self._run_id = run_id
+
+    def complete(self, messages, tools):
+        model = getattr(self._provider, "model", None)
+        call_id = None
+        try:
+            call_id = self._usage.begin_model(
+                self._session_id, type(self._provider).__name__, model,
+                run_id=self._run_id)
+            response = self._provider.complete(messages, tools)
+        except Exception:
+            if call_id is not None:
+                try:
+                    self._usage.finish_model(call_id, None, "failed")
+                except Exception:  # noqa: BLE001 - keep the provider error
+                    pass
+            raise
+        self._usage.finish_model(call_id, response, None)
+        return response
+
+    def close(self):
+        close = getattr(self._provider, "close", None)
+        if callable(close):
+            close()
+
+
 class SubagentService:
-    """Owns the process-local run store, background scheduler and approval bridge."""
+    """Owns the run store, background scheduler and approval bridge."""
 
     def __init__(
         self,
@@ -110,10 +143,15 @@ class SubagentService:
         approvals: ProcessApprovalStore,
         policy: DelegationPolicy | None = None,
         claims: WorkspaceClaims | None = None,
+        run_store=None,
+        usage=None,
+        audit_sink: Callable[..., Any] | None = None,
     ) -> None:
         self.policy = policy or WEB_DELEGATION_POLICY
         self.approvals = approvals
-        self.store = ProcessSubagentRunStore()
+        self.store = run_store if run_store is not None else ProcessSubagentRunStore()
+        self.usage = usage
+        self.audit_sink = audit_sink
         self.scheduler = ProcessSubagentScheduler(
             provider_factory=provider_factory,
             run_store=self.store,
@@ -169,13 +207,23 @@ class SubagentService:
             context={"parent_run_id": parent_run_id},
         )
         relay = self._relay(parent_run_id, on_event)
+        raw_factory = provider_factory or self.provider_factory
+        run_id = task.id
+
+        def recording_factory():
+            provider = raw_factory()
+            if self.usage is None:
+                return provider
+            return _UsageRecordingProvider(provider, self.usage,
+                                           session_id=session_id, run_id=run_id)
+
         try:
             row = self.scheduler.start(
                 task,
                 tools,
                 on_event=relay,
                 approval_gate=self._approval_gate(session_id),
-                provider_factory=provider_factory,
+                provider_factory=recording_factory,
             )
         except SubagentError as error:
             return _error(f"Subagent could not start: {error}")
@@ -226,21 +274,48 @@ class SubagentService:
         with self._lock:
             approval_ids = list(self._pending_approvals.get(run_id, ()))
         for approval_id in approval_ids:
+            prior = self.approvals.get(approval_id)
+            if prior is None or prior.status != "pending":
+                continue
             try:
-                self.approvals.close(approval_id, status=status, actor="system", reason=reason)
+                row = self.approvals.close(approval_id, status=status, actor="system",
+                                           reason=reason)
             except (ApprovalConflict, ApprovalNotFound):
                 # A human decision or another close already won; never retry.
                 continue
+            self._mirror_close(row, reason)
+
+    def _mirror_close(self, row, reason: str | None) -> None:
+        if self.audit_sink is None or row is None:
+            return
+        try:
+            self.audit_sink(
+                action=f"approval_{row.status}", actor=row.decided_by or "system",
+                session_id=row.session_id,
+                detail={"approval_id": row.id, "call_id": row.call_id,
+                        "tool_name": row.tool_name, "decision": row.status,
+                        "reason": reason})
+        except Exception:  # noqa: BLE001 - the closure already won
+            pass
 
     def _approval_gate(self, session_id: str):
         def settle(approval_id: str, status: str, reason: str):
             """Move a pending row to a terminal non-decision state (atomic)."""
 
+            prior = self.approvals.get(approval_id)
+            if prior is None:
+                return None
+            if prior.status == status:
+                return prior
+            if prior.status != "pending":
+                return prior
             try:
-                return self.approvals.close(approval_id, status=status,
-                                            actor="system", reason=reason)
+                row = self.approvals.close(approval_id, status=status,
+                                           actor="system", reason=reason)
             except (ApprovalConflict, ApprovalNotFound):
                 return self.approvals.get(approval_id)
+            self._mirror_close(row, reason)
+            return row
 
         def gate(*, run_id: str, call_id: str, tool_name: str, arguments: dict[str, Any],
                  description: str, on_waiting: Callable[[str, str], None]) -> dict[str, Any]:
@@ -306,10 +381,14 @@ class SubagentService:
 
     def list_rows(self, session_id: str | None = None, *,
                   parent_run_id: str | None = None) -> list[ProcessSubagentRun]:
-        rows: Iterable[ProcessSubagentRun] = (self.store.list_for_parent(parent_run_id)
-                                              if parent_run_id is not None else self.store.list_runs(session_id))
         if session_id is not None:
-            rows = [row for row in rows if row.session_id == session_id]
+            rows: Iterable[ProcessSubagentRun] = self.store.list_runs(session_id)
+            if parent_run_id is not None:
+                rows = [row for row in rows if row.parent_run_id == parent_run_id]
+        elif parent_run_id is not None:
+            rows = self.store.list_for_parent(parent_run_id)
+        else:
+            rows = self.store.list_runs(None)
         return sorted(rows, key=lambda row: (row.created_at, row.id))
 
     def get_row(self, run_id: str) -> ProcessSubagentRun | None:

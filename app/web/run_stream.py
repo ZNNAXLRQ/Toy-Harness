@@ -64,7 +64,7 @@ def _stream_work(queue, runtime, tools, work):
 
 
 def stream_runtime(runtime, prompt, tools=None, session_id=None, *, permission=None,
-                   profile_id=None, attachments=None):
+                   profile_id=None, attachments=None, workspace_id=None):
     """Yield redacted SSE frames while preserving the normal run JSON contract."""
     tools = runtime.tools if tools is None else tools
     permission = permission or getattr(tools, "permission", "read_only")
@@ -78,7 +78,7 @@ def stream_runtime(runtime, prompt, tools=None, session_id=None, *, permission=N
     def work(publish):
         return runtime.start_run(prompt, tools.enabled, session_id=session_id, on_event=publish,
                                  permission=permission, profile_id=profile_id,
-                                 attachments=attachments)
+                                 attachments=attachments, workspace_id=workspace_id)
 
     yield from _stream_work(Queue(), runtime, tools, work)
 
