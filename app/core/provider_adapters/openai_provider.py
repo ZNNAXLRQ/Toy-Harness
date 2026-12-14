@@ -7,6 +7,9 @@ This module only translates between the harness port and the SDK shape:
 * tool definitions are forwarded unchanged, using the OpenAI function format;
 * responses become :class:`ModelResponse` with finish reason, tool calls,
   reasoning content and normalized usage counters;
+* legacy ``message.function_call`` responses are rejected with
+  :class:`ProviderError`: this adapter always sends ``tools`` and can only
+  replay ``tool_calls`` + ``role=tool``, so such a call could never be answered;
 * SDK failures become :class:`ProviderError` so no vendor exception escapes.
 
 No retries, streaming, environment lookup or configuration parsing live here.
@@ -14,7 +17,6 @@ No retries, streaming, environment lookup or configuration parsing live here.
 
 from __future__ import annotations
 
-import uuid
 from collections.abc import Mapping
 from typing import Any
 
@@ -32,7 +34,10 @@ DEFAULT_MODEL = "gpt-4o-mini"
 
 DEFAULT_BASE_URL = "https://api.openai.com/v1"
 
-# OpenAI's legacy function-call finish reason has the same meaning as tool_calls.
+# Legacy finish reasons are normalized for reporting only.  Responses that
+# actually carry the legacy single-call shape are rejected before this table is
+# applied, because this adapter always sends ``tools`` and can only round-trip
+# ``tool_calls`` / ``role=tool`` history (see ``complete``).
 FINISH_REASON_MAP: dict[str, str] = {"function_call": "tool_calls"}
 
 
@@ -52,27 +57,7 @@ def normalize_finish_reason(value: Any) -> str | None:
     return FINISH_REASON_MAP.get(str(value), str(value))
 
 
-def _legacy_call_id(completion_id: Any, position: int, nonce: str) -> str:
-    """Build a per-completion identifier for an id-less legacy function call.
-
-    The run loop rejects duplicate, empty or reused IDs, so a constant
-    ``"function_call"`` would make the second legacy call in one turn fail.
-    The completion id (when the vendor sends one) plus a per-completion nonce
-    and the call position keeps the value stable for the parsed response while
-    staying unique across completions, even if a mock or gateway reuses ids.
-    """
-
-    base = str(completion_id or "").strip()
-    prefix = f"{base}:{nonce}" if base else nonce
-    return f"{prefix}:function_call:{position}"
-
-
-def _tool_calls(
-    message: Any,
-    *,
-    completion_id: Any = None,
-    nonce: str | None = None,
-) -> list[ModelToolCall]:
+def _tool_calls(message: Any) -> list[ModelToolCall]:
     calls: list[ModelToolCall] = []
     for call in _read(message, "tool_calls", None) or []:
         function = _read(call, "function")
@@ -83,22 +68,21 @@ def _tool_calls(
                 arguments=str(_read(function, "arguments", "") or ""),
             )
         )
-
-    # Older endpoints expose a single ``function_call`` instead of tool_calls.
-    legacy = _read(message, "function_call")
-    if not calls and legacy is not None:
-        explicit_id = str(_read(legacy, "id", "") or "")
-        calls.append(
-            ModelToolCall(
-                id=explicit_id
-                or _legacy_call_id(
-                    completion_id, 0, nonce if nonce is not None else uuid.uuid4().hex
-                ),
-                name=str(_read(legacy, "name", "") or ""),
-                arguments=str(_read(legacy, "arguments", "") or ""),
-            )
-        )
     return calls
+
+
+def _legacy_function_call(message: Any) -> Any:
+    """Return the legacy single ``function_call`` payload, if the vendor sent one.
+
+    The legacy shape cannot replace ``tool_calls``: there is no ID to pair with a
+    ``role=tool`` result and no way to send the result back on a chat-completions
+    request built from ``tools``.  Callers therefore reject it instead of
+    synthesizing an ID for a call that can never be answered.
+    """
+
+    if _read(message, "tool_calls", None):
+        return None
+    return _read(message, "function_call")
 
 
 class OpenAIChatProvider:
@@ -137,10 +121,15 @@ class OpenAIChatProvider:
         message = getattr(choice, "message", None)
         usage = getattr(response, "usage", None)
         response_id = getattr(response, "id", None)
+        legacy = _legacy_function_call(message)
+        if legacy is not None:
+            raise ProviderError(
+                f"{self.provider_name} returned a legacy function_call response; "
+                "only tool_calls responses can be dispatched",
+                detail={"provider": self.provider_name, "model": self.model},
+            )
         counters = read_usage(usage)
-        calls = _tool_calls(
-            message, completion_id=response_id, nonce=uuid.uuid4().hex
-        )
+        calls = _tool_calls(message)
         return AdapterModelResponse(
             content=getattr(message, "content", None),
             tool_calls=calls,

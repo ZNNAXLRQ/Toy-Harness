@@ -259,19 +259,79 @@ def legacy_chat_payload(
     }
 
 
-async def test_openai_legacy_function_call_ids_stay_unique_across_completions():
-    """Two legacy calls in one run must not collide on a synthesized ID.
+@pytest.mark.parametrize("call_id", [None, "legacy-explicit"])
+async def test_openai_legacy_function_call_response_is_rejected_before_dispatch(call_id):
+    """A legacy-only response cannot be answered, so the adapter fails closed.
 
-    The mock reuses ``response_id`` for both completions, which is what an
-    offline double or a gateway might do; the adapter still has to mint
-    distinct IDs so the run loop accepts the second call and each tool result
-    can be paired back to its originating call.
+    This adapter always sends ``tools`` and can only replay ``tool_calls`` with
+    ``role=tool`` results.  The legacy shape needs ``functions``,
+    ``assistant.function_call`` and ``role=function``/``name`` on the follow-up,
+    which it never sends, so dispatching the call would strand the run loop.
+    The failure must happen before a ``ModelResponse`` exists and after exactly
+    one request - with or without a vendor-supplied ``id``.
     """
 
     requests = []
+
+    def handler(request):
+        requests.append(_json(request))
+        return httpx2.Response(200, json=legacy_chat_payload(call_id=call_id))
+
+    request = CompletionRequest(
+        prefix=[],
+        messages=[{"role": "user", "content": "read x"}],
+        tools=[{"type": "function", "function": {"name": "read_file", "parameters": {}}}],
+    )
+
+    async with openai_transport(handler) as client:
+        provider = OpenAIChatProvider(client, model="gpt-test")
+        with pytest.raises(ProviderError) as caught:
+            await provider.complete(request)
+
+    error = caught.value
+    assert error.code == "provider_error"
+    assert error.http_status == 502
+    assert error.detail == {"provider": "openai", "model": "gpt-test"}
+    assert "openai" in str(error)
+    assert "function_call" in str(error)
+    assert "tool_calls" in str(error)
+    # No retry, no fallback request, and nothing dispatchable on the error.
+    assert len(requests) == 1
+    assert getattr(error, "tool_calls", None) is None
+
+
+async def test_deepseek_legacy_function_call_response_is_also_rejected():
+    """DeepSeek shares the parser, so it must reject the legacy shape too."""
+
+    requests = []
+
+    def handler(request):
+        requests.append(_json(request))
+        return httpx2.Response(200, json=legacy_chat_payload())
+
+    async with openai_transport(handler) as client:
+        provider = DeepSeekProvider(client, model="deepseek-chat")
+        with pytest.raises(ProviderError) as caught:
+            await provider.complete(
+                CompletionRequest([], [{"role": "user", "content": "read x"}])
+            )
+
+    assert caught.value.detail == {"provider": "deepseek", "model": "deepseek-chat"}
+    assert "deepseek" in str(caught.value)
+    assert len(requests) == 1
+
+
+async def test_openai_standard_tool_calls_keep_vendor_ids_unchanged():
+    """Modern tool_calls keep vendor IDs all the way through the tool round trip."""
+
+    requests = []
     payloads = [
-        legacy_chat_payload(response_id="resp-legacy", arguments='{"file_path":"a"}'),
-        legacy_chat_payload(response_id="resp-legacy", arguments='{"file_path":"b"}'),
+        chat_payload(
+            content=None,
+            tool_calls=[("call-std", "read_file", '{"file_path":"x"}')],
+            finish_reason="tool_calls",
+        ),
+        chat_payload(content="done"),
     ]
 
     def handler(request):
@@ -279,80 +339,48 @@ async def test_openai_legacy_function_call_ids_stay_unique_across_completions():
         return httpx2.Response(200, json=payloads.pop(0))
 
     async with openai_transport(handler) as client:
-        provider = OpenAIChatProvider(client, model="gpt-test")
-        first = await provider.complete(
-            CompletionRequest(prefix=[], messages=[{"role": "user", "content": "read a"}])
+        provider = OpenAIChatProvider(client)
+        result = await provider.complete(
+            CompletionRequest([], [{"role": "user", "content": "read x"}])
         )
-        first_call = first.tool_calls[0]
-        assert first.finish_reason == "tool_calls"
-        assert first_call.name == "read_file"
-        assert first_call.arguments == '{"file_path":"a"}'
-
-        # The loop appends the assistant message and one tool result per call.
-        follow_up = CompletionRequest(
-            prefix=[],
-            messages=[
-                {"role": "user", "content": "read a"},
-                first.to_message(),
-                {
-                    "role": "tool",
-                    "tool_call_id": first_call.id,
-                    "content": "first result",
-                },
-            ],
+        call = result.tool_calls[0]
+        follow_up = await provider.complete(
+            CompletionRequest(
+                prefix=[],
+                messages=[
+                    {"role": "user", "content": "read x"},
+                    result.to_message(),
+                    {
+                        "role": "tool",
+                        "tool_call_id": call.id,
+                        "content": "file content",
+                    },
+                ],
+            )
         )
-        second = await provider.complete(follow_up)
-        second_call = second.tool_calls[0]
-
-    assert first_call.id
-    assert second_call.id
-    assert first_call.id != second_call.id
-    assert len({first_call.id, second_call.id}) == 2
-    assert second.finish_reason == "tool_calls"
-    assert second_call.arguments == '{"file_path":"b"}'
-
-    # Each tool result remains keyed to the call it answers in the wire history.
-    sent = requests[1]["messages"]
-    assert sent[1]["tool_calls"][0]["id"] == first_call.id
-    assert sent[2]["tool_call_id"] == first_call.id
-    assert [call["id"] for call in sent[1]["tool_calls"]] == [first_call.id]
-    assert requests[0]["messages"] == [{"role": "user", "content": "read a"}]
-
-
-async def test_openai_legacy_explicit_function_call_id_is_preserved():
-    payloads = [legacy_chat_payload(call_id="legacy-explicit")]
-
-    def handler(request):
-        return httpx2.Response(200, json=payloads.pop(0))
-
-    async with openai_transport(handler) as client:
-        result = await OpenAIChatProvider(client).complete(CompletionRequest([], []))
-
-    assert [call.id for call in result.tool_calls] == ["legacy-explicit"]
-    assert result.finish_reason == "tool_calls"
-
-
-async def test_openai_standard_tool_calls_keep_vendor_ids_unchanged():
-    payloads = [
-        chat_payload(
-            content=None,
-            tool_calls=[("call-std", "read_file", '{"file_path":"x"}')],
-            finish_reason="tool_calls",
-        )
-    ]
-
-    def handler(request):
-        return httpx2.Response(200, json=payloads.pop(0))
-
-    async with openai_transport(handler) as client:
-        result = await OpenAIChatProvider(client).complete(CompletionRequest([], []))
 
     assert result.tool_calls == [
         ModelToolCall(id="call-std", name="read_file", arguments='{"file_path":"x"}')
     ]
+    assert result.finish_reason == "tool_calls"
+    assert follow_up.content == "done"
+    assert follow_up.finish_reason == "stop"
+    # The wire history still pairs the assistant call with its tool result, so
+    # the dispatchable ID was neither replaced nor shifted by the adapter.
+    sent = requests[1]["messages"]
+    assert sent[1]["tool_calls"][0]["id"] == "call-std"
+    assert sent[1]["tool_calls"][0]["function"] == {
+        "name": "read_file",
+        "arguments": '{"file_path":"x"}',
+    }
+    assert sent[2] == {
+        "role": "tool",
+        "tool_call_id": "call-std",
+        "content": "file content",
+    }
 
 
-
+async def test_deepseek_adapter_maps_reasoning_tools_and_cache_usage():
     seen = {}
 
     def handler(request):
