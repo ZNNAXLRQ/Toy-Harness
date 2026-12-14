@@ -489,7 +489,7 @@ def create_builtin_registry(workspace, approval=None, timeout=15.0, *, tool_conf
             "run_python": process.run_python,
         }
         # Use the dispatch check for availability too: a configured path must
-        # still exist and be allowed. Python requires the current interpreter.
+        # be allowed and executable. Python requires the current interpreter.
         execute_available = any(process.authorizes(path) for path in allowed_commands)
         run_python_available = process.authorizes(sys.executable)
     else:

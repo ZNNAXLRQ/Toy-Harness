@@ -236,6 +236,22 @@ def _command_key(value, root):
     return os.path.normcase(_canonical_path(value, root))
 
 
+def _is_executable(program):
+    if os.name == "nt":
+        from ctypes import WinDLL, byref, wintypes
+
+        # Inspect the image without starting it. Legacy DOS/OS2 images and
+        # batch files are not native Windows executables for this launcher.
+        get_binary_type = WinDLL("kernel32").GetBinaryTypeW
+        get_binary_type.argtypes = (wintypes.LPCWSTR, wintypes.LPDWORD)
+        get_binary_type.restype = wintypes.BOOL
+        binary_type = wintypes.DWORD()
+        return bool(get_binary_type(program, byref(binary_type))) and binary_type.value in (
+            0, 6,  # SCS_32BIT_BINARY, SCS_64BIT_BINARY
+        )
+    return os.access(program, os.X_OK)
+
+
 def _process_environment():
     environment = {
         name: value for name, value in os.environ.items()
@@ -298,7 +314,7 @@ class ControlledProcess(BuiltinTools):
         self.max_output_bytes = max_output_bytes
 
     def authorizes(self, value):
-        """Whether ``value`` resolves to an existing, allow-listed program."""
+        """Whether ``value`` resolves to an executable, allow-listed file."""
 
         program, _ = self._authorized_program(value)
         return program is not None
@@ -316,6 +332,8 @@ class ControlledProcess(BuiltinTools):
             return None, f"Command is not allowed: {value}"
         if not os.path.isfile(program):
             return None, f"Command executable does not exist: {value}"
+        if not _is_executable(program):
+            return None, f"Command file is not executable: {value}"
         return program, None
 
     def _run_process(self, command):

@@ -7,6 +7,7 @@ temporary workspace.
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import threading
@@ -191,13 +192,18 @@ def test_server_http_hosts_keep_ports_when_env_uses_unix_pathsep(tmp_path, monke
         assert managed["http"]["allowed_hosts"] == ["127.0.0.1:8080"]
 
 
-def test_shell_reuses_the_single_verified_path_for_dispatch(tmp_path):
-    approved = tmp_path / "approved.exe"
-    other = tmp_path / "other.exe"
-    approved.touch()
-    other.touch()
+@pytest.fixture
+def system_program():
+    program = shutil.which("where.exe" if os.name == "nt" else "true")
+    assert program is not None
+    return program
+
+
+def test_shell_reuses_the_single_verified_path_for_dispatch(tmp_path, system_program):
+    approved = tmp_path / ("approved.exe" if os.name == "nt" else "approved")
+    shutil.copy2(system_program, approved)
     approved_path = str(approved.resolve())
-    other_path = str(other.resolve())
+    other_path = os.path.realpath(system_program)
     process = ControlledProcess(Workspace(tmp_path), allowed_commands=[approved.name])
 
     expected = ToolResult("success", {})
@@ -291,12 +297,28 @@ def test_shell_approval_never_launches_bare_name_for_missing_program(tmp_path):
         assert not missing.exists()
 
 
-def test_shell_is_unavailable_when_all_allowed_programs_are_missing(tmp_path):
-    missing = tmp_path / "missing.exe"
+@pytest.mark.parametrize("program_kind", [
+    "missing",
+    pytest.param("empty-exe", marks=pytest.mark.skipif(os.name != "nt", reason="Windows image check")),
+    pytest.param("invalid-exe", marks=pytest.mark.skipif(os.name != "nt", reason="Windows image check")),
+    pytest.param("no-execute", marks=pytest.mark.skipif(os.name != "posix", reason="POSIX execute permission")),
+])
+def test_shell_is_unavailable_when_no_allowed_program_is_executable(tmp_path, program_kind):
+    program = tmp_path / f"{program_kind}.exe"
+    if program_kind == "empty-exe":
+        program.touch()
+    elif program_kind == "invalid-exe":
+        program.write_bytes(b"not an executable image")
+    elif program_kind == "no-execute":
+        program.write_text("#!/bin/sh\nexit 0\n", encoding="ascii")
+        program.chmod(0o644)
     config = shell_config()
-    config["shell"]["allowed_commands"] = [str(missing)]
+    config["shell"]["allowed_commands"] = [str(program)]
     provider = FakeProvider([ModelResponse(content="ok")])
-    with client_for(tmp_path, lambda: provider, config) as client:
+    with (
+        patch("app.tools.extensions.subprocess.Popen") as launch,
+        client_for(tmp_path, lambda: provider, config) as client,
+    ):
         tools = directory_by_name(client)
         for name in ("execute_command", "run_python"):
             assert tools[name]["server_enabled"] is False
@@ -314,14 +336,21 @@ def test_shell_is_unavailable_when_all_allowed_programs_are_missing(tmp_path):
         assert published.status_code == 200
         assert {spec["function"]["name"] for spec in provider.requests[0]["tools"]} == {
             "read_file", "list_files"}
+        launch.assert_not_called()
+
+    if program_kind != "missing":
+        process = ControlledProcess(Workspace(tmp_path), allowed_commands=[str(program)])
+        with patch.object(process, "_run_bounded") as dispatch:
+            result = process.execute_command([str(program)])
+            assert result.status == "error"
+            assert "not executable" in result.data["stderr"]
+            dispatch.assert_not_called()
 
 
-def test_run_python_is_selectable_only_when_interpreter_is_authorized(tmp_path):
-    other = tmp_path / "other-tool.exe"
-    other.touch()  # Validation fixture only; no process is launched in this configuration.
+def test_run_python_is_selectable_only_when_interpreter_is_authorized(tmp_path, system_program):
     config = {"shell": {
         "enabled": True,
-        "allowed_commands": [str(other)],
+        "allowed_commands": [system_program],
         "timeout": 2.0,
         "max_output_bytes": 4096,
     }}
