@@ -7,7 +7,7 @@ import sqlite3
 import pytest
 
 from app.common.api.llm_provider import ModelResponse, ModelToolCall
-from app.common.api.state_store import ToolCallStatus
+from app.common.api.state_store import ToolCallStatus, TurnStatus
 from app.common.exception import ConflictError
 from app.core.config.settings import HarnessSettings
 from app.state.persistence.factory import create_stores
@@ -82,6 +82,37 @@ def write_legacy_sample(path):
 
 def backup_files(path):
     return sorted(path.parent.glob("*.bak"))
+
+
+def finish_legacy_open_session(path):
+    """Old loop stored the final answer but left the session row ``open``."""
+    with sqlite3.connect(path) as db:
+        db.execute(
+            "INSERT INTO messages VALUES ('m5','s',5,'assistant','verified',NULL,105)"
+        )
+
+
+def park_legacy_call_for_approval(path):
+    with sqlite3.connect(path) as db:
+        db.execute(
+            "INSERT INTO messages VALUES ('m5','s',5,'assistant','need approval',NULL,105)"
+        )
+        db.execute(
+            "INSERT INTO tool_calls VALUES ('c2','s','m5','write_file','{}','awaiting_approval',0,105)"
+        )
+        db.execute(
+            "INSERT INTO approvals VALUES ('a2','s','c2','write_file','{}','d','pending',NULL,105,NULL)"
+        )
+
+
+def leave_legacy_call_dispatched(path):
+    with sqlite3.connect(path) as db:
+        db.execute(
+            "INSERT INTO messages VALUES ('m5','s',5,'assistant','working',NULL,105)"
+        )
+        db.execute(
+            "INSERT INTO tool_calls VALUES ('c2','s','m5','write_file','{}','dispatched',0,105)"
+        )
 
 
 async def test_review_survives_reopen_and_stale_review_cannot_overwrite(tmp_path):
@@ -186,10 +217,94 @@ async def test_legacy_sample_upgrade_is_idempotent_and_keeps_rows(tmp_path):
         '{"status":"success"}',
     ]
     assert len(await reopened.list_turns("s")) == 2
+    open_turn = await reopened.peek_open_turn("s")
+    assert open_turn is not None and open_turn.status == TurnStatus.OPEN
     # The upgraded file is writable: new rows continue the old sequence.
     await reopened.append_message("s", "user", "after upgrade")
     latest = (await reopened.list_messages("s"))[-1]
     assert (latest.seq, latest.content) == (5, "after upgrade")
+
+
+async def test_legacy_answered_open_session_can_start_next_turn(tmp_path):
+    path = tmp_path / "answered.db"
+    write_legacy_sample(path)
+    finish_legacy_open_session(path)
+
+    store = SqliteStore(path)
+    turns = await store.list_turns("s")
+    # The final assistant answer closes the inferred turn: nothing to recover.
+    assert [turn.status for turn in turns] == ["historical", "historical"]
+    assert await store.peek_open_turn("s") is None
+    assert await store.load_open_turn("s") is None
+    turn_ids = [(turn.id, turn.user_message_id, turn.turn_no) for turn in turns]
+    messages = [(m.seq, m.id, m.content) for m in await store.list_messages("s")]
+
+    reopened = SqliteStore(path)
+    again = SqliteStore(path)  # repeated upgrades keep the same rows and ids
+    assert len(backup_files(path)) == 1
+    assert await again.peek_open_turn("s") is None
+    assert [
+        (turn.id, turn.user_message_id, turn.turn_no)
+        for turn in await again.list_turns("s")
+    ] == turn_ids
+    assert [(m.seq, m.id, m.content) for m in await again.list_messages("s")] == messages
+
+    message = await again.start_turn("s", "continue")
+    turns = await again.list_turns("s")
+    assert len(turns) == 3
+    assert (message.seq, message.content) == (6, "continue")
+    assert (turns[-1].id, turns[-1].turn_no, turns[-1].user_message_id) == (
+        message.turn_id,
+        3,
+        message.id,
+    )
+    assert turns[-1].id not in {turn_id for turn_id, *_ in turn_ids}
+    assert [turn.status for turn in turns[:2]] == ["historical", "historical"]
+    assert turns[-1].status == "running"
+    assert [(m.seq, m.id, m.content) for m in await again.list_messages("s")] == [
+        *messages,
+        (6, message.id, "continue"),
+    ]
+
+    final = SqliteStore(path)
+    open_turn = await final.peek_open_turn("s")
+    assert open_turn is not None and open_turn.status == TurnStatus.OPEN
+    assert [(turn.id, turn.user_message_id) for turn in await final.list_turns("s")][:2] == [
+        (turn_id, user_message_id) for turn_id, user_message_id, _ in turn_ids
+    ]
+
+
+async def test_legacy_pending_approval_stays_active_and_blocks_new_turn(tmp_path):
+    path = tmp_path / "pending.db"
+    write_legacy_sample(path)
+    park_legacy_call_for_approval(path)
+
+    store = SqliteStore(path)
+    turns = await store.list_turns("s")
+    assert [turn.status for turn in turns] == ["historical", "waiting_approval"]
+    open_turn = await store.peek_open_turn("s")
+    assert open_turn is not None and open_turn.status == TurnStatus.WAITING_APPROVAL
+    assert open_turn.pending_call_id == "c2"
+    with pytest.raises(ConflictError):
+        await store.start_turn("s", "continue")
+    assert len(await store.list_turns("s")) == 2
+
+
+async def test_legacy_dispatched_call_remains_recoverable(tmp_path):
+    path = tmp_path / "inflight.db"
+    write_legacy_sample(path)
+    leave_legacy_call_dispatched(path)
+
+    store = SqliteStore(path)
+    assert [turn.status for turn in await store.list_turns("s")] == [
+        "historical",
+        "running",
+    ]
+    open_turn = await store.peek_open_turn("s")
+    assert open_turn is not None and open_turn.status == TurnStatus.OPEN
+    assert open_turn.open_call_ids == ("c2",)
+    with pytest.raises(ConflictError):
+        await store.start_turn("s", "continue")
 
 
 async def test_repeated_open_of_new_database_keeps_rows_and_seq(tmp_path):
