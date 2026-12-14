@@ -4,14 +4,333 @@
 # 后续：完整 JSON Schema/插件校验、持久化执行状态、幂等键和审批重放保护；当前不是持久化调度器。
 import inspect
 import json
+import math
+import os
+import re
 from copy import deepcopy
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Mapping
 
 from app.common.api.runtime import ApprovalService
 from app.common.model.runtime import ApprovalRequest, ToolResult
 from app.tools.approval import DenyApproval
 from app.tools.builtin import BuiltinTools
+from app.tools.extensions import (
+    DEFAULT_MAX_OUTPUT_BYTES,
+    MAX_OUTPUT_BYTES_CAP,
+    ControlledProcess,
+    LocalExtension,
+    LocalExtensionRegistry,
+    extension_from,
+)
+from app.tools.http_tool import (
+    DEFAULT_ALLOWED_SCHEMES,
+    HTTP_DEFAULT_MAX_RESPONSE_BYTES,
+    HTTP_DEFAULT_TIMEOUT,
+    HTTP_MAX_RESPONSE_BYTES_CAP,
+    HTTP_MAX_TIMEOUT,
+    HTTP_NAME,
+    HTTP_SCHEMA,
+    HttpTool,
+)
 from app.tools.schemas import TOOL_SCHEMAS
+from app.tools.search import SEARCH_NAME, SEARCH_SCHEMA, FileSearch
 from app.tools.workspace import Workspace
+
+SHELL_TOOLS = frozenset({"execute_command", "run_python"})
+
+
+def _bool(value, label):
+    if not isinstance(value, bool):
+        raise TypeError(f"{label} must be a boolean")
+    return value
+
+
+def _strings(value, label):
+    if isinstance(value, str):
+        raise TypeError(f"{label} must be an iterable of strings")
+    try:
+        items = tuple(value)
+    except TypeError as error:
+        raise TypeError(f"{label} must be an iterable of strings") from error
+    for item in items:
+        if not isinstance(item, str):
+            raise TypeError(f"{label} must contain only strings")
+    return items
+
+
+def _positive_timeout(value, label, maximum):
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        raise TypeError(f"{label} must be a number")
+    timeout = float(value)
+    if not math.isfinite(timeout) or not 0 < timeout <= maximum:
+        raise ValueError(f"{label} must be positive and at most {maximum:g} seconds")
+    return timeout
+
+
+def _bounded_int(value, label, maximum):
+    if not isinstance(value, int) or isinstance(value, bool):
+        raise TypeError(f"{label} must be an integer")
+    if not 1 <= value <= maximum:
+        raise ValueError(f"{label} must be between 1 and {maximum}")
+    return value
+
+
+@dataclass(frozen=True)
+class ToolConfig:
+    """Server-side local configuration for the managed tool catalog.
+
+    Process and network access are off by default.  The Web layer still needs a
+    per-request selection and an explicit user approval before a managed process
+    or HTTP call is dispatched; this configuration only decides whether the
+    capability may be exposed at all.
+    """
+
+    search_enabled: bool = True
+    shell_enabled: bool = False
+    shell_allowed_commands: tuple[str, ...] = ()
+    shell_timeout: float = 15.0
+    shell_max_output_bytes: int = DEFAULT_MAX_OUTPUT_BYTES
+    http_enabled: bool = False
+    http_allowed_hosts: tuple[str, ...] = ()
+    http_allowed_schemes: tuple[str, ...] = DEFAULT_ALLOWED_SCHEMES
+    http_timeout: float = HTTP_DEFAULT_TIMEOUT
+    http_max_response_bytes: int = HTTP_DEFAULT_MAX_RESPONSE_BYTES
+    extensions: tuple = ()
+    allowed_extensions: tuple[str, ...] | None = None
+
+    def __post_init__(self):
+        _bool(self.search_enabled, "search_enabled")
+        _bool(self.shell_enabled, "shell_enabled")
+        _bool(self.http_enabled, "http_enabled")
+        object.__setattr__(self, "shell_allowed_commands",
+                           _strings(self.shell_allowed_commands, "shell_allowed_commands"))
+        object.__setattr__(self, "shell_timeout", _positive_timeout(
+            self.shell_timeout, "shell_timeout", float("inf")))
+        object.__setattr__(self, "shell_max_output_bytes", _bounded_int(
+            self.shell_max_output_bytes, "shell_max_output_bytes", MAX_OUTPUT_BYTES_CAP))
+        object.__setattr__(self, "http_allowed_hosts",
+                           _strings(self.http_allowed_hosts, "http_allowed_hosts"))
+        object.__setattr__(self, "http_allowed_schemes",
+                           _strings(self.http_allowed_schemes, "http_allowed_schemes"))
+        object.__setattr__(self, "http_timeout", _positive_timeout(
+            self.http_timeout, "http_timeout", HTTP_MAX_TIMEOUT))
+        object.__setattr__(self, "http_max_response_bytes", _bounded_int(
+            self.http_max_response_bytes, "http_max_response_bytes",
+            HTTP_MAX_RESPONSE_BYTES_CAP))
+        extensions = self.extensions
+        if extensions is None:
+            extensions = ()
+        elif isinstance(extensions, LocalExtension) or hasattr(extensions, "schema"):
+            extensions = (extensions,)
+        elif isinstance(extensions, Mapping):
+            extensions = tuple(extensions.values())
+        else:
+            extensions = tuple(extensions)
+        object.__setattr__(self, "extensions", extensions)
+        if self.allowed_extensions is not None:
+            object.__setattr__(self, "allowed_extensions",
+                               _strings(self.allowed_extensions, "allowed_extensions"))
+
+    @property
+    def shell_available(self):
+        return bool(self.shell_enabled and self.shell_allowed_commands)
+
+    @property
+    def http_available(self):
+        return bool(self.http_enabled)
+
+    @classmethod
+    def from_mapping(cls, value):
+        if isinstance(value, cls):
+            return value
+        if value is None:
+            return cls()
+        if isinstance(value, (str, os.PathLike)):
+            path = Path(value).expanduser()
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeError, ValueError) as error:
+                raise ValueError(f"Invalid tool configuration file: {error}") from error
+            return cls.from_mapping(data)
+        if not isinstance(value, Mapping):
+            raise TypeError("tool_config must be a mapping, a path, or ToolConfig")
+        known = {"search", "search_enabled", "shell", "http", "extensions",
+                 "allowed_extensions", "shell_enabled", "shell_allowed_commands",
+                 "shell_timeout", "shell_max_output_bytes", "http_enabled",
+                 "http_allowed_hosts", "http_allowed_schemes", "http_timeout",
+                 "http_max_response_bytes"}
+        extra = set(value) - known
+        if extra:
+            raise ValueError(f"Unknown tool configuration fields: {sorted(extra)}")
+        options = {}
+        if "search_enabled" in value:
+            options["search_enabled"] = _bool(value["search_enabled"], "search_enabled")
+        if "search" in value:
+            search = value["search"]
+            if isinstance(search, bool):
+                options["search_enabled"] = search
+            elif isinstance(search, Mapping):
+                extra = set(search) - {"enabled"}
+                if extra:
+                    raise ValueError(f"Unknown search settings: {sorted(extra)}")
+                if "enabled" in search:
+                    options["search_enabled"] = _bool(search["enabled"], "search.enabled")
+            else:
+                raise TypeError("search must be a boolean or mapping")
+        if "shell" in value:
+            shell = value["shell"]
+            if isinstance(shell, bool):
+                shell = {"enabled": shell}
+            if not isinstance(shell, Mapping):
+                raise TypeError("shell must be a mapping")
+            allowed = {"enabled", "allowed_commands", "timeout", "max_output_bytes"}
+            extra = set(shell) - allowed
+            if extra:
+                raise ValueError(f"Unknown shell settings: {sorted(extra)}")
+            if "enabled" in shell:
+                options["shell_enabled"] = _bool(shell["enabled"], "shell.enabled")
+            if "allowed_commands" in shell:
+                options["shell_allowed_commands"] = shell["allowed_commands"]
+            if "timeout" in shell:
+                options["shell_timeout"] = shell["timeout"]
+            if "max_output_bytes" in shell:
+                options["shell_max_output_bytes"] = shell["max_output_bytes"]
+        for name in ("shell_enabled", "shell_allowed_commands", "shell_timeout",
+                     "shell_max_output_bytes"):
+            if name in value:
+                options[name] = value[name]
+        if "http" in value:
+            http = value["http"]
+            if isinstance(http, bool):
+                http = {"enabled": http}
+            if not isinstance(http, Mapping):
+                raise TypeError("http must be a mapping")
+            allowed = {"enabled", "allowed_hosts", "allowed_schemes", "timeout",
+                       "max_response_bytes"}
+            extra = set(http) - allowed
+            if extra:
+                raise ValueError(f"Unknown http settings: {sorted(extra)}")
+            if "enabled" in http:
+                options["http_enabled"] = _bool(http["enabled"], "http.enabled")
+            if "allowed_hosts" in http:
+                options["http_allowed_hosts"] = http["allowed_hosts"]
+            if "allowed_schemes" in http:
+                options["http_allowed_schemes"] = http["allowed_schemes"]
+            if "timeout" in http:
+                options["http_timeout"] = http["timeout"]
+            if "max_response_bytes" in http:
+                options["http_max_response_bytes"] = http["max_response_bytes"]
+        for name in ("http_enabled", "http_allowed_hosts", "http_allowed_schemes",
+                     "http_timeout", "http_max_response_bytes"):
+            if name in value:
+                options[name] = value[name]
+        if "extensions" in value:
+            options["extensions"] = value["extensions"]
+        if "allowed_extensions" in value:
+            options["allowed_extensions"] = value["allowed_extensions"]
+        return cls(**options)
+
+
+def coerce_tool_config(value):
+    return ToolConfig.from_mapping(value)
+
+
+def _env_flag(env, *names):
+    for name in names:
+        if name not in env:
+            continue
+        raw = str(env[name]).strip().lower()
+        if raw in {"1", "true", "yes", "on"}:
+            return True
+        if raw in {"0", "false", "no", "off", ""}:
+            return False
+        raise ValueError(f"{name} must be a boolean flag")
+    return None
+
+
+def _env_list(env, *names):
+    for name in names:
+        if name not in env:
+            continue
+        raw = str(env[name]).strip()
+        if raw.startswith("["):
+            try:
+                items = json.loads(raw)
+            except ValueError as error:
+                raise ValueError(f"{name} must be a JSON string array") from error
+            if not isinstance(items, list) or not all(isinstance(item, str) for item in items):
+                raise ValueError(f"{name} must be a JSON string array")
+            return tuple(items)
+        return tuple(part.strip() for part in re.split(r"[,\n;" + re.escape(os.pathsep) + "]", raw)
+                     if part.strip())
+    return None
+
+
+def load_tool_config(env=None):
+    """Load the local tool configuration; unset capabilities stay disabled."""
+
+    source = os.environ if env is None else env
+    data = {}
+    path = source.get("HARNESS_TOOL_CONFIG")
+    if path:
+        try:
+            loaded = json.loads(Path(path).expanduser().read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, ValueError) as error:
+            raise ValueError(f"Invalid tool configuration file: {error}") from error
+        if not isinstance(loaded, dict):
+            raise ValueError("Tool configuration file must contain a JSON object")
+        data.update(loaded)
+    overrides = {}
+    search = _env_flag(source, "HARNESS_TOOL_SEARCH_ENABLED")
+    if search is not None:
+        overrides["search_enabled"] = search
+    shell_enabled = _env_flag(source, "HARNESS_TOOL_SHELL_ENABLED", "HARNESS_SHELL_ENABLED")
+    if shell_enabled is not None:
+        overrides["shell_enabled"] = shell_enabled
+    commands = _env_list(source, "HARNESS_TOOL_SHELL_ALLOWED_COMMANDS",
+                         "HARNESS_SHELL_ALLOWED_COMMANDS", "HARNESS_ALLOWED_COMMANDS")
+    if commands is not None:
+        overrides["shell_allowed_commands"] = commands
+    shell_timeout = source.get("HARNESS_TOOL_SHELL_TIMEOUT")
+    if shell_timeout is not None:
+        try:
+            overrides["shell_timeout"] = float(shell_timeout)
+        except ValueError as error:
+            raise ValueError("HARNESS_TOOL_SHELL_TIMEOUT must be a number") from error
+    shell_output = source.get("HARNESS_TOOL_SHELL_MAX_OUTPUT_BYTES")
+    if shell_output is not None:
+        try:
+            overrides["shell_max_output_bytes"] = int(shell_output)
+        except ValueError as error:
+            raise ValueError("HARNESS_TOOL_SHELL_MAX_OUTPUT_BYTES must be an integer") from error
+    http_enabled = _env_flag(source, "HARNESS_TOOL_HTTP_ENABLED", "HARNESS_HTTP_ENABLED")
+    if http_enabled is not None:
+        overrides["http_enabled"] = http_enabled
+    hosts = _env_list(source, "HARNESS_TOOL_HTTP_ALLOWED_HOSTS",
+                      "HARNESS_HTTP_ALLOWED_HOSTS", "HARNESS_ALLOWED_HOSTS")
+    if hosts is not None:
+        overrides["http_allowed_hosts"] = hosts
+    schemes = _env_list(source, "HARNESS_TOOL_HTTP_ALLOWED_SCHEMES",
+                        "HARNESS_HTTP_ALLOWED_SCHEMES")
+    if schemes is not None:
+        overrides["http_allowed_schemes"] = schemes
+    http_timeout = source.get("HARNESS_TOOL_HTTP_TIMEOUT")
+    if http_timeout is not None:
+        try:
+            overrides["http_timeout"] = float(http_timeout)
+        except ValueError as error:
+            raise ValueError("HARNESS_TOOL_HTTP_TIMEOUT must be a number") from error
+    http_response = source.get("HARNESS_TOOL_HTTP_MAX_RESPONSE_BYTES")
+    if http_response is not None:
+        try:
+            overrides["http_max_response_bytes"] = int(http_response)
+        except ValueError as error:
+            raise ValueError("HARNESS_TOOL_HTTP_MAX_RESPONSE_BYTES must be an integer") from error
+    if overrides:
+        data.update(overrides)
+    return ToolConfig.from_mapping(data)
 
 
 def validate_tool_interfaces(schemas, functions):
@@ -106,9 +425,97 @@ class ToolRegistry:
             return ToolResult("error", f"Tool error ({type(error).__name__}): {error}")
 
 
-def create_builtin_registry(workspace, approval=None, timeout=15.0):
+def _extension_from_item(item):
+    if isinstance(item, LocalExtension):
+        return item
+    sensitive = getattr(item, "sensitive", False)
+    return extension_from(item, sensitive=sensitive is True)
+
+
+def _extension_registry(config, reserved):
+    if not config.extensions:
+        return LocalExtensionRegistry()
+    if config.allowed_extensions is None:
+        names = []
+        for item in config.extensions:
+            names.append(_extension_from_item(item).name)
+        allowed = tuple(names)
+    else:
+        allowed = config.allowed_extensions
+    registry = LocalExtensionRegistry(allowed=allowed)
+    for item in config.extensions:
+        extension = _extension_from_item(item)
+        if extension.name in reserved:
+            raise ValueError(f"Extension name conflicts with a built-in tool: {extension.name}")
+        registry.register(extension)
+    return registry
+
+
+def create_builtin_registry(workspace, approval=None, timeout=15.0, *, tool_config=None):
+    """Assemble built-ins, managed capabilities and local extensions.
+
+    ``tool_config=None`` keeps the historical CLI behavior for the built-in
+    process tools while still registering the search/HTTP schemas as unavailable
+    capabilities.  The Web layer always passes a :class:`ToolConfig`, so managed
+    Shell/HTTP stay disabled unless local configuration explicitly enables them.
+    """
+
     scope = Workspace(workspace)
+    managed = tool_config is not None
+    config = coerce_tool_config(tool_config) if managed else ToolConfig()
     builtin = BuiltinTools(scope, timeout=timeout)
-    functions = {item["function"]["name"]: getattr(builtin, item["function"]["name"]) for item in TOOL_SCHEMAS}
-    return ToolRegistry(TOOL_SCHEMAS, functions, scope.root, approval,
-                        sensitive={"write_file", "execute_command", "run_python"})
+    search = FileSearch(scope, enabled=config.search_enabled if managed else True)
+    http = HttpTool(
+        config.http_allowed_hosts,
+        allowed_schemes=config.http_allowed_schemes,
+        timeout=config.http_timeout,
+        max_response_bytes=config.http_max_response_bytes,
+        enabled=bool(managed and config.http_enabled),
+    )
+    shell_available = bool(managed and config.shell_available)
+    if managed:
+        process = ControlledProcess(
+            scope,
+            allowed_commands=config.shell_allowed_commands if shell_available else (),
+            timeout=config.shell_timeout,
+            max_output_bytes=config.shell_max_output_bytes,
+        )
+        process_functions = {
+            "execute_command": process.execute_command,
+            "run_python": process.run_python,
+        }
+    else:
+        process_functions = {
+            "execute_command": builtin.execute_command,
+            "run_python": builtin.run_python,
+        }
+    http_available = bool(managed and config.http_enabled)
+    reserved = {item["function"]["name"] for item in TOOL_SCHEMAS} | {SEARCH_NAME, HTTP_NAME}
+    extensions = _extension_registry(config, reserved) if managed else LocalExtensionRegistry()
+    exported = extensions.export()
+    functions = {
+        "read_file": builtin.read_file,
+        "write_file": builtin.write_file,
+        "list_files": builtin.list_files,
+        **process_functions,
+        SEARCH_NAME: search.search_files,
+        HTTP_NAME: http.http_get,
+    }
+    schemas = list(TOOL_SCHEMAS) + [SEARCH_SCHEMA, HTTP_SCHEMA]
+    for item in exported["schemas"]:
+        name = item["function"]["name"]
+        schemas.append(item)
+        functions[name] = exported["functions"][name]
+    sensitive = {"write_file"}
+    if not managed or shell_available:
+        sensitive |= SHELL_TOOLS
+    if not managed or http_available:
+        sensitive.add(HTTP_NAME)
+    sensitive |= set(exported["sensitive"])
+    registry = ToolRegistry(schemas, functions, scope.root, approval, sensitive=sensitive)
+    registry.config = config
+    registry.search_enabled = bool(config.search_enabled if managed else True)
+    registry.shell_enabled = bool(shell_available if managed else True)
+    registry.http_enabled = http_available
+    registry.extension_names = frozenset(exported["functions"])
+    return registry

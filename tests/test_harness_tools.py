@@ -1,0 +1,569 @@
+"""Managed tool catalog, permission, approval, timeout and audit checks.
+
+HTTP traffic stays on a loopback server owned by the test process; process
+checks use only ``sys.executable -c`` snippets with no side effects outside the
+temporary workspace.
+"""
+
+import json
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest.mock import patch
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app.common.model.runtime import ModelResponse, ToolCall, ToolResult
+from app.core.provider import FakeProvider
+from app.tools.file_write import FileWrite
+from app.web.api import create_app
+from app.web.runtime import ReadOnlyTools
+from app.web.subagents import DELEGATE_TOOL
+
+BASE_URL = "http://127.0.0.1:8080"
+
+
+def tool_call(name, arguments, call_id="call-1"):
+    return ToolCall(call_id, name, json.dumps(arguments))
+
+
+def client_for(workspace, provider_factory, tool_config=None):
+    return TestClient(
+        create_app(workspace, offline=True, fake_provider_factory=provider_factory,
+                   tool_config=tool_config),
+        base_url=BASE_URL,
+    )
+
+
+def directory_by_name(client):
+    return {item["schema"]["function"]["name"]: item
+            for item in client.get("/api/tools").json()["tools"]}
+
+
+def approvals_and_resume(client, session_id, body, decision, *, actor="reviewer"):
+    approval = body["pending_approval"]
+    run_id = body["result"]["run_id"]
+    decided = client.post(
+        f"/api/sessions/{session_id}/approvals/{approval['id']}",
+        json={"decision": decision, "actor": actor},
+    )
+    assert decided.status_code == 200
+    resumed = client.post(f"/api/runs/{run_id}/resume", json={"approval_id": approval["id"]})
+    return approval, resumed
+
+
+def shell_config(*, timeout=1.0, extra=None):
+    config = {
+        "shell": {
+            "enabled": True,
+            "allowed_commands": [sys.executable],
+            "timeout": timeout,
+            "max_output_bytes": 4096,
+        },
+    }
+    if extra:
+        config.update(extra)
+    return config
+
+
+class _FakeExtensionTool:
+    schema = {
+        "type": "function",
+        "function": {
+            "name": "local_echo",
+            "description": "Test-only local extension.",
+            "parameters": {
+                "type": "object",
+                "properties": {"value": {"type": "string"}},
+                "required": ["value"],
+                "additionalProperties": False,
+            },
+        },
+    }
+
+    def __init__(self):
+        self.calls = []
+
+    def local_echo(self, value):
+        self.calls.append(value)
+        return ToolResult("success", value.upper())
+
+
+def test_disabled_managed_tools_are_not_published_or_dispatched(tmp_path):
+    marker = tmp_path / "must-not-exist.txt"
+    provider = FakeProvider([ModelResponse(content="provider answer")])
+    with client_for(tmp_path, lambda: provider) as client:
+        tools = directory_by_name(client)
+        for name in ("execute_command", "run_python", "http_get"):
+            item = tools[name]
+            assert item["selectable"] is False
+            assert item["server_enabled"] is False
+            assert item["enabled"] is False
+            assert item["approval_required"] is True
+            assert item["delegatable"] is False
+        assert tools["search_files"]["selectable"] is True
+        assert tools["search_files"]["server_enabled"] is True
+        assert tools["search_files"]["approval_required"] is False
+        assert tools["search_files"]["delegatable"] is False
+        managed = client.get("/api/runtime").json()["capabilities"]["managed_tools"]
+        assert managed["shell"]["configured"] is False
+        assert managed["shell"]["available"] is False
+        assert managed["http"]["available"] is False
+        assert managed["search"]["available"] is True
+
+        for selected in (["execute_command"], ["run_python"], ["http_get"]):
+            rejected = client.post("/api/runs", json={"prompt": "run", "tools": selected})
+            assert rejected.status_code == 422
+            assert rejected.json() == {"error": "invalid_request"}
+        published = client.post("/api/runs", json={"prompt": "hello"})
+        assert published.status_code == 200
+        assert {spec["function"]["name"] for spec in provider.requests[0]["tools"]} == {
+            "read_file", "list_files"}
+        assert not marker.exists()
+
+    tools_view = ReadOnlyTools(tmp_path)
+    with patch("app.tools.extensions.subprocess.Popen",
+               side_effect=AssertionError("disabled process was started")):
+        denied = tools_view.execute(
+            "call-shell", "execute_command",
+            {"command": [sys.executable, "-c", "print('bad')"]},
+        )
+    assert denied.status == "denied"
+    denied_http = tools_view.execute(
+        "call-http", "http_get", {"url": "http://127.0.0.1:1/ok"})
+    assert denied_http.status == "denied"
+
+
+def test_local_env_configuration_enables_managed_capabilities(tmp_path, monkeypatch):
+    monkeypatch.setenv("HARNESS_TOOL_SHELL_ENABLED", "true")
+    monkeypatch.setenv("HARNESS_TOOL_SHELL_ALLOWED_COMMANDS", json.dumps([sys.executable]))
+    monkeypatch.setenv("HARNESS_TOOL_HTTP_ENABLED", "true")
+    monkeypatch.setenv("HARNESS_TOOL_HTTP_ALLOWED_HOSTS", json.dumps(["127.0.0.1:8080"]))
+    monkeypatch.setenv("HARNESS_TOOL_HTTP_ALLOWED_SCHEMES", json.dumps(["http"]))
+    provider = FakeProvider([ModelResponse(content="ok")])
+    with client_for(tmp_path, lambda: provider) as client:
+        tools = directory_by_name(client)
+        assert tools["execute_command"]["selectable"] is True
+        assert tools["execute_command"]["server_enabled"] is True
+        assert tools["http_get"]["selectable"] is True
+        assert tools["http_get"]["server_enabled"] is True
+        managed = client.get("/api/runtime").json()["capabilities"]["managed_tools"]
+        assert managed["shell"]["available"] is True
+        assert managed["http"]["available"] is True
+        assert managed["http"]["allowed_hosts"] == ["127.0.0.1:8080"]
+
+
+def test_shell_is_published_only_when_configured_and_requires_approval(tmp_path):
+    marker = tmp_path / "approved.txt"
+    provider = FakeProvider([
+        ModelResponse(tool_calls=[tool_call(
+            "execute_command",
+            {"command": [sys.executable, "-c",
+                         "from pathlib import Path; print('shell-ok'); "
+                         f"Path({str(marker)!r}).write_text('approved')"]},
+            "shell-1")], finish_reason="tool_calls"),
+        ModelResponse(content="shell finished"),
+    ])
+    with client_for(tmp_path, lambda: provider, shell_config()) as client:
+        tools = directory_by_name(client)
+        for name in ("execute_command", "run_python"):
+            assert tools[name]["selectable"] is True
+            assert tools[name]["server_enabled"] is True
+            assert tools[name]["approval_required"] is True
+            assert tools[name]["delegatable"] is False
+        managed = client.get("/api/runtime").json()["capabilities"]["managed_tools"]
+        assert managed["shell"]["available"] is True
+        assert managed["shell"]["allowed_commands"] == [sys.executable]
+
+        started = client.post("/api/runs", json={
+            "prompt": "run a command", "tools": ["execute_command"],
+            "session_id": "shell-approve"})
+        assert started.status_code == 200
+        body = started.json()
+        assert body["run_status"] == "waiting_approval"
+        assert body["pending_approval"]["tool_name"] == "execute_command"
+        assert not marker.exists()
+        assert [event["kind"] for event in body["events"]] == [
+            "user_query", "model_response", "approval_required"]
+        assert {spec["function"]["name"] for spec in provider.requests[0]["tools"]} == {
+            "execute_command"}
+
+        approval, resumed = approvals_and_resume(
+            client, "shell-approve", body, "approved")
+        assert resumed.status_code == 200
+        completed = resumed.json()
+        assert completed["result"]["success"] is True
+        assert completed["result"]["response"] == "shell finished"
+        assert marker.read_text(encoding="utf-8") == "approved"
+        assert any(event.get("name") == "execute_command" and event.get("status") == "success"
+                   for event in completed["events"])
+        assert "shell-ok" in provider.requests[1]["messages"][-1]["content"]
+        audits = client.get("/api/audit?session_id=shell-approve").json()["audits"]
+        assert len(audits) == 1
+        assert audits[0]["action"] == "approval_decided"
+        assert audits[0]["actor"] == "reviewer"
+        detail = json.loads(audits[0]["detail"])
+        assert detail["approval_id"] == approval["id"]
+        assert detail["call_id"].endswith(":" + approval["call_id"])
+        assert detail["decision"] == "approved"
+
+
+def test_denied_shell_is_not_dispatched_and_is_audited(tmp_path):
+    marker = tmp_path / "denied.txt"
+    provider = FakeProvider([
+        ModelResponse(tool_calls=[tool_call(
+            "execute_command",
+            {"command": [sys.executable, "-c",
+                         f"from pathlib import Path; Path({str(marker)!r}).write_text('bad')"]},
+            "shell-deny")], finish_reason="tool_calls"),
+        ModelResponse(content="must not run"),
+    ])
+    with client_for(tmp_path, lambda: provider, shell_config()) as client:
+        started = client.post("/api/runs", json={
+            "prompt": "run a command", "tools": ["execute_command"],
+            "session_id": "shell-deny"})
+        body = started.json()
+        approval, resumed = approvals_and_resume(
+            client, "shell-deny", body, "denied")
+        assert resumed.status_code == 403
+        assert resumed.json()["result"]["error"] == "tool_denied"
+        assert not marker.exists()
+        assert len(provider.requests) == 1
+        audits = client.get("/api/audit?session_id=shell-deny").json()["audits"]
+        assert len(audits) == 1
+        detail = json.loads(audits[0]["detail"])
+        assert detail["approval_id"] == approval["id"]
+        assert detail["decision"] == "denied"
+
+
+def test_shell_timeout_is_bounded_and_reported(tmp_path):
+    provider = FakeProvider([
+        ModelResponse(tool_calls=[tool_call(
+            "execute_command",
+            {"command": [sys.executable, "-c",
+                         "import time; print('partial', flush=True); time.sleep(4)"]},
+            "shell-timeout")], finish_reason="tool_calls"),
+        ModelResponse(content="handled timeout"),
+    ])
+    started_at = time.monotonic()
+    with client_for(tmp_path, lambda: provider, shell_config(timeout=0.4)) as client:
+        started = client.post("/api/runs", json={
+            "prompt": "run long", "tools": ["execute_command"],
+            "session_id": "shell-timeout"})
+        body = started.json()
+        approval, resumed = approvals_and_resume(
+            client, "shell-timeout", body, "approved")
+        assert resumed.status_code == 200
+        assert resumed.json()["result"]["response"] == "handled timeout"
+        tool_message = json.loads(provider.requests[1]["messages"][-1]["content"])
+        assert tool_message["status"] == "error"
+        assert "timed out" in tool_message["result"]["error"]
+        assert "partial" in tool_message["result"]["stdout"]
+        audits = client.get("/api/audit?session_id=shell-timeout").json()["audits"]
+        assert [row["action"] for row in audits] == ["approval_decided"]
+        assert json.loads(audits[0]["detail"])["decision"] == "approved"
+    assert time.monotonic() - started_at < 3.5
+
+
+def test_file_search_runs_without_approval_and_stays_inside_workspace(tmp_path):
+    (tmp_path / "notes").mkdir()
+    (tmp_path / "notes" / "a.txt").write_text("alpha needle\nBeta NEEDLE\n", encoding="utf-8")
+    (tmp_path / "outside.txt").write_text("needle outside\n", encoding="utf-8")
+    provider = FakeProvider([
+        ModelResponse(tool_calls=[tool_call(
+            "search_files", {"query": "needle", "directory": "notes"}, "search-1")],
+            finish_reason="tool_calls"),
+        ModelResponse(content="search done"),
+    ])
+    with client_for(tmp_path, lambda: provider) as client:
+        response = client.post("/api/runs", json={
+            "prompt": "find needle", "tools": ["search_files"], "session_id": "search-1"})
+        assert response.status_code == 200
+        body = response.json()
+        assert body["result"]["success"] is True
+        assert body["result"]["response"] == "search done"
+        assert {spec["function"]["name"] for spec in provider.requests[0]["tools"]} == {
+            "search_files"}
+        result = json.loads(provider.requests[1]["messages"][-1]["content"])
+        assert result["status"] == "success"
+        assert result["result"]["directory"] == "notes"
+        assert [match["path"] for match in result["result"]["matches"]] == ["a.txt", "a.txt"]
+        assert client.get("/api/audit?session_id=search-1").json()["audits"] == []
+
+    bad = FakeProvider([
+        ModelResponse(tool_calls=[tool_call(
+            "search_files", {"query": "needle", "directory": ".."}, "search-bad")],
+            finish_reason="tool_calls"),
+        ModelResponse(content="search failed"),
+    ])
+    with client_for(tmp_path, lambda: bad) as client:
+        response = client.post("/api/runs", json={
+            "prompt": "escape", "tools": ["search_files"], "session_id": "search-bad"})
+        assert response.status_code == 200
+        result = json.loads(bad.requests[1]["messages"][-1]["content"])
+        assert result["status"] == "error"
+        assert "outside.txt" not in bad.requests[1]["messages"][-1]["content"]
+
+
+def test_write_file_receipt_and_compensation_survive_managed_view(tmp_path):
+    (tmp_path / "note.txt").write_text("before", encoding="utf-8")
+    view = ReadOnlyTools(tmp_path, ["write_file"])
+    view.approve_call("write-1")
+    result = view.execute("write-1", "write_file", {"file_path": "note.txt", "content": "after"})
+    assert result.status == "success"
+    assert getattr(result, "receipt", None)
+    assert (tmp_path / "note.txt").read_text(encoding="utf-8") == "after"
+    rolled_back = FileWrite(view.scope).rollback(result.receipt)
+    assert rolled_back.status == "success"
+    assert (tmp_path / "note.txt").read_text(encoding="utf-8") == "before"
+
+
+class _Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.server.requests.append(self.path)
+        if self.path == "/slow":
+            time.sleep(1.2)
+        body = b"hello from http"
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        except OSError:
+            pass
+
+    def log_message(self, *args):
+        pass
+
+
+@pytest.fixture()
+def http_server():
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    server.daemon_threads = True
+    server.requests = []
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield server
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def http_config(port, *, timeout=2.0):
+    return {"http": {
+        "enabled": True,
+        "allowed_hosts": [f"127.0.0.1:{port}"],
+        "allowed_schemes": ["http"],
+        "timeout": timeout,
+        "max_response_bytes": 64,
+    }}
+
+
+def test_http_is_approved_bounded_and_audited(tmp_path, http_server):
+    port = http_server.server_address[1]
+    url = f"http://127.0.0.1:{port}/ok"
+    provider = FakeProvider([
+        ModelResponse(tool_calls=[tool_call("http_get", {"url": url}, "http-1")],
+                      finish_reason="tool_calls"),
+        ModelResponse(content="http finished"),
+    ])
+    with client_for(tmp_path, lambda: provider, http_config(port)) as client:
+        tools = directory_by_name(client)
+        assert tools["http_get"]["selectable"] is True
+        assert tools["http_get"]["server_enabled"] is True
+        assert tools["http_get"]["approval_required"] is True
+        assert tools["http_get"]["delegatable"] is False
+        managed = client.get("/api/runtime").json()["capabilities"]["managed_tools"]
+        assert managed["http"]["available"] is True
+        assert managed["http"]["allowed_hosts"] == [f"127.0.0.1:{port}"]
+
+        started = client.post("/api/runs", json={
+            "prompt": "fetch", "tools": ["http_get"], "session_id": "http-approve"})
+        assert started.status_code == 200
+        body = started.json()
+        assert body["run_status"] == "waiting_approval"
+        assert body["pending_approval"]["tool_name"] == "http_get"
+        assert http_server.requests == []
+        assert {spec["function"]["name"] for spec in provider.requests[0]["tools"]} == {
+            "http_get"}
+
+        approval, resumed = approvals_and_resume(
+            client, "http-approve", body, "approved")
+        assert resumed.status_code == 200
+        assert resumed.json()["result"]["response"] == "http finished"
+        assert http_server.requests == ["/ok"]
+        assert "hello from http" in provider.requests[1]["messages"][-1]["content"]
+        audits = client.get("/api/audit?session_id=http-approve").json()["audits"]
+        assert len(audits) == 1
+        detail = json.loads(audits[0]["detail"])
+        assert detail["approval_id"] == approval["id"]
+        assert detail["call_id"].endswith(":" + approval["call_id"])
+        assert detail["decision"] == "approved"
+
+
+def test_denied_http_is_not_sent_and_is_audited(tmp_path, http_server):
+    port = http_server.server_address[1]
+    url = f"http://127.0.0.1:{port}/ok"
+    provider = FakeProvider([
+        ModelResponse(tool_calls=[tool_call("http_get", {"url": url}, "http-deny")],
+                      finish_reason="tool_calls"),
+        ModelResponse(content="must not fetch"),
+    ])
+    with client_for(tmp_path, lambda: provider, http_config(port)) as client:
+        started = client.post("/api/runs", json={
+            "prompt": "fetch", "tools": ["http_get"], "session_id": "http-deny"})
+        body = started.json()
+        approval, resumed = approvals_and_resume(
+            client, "http-deny", body, "denied")
+        assert resumed.status_code == 403
+        assert resumed.json()["result"]["error"] == "tool_denied"
+        assert http_server.requests == []
+        assert len(provider.requests) == 1
+        audits = client.get("/api/audit?session_id=http-deny").json()["audits"]
+        assert len(audits) == 1
+        detail = json.loads(audits[0]["detail"])
+        assert detail["approval_id"] == approval["id"]
+        assert detail["decision"] == "denied"
+
+
+def test_http_timeout_is_bounded_and_audited(tmp_path, http_server):
+    port = http_server.server_address[1]
+    url = f"http://127.0.0.1:{port}/slow"
+    provider = FakeProvider([
+        ModelResponse(tool_calls=[tool_call("http_get", {"url": url}, "http-timeout")],
+                      finish_reason="tool_calls"),
+        ModelResponse(content="handled http timeout"),
+    ])
+    with client_for(tmp_path, lambda: provider, http_config(port, timeout=0.5)) as client:
+        started = client.post("/api/runs", json={
+            "prompt": "fetch slow", "tools": ["http_get"],
+            "session_id": "http-timeout"})
+        body = started.json()
+        approval, resumed = approvals_and_resume(
+            client, "http-timeout", body, "approved")
+        assert resumed.status_code == 200
+        assert resumed.json()["result"]["response"] == "handled http timeout"
+        tool_message = json.loads(provider.requests[1]["messages"][-1]["content"])
+        assert tool_message["status"] == "error"
+        assert "timed out" in tool_message["result"]
+        assert http_server.requests == ["/slow"]
+        audits = client.get("/api/audit?session_id=http-timeout").json()["audits"]
+        assert len(audits) == 1
+        detail = json.loads(audits[0]["detail"])
+        assert detail["approval_id"] == approval["id"]
+        assert detail["decision"] == "approved"
+
+
+class _SensitiveExtensionTool:
+    sensitive = True
+    schema = {
+        "type": "function",
+        "function": {
+            "name": "local_secret",
+            "description": "Test-only sensitive local extension.",
+            "parameters": {
+                "type": "object",
+                "properties": {"value": {"type": "string"}},
+                "required": ["value"],
+                "additionalProperties": False,
+            },
+        },
+    }
+
+    def __init__(self):
+        self.calls = []
+
+    def local_secret(self, value):
+        self.calls.append(value)
+        return ToolResult("success", f"secret:{value}")
+
+
+def test_local_extensions_are_wired_into_catalog_and_approval(tmp_path):
+    tool = _FakeExtensionTool()
+    provider = FakeProvider([
+        ModelResponse(tool_calls=[tool_call("local_echo", {"value": "hi"}, "ext-1")],
+                      finish_reason="tool_calls"),
+        ModelResponse(content="extension done"),
+    ])
+    config = {"extensions": [tool]}
+    with client_for(tmp_path, lambda: provider, config) as client:
+        tools = directory_by_name(client)
+        assert tools["local_echo"]["selectable"] is True
+        assert tools["local_echo"]["server_enabled"] is True
+        assert tools["local_echo"]["approval_required"] is False
+        assert tools["local_echo"]["delegatable"] is False
+        assert tools["local_echo"]["kind"] == "extension"
+        response = client.post("/api/runs", json={
+            "prompt": "echo", "tools": ["local_echo"], "session_id": "ext-1"})
+        assert response.status_code == 200
+        assert response.json()["result"]["response"] == "extension done"
+        assert tool.calls == ["hi"]
+        assert "HI" in provider.requests[1]["messages"][-1]["content"]
+
+    disabled = FakeProvider([ModelResponse(content="must not run")])
+    with client_for(tmp_path, lambda: disabled, {"extensions": [tool],
+                                                 "allowed_extensions": []}) as client:
+        assert "local_echo" not in directory_by_name(client)
+        rejected = client.post("/api/runs", json={
+            "prompt": "echo", "tools": ["local_echo"]})
+        assert rejected.status_code == 422
+        assert disabled.requests == []
+
+    sensitive = _SensitiveExtensionTool()
+    approved = FakeProvider([
+        ModelResponse(tool_calls=[tool_call(
+            "local_secret", {"value": "x"}, "secret-1")], finish_reason="tool_calls"),
+        ModelResponse(content="secret done"),
+    ])
+    with client_for(tmp_path, lambda: approved, {"extensions": [sensitive]}) as client:
+        assert directory_by_name(client)["local_secret"]["approval_required"] is True
+        started = client.post("/api/runs", json={
+            "prompt": "secret", "tools": ["local_secret"], "session_id": "secret-1"})
+        body = started.json()
+        assert body["run_status"] == "waiting_approval"
+        assert sensitive.calls == []
+        approval, resumed = approvals_and_resume(
+            client, "secret-1", body, "approved")
+        assert resumed.status_code == 200
+        assert resumed.json()["result"]["response"] == "secret done"
+        assert sensitive.calls == ["x"]
+        audits = client.get("/api/audit?session_id=secret-1").json()["audits"]
+        assert len(audits) == 1
+        assert json.loads(audits[0]["detail"])["approval_id"] == approval["id"]
+
+
+def test_subagents_never_receive_process_or_network_tools(tmp_path):
+    config = shell_config(extra=http_config(1))
+    parent = FakeProvider([
+        ModelResponse(tool_calls=[tool_call(
+            DELEGATE_TOOL,
+            {"prompt": "run privileged work", "tools": ["execute_command", "http_get"]},
+            "delegate-1")], finish_reason="tool_calls"),
+        ModelResponse(content="must not continue"),
+    ])
+
+    def fail_subagent():
+        pytest.fail("a subagent was started with process/network tools")
+
+    with TestClient(
+        create_app(tmp_path, offline=True, fake_provider_factory=lambda: parent,
+                   fake_subagent_factory=fail_subagent, tool_config=config),
+        base_url=BASE_URL,
+    ) as client:
+        tools = directory_by_name(client)
+        assert tools["execute_command"]["delegatable"] is False
+        assert tools["http_get"]["delegatable"] is False
+        assert tools["read_file"]["delegatable"] is True
+        response = client.post("/api/runs", json={
+            "prompt": "delegate", "tools": ["read_file", DELEGATE_TOOL],
+            "session_id": "delegate-deny"})
+        assert response.status_code == 403
+        assert response.json()["result"]["error"] == "tool_denied"
+        assert len(parent.requests) == 1
+
+
