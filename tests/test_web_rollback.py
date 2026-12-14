@@ -16,9 +16,11 @@ from openai import OpenAI
 
 from app.common.model.runtime import ModelResponse, ToolCall
 from app.core.provider import FakeProvider
+from app.state.persistence import records
 from app.state.persistence.store import SqliteStore
 from app.tools.builtin import BuiltinTools
 from app.tools.file_write import FileWrite
+from app.tools.rollback import RollbackManager
 from app.tools.workspace import Workspace
 from app.web import runtime as web_runtime
 from app.web.api import create_app
@@ -230,6 +232,77 @@ def test_consecutive_same_file_writes_are_reverted_in_reverse_order(tmp_path):
         assert target.read_text(encoding="utf-8") == "base\n"
         assert executed["results"][0]["status"] == "reverted"
         assert executed["results"][1]["status"] == "reverted"
+
+
+@pytest.mark.parametrize("legacy_first_write", [False, True])
+def test_manual_checkpoint_excludes_prior_write_at_same_message_and_time(
+        tmp_path, monkeypatch, legacy_first_write):
+    root = tmp_path / "root"
+    root.mkdir()
+    target = root / "notes.txt"
+    target.write_text("base\n", encoding="utf-8")
+    database = tmp_path / "checkpoint-order.db"
+    monkeypatch.setattr(records.time, "time_ns", lambda: 1_800_000_000_000_000_000)
+
+    # Avoid appending chat messages between the boundary and either write.
+    state = WebState(database, root)
+    session_id = state.create_session(title="checkpoint order").id
+    manager = RollbackManager(state, root)
+    writer = FileWrite(Workspace(root))
+
+    def write(call_id, content):
+        compensation_id = manager.prepare_write(
+            session_id, run_id="run", call_id=call_id, tool_name="write_file",
+            arguments={"file_path": "notes.txt", "content": content},
+        )
+        result = writer.write("notes.txt", content)
+        assert result.status == "success"
+        manager.record_result(compensation_id, result)
+        row = state.load_compensation(compensation_id)
+        assert row.status == "applied"
+        return row
+
+    first = write("write-a", "version A\n")
+    point = manager.create_checkpoint(session_id)
+    second = write("write-b", "version B\n")
+    before, manual, after = (
+        state.load_checkpoint(point_id)
+        for point_id in (first.checkpoint_id, point["id"], second.checkpoint_id)
+    )
+    assert before.seq == manual.seq == after.seq == first.seq == second.seq == 0
+    assert before.created_at == manual.created_at == after.created_at
+    assert first.created_at == manual.created_at == second.created_at
+    assert before.event_seq < manual.event_seq < after.event_seq
+    assert target.read_text(encoding="utf-8") == "version B\n"
+
+    if legacy_first_write:
+        with sqlite3.connect(database) as db:
+            db.execute("UPDATE checkpoints SET event_seq=NULL WHERE id=?", (before.id,))
+
+    with make_client(root, database) as client:
+        for point_id in (manual.id, after.id):
+            response = preview(client, session_id, point_id)
+            assert response.status_code == 200, response.text
+            items = response.json()["items"]
+            assert [(item["compensation_id"], item["status"]) for item in items] == [
+                (second.id, "ready")]
+
+        response = rollback(client, session_id, manual.id)
+        assert response.status_code == 200, response.text
+        result = response.json()
+        assert result["ok"] is True
+        assert [(item["compensation_id"], item["status"]) for item in result["results"]] == [
+            (second.id, "reverted")]
+        assert target.read_text(encoding="utf-8") == "version A\n"
+
+        response = rollback(client, session_id, manual.id)
+        assert response.status_code == 200, response.text
+        again = response.json()
+        assert again["ok"] is True
+        assert again["counts"] == {"reverted": 0, "failed": 0, "skipped": 1, "ready": 0}
+        assert [(item["compensation_id"], item["code"]) for item in again["results"]] == [
+            (second.id, "already_reverted")]
+        assert target.read_text(encoding="utf-8") == "version A\n"
 
 
 def test_pending_read_only_and_denied_operations_create_no_rollbackable_write(

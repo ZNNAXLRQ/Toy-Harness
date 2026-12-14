@@ -634,13 +634,24 @@ class RollbackManager:
 
     def _selection(self, checkpoint):
         selected = []
+        boundary_event = getattr(checkpoint, "event_seq", None)
         for row in self.storage.list_compensations(checkpoint.session_id):
             if row.checkpoint_id == checkpoint.id:
                 selected.append(row)
                 continue
-            if (isinstance(row.seq, int) and isinstance(checkpoint.seq, int)
+            write_event = getattr(row, "checkpoint_event_seq", None)
+            if (isinstance(write_event, int) and write_event > 0
+                    and isinstance(boundary_event, int) and boundary_event > 0):
+                if write_event > boundary_event:
+                    selected.append(row)
+                continue
+            # Legacy rows without event order require a strict advance in at
+            # least one of the old boundary fields, with neither going back.
+            if (all(isinstance(value, int) for value in (
+                    row.seq, checkpoint.seq, row.created_at, checkpoint.created_at))
                     and row.seq >= checkpoint.seq
-                    and (row.created_at or 0) >= (checkpoint.created_at or 0)):
+                    and row.created_at >= checkpoint.created_at
+                    and (row.seq > checkpoint.seq or row.created_at > checkpoint.created_at)):
                 selected.append(row)
         return selected
 

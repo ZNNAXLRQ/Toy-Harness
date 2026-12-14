@@ -876,7 +876,10 @@ class SqliteStore(HistoryStore, WorkspaceStore):
     @operation()
     def list_compensations(self, db, session_id):
         return db.execute(
-            "SELECT * FROM compensations WHERE session_id=? ORDER BY created_at,rowid",
+            """SELECT c.*, p.event_seq AS checkpoint_event_seq
+            FROM compensations AS c
+            LEFT JOIN checkpoints AS p ON p.id=c.checkpoint_id AND p.session_id=c.session_id
+            WHERE c.session_id=? ORDER BY c.rowid""",
             (session_id,),
         ).fetchall()
 
