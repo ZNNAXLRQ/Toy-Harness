@@ -468,3 +468,143 @@ class HistoryStore:
             "SELECT * FROM v_subagent_overview WHERE session_id=? ORDER BY created_at,id",
             (session_id,),
         ).fetchall()
+
+    # --- durable Web turn metadata and private resumable payloads ------
+    @staticmethod
+    def _resume_tables(db, *, create=False):
+        """Lazily add the additive private resume tables (schema stays v2).
+
+        ``web_turn_resume`` keeps the public run metadata needed to rebuild a
+        turn after a restart (selected tools, permission, resolved model profile,
+        attachment metadata and locked skill selection).  ``web_tool_payloads``
+        is the backend-only channel for a sensitive call's raw arguments while
+        that call can still be resumed; it is never part of a public read model
+        and is deleted when the call/turn settles.
+        """
+
+        if not create:
+            present = db.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='web_turn_resume'"
+            ).fetchone()
+            return bool(present)
+        db.execute(
+            """CREATE TABLE IF NOT EXISTS web_turn_resume (
+                turn_id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                selected_tools TEXT NOT NULL,
+                permission TEXT NOT NULL,
+                profile_json TEXT,
+                attachments_json TEXT,
+                skills_json TEXT,
+                prompt TEXT,
+                created_at INTEGER
+            )"""
+        )
+        db.execute(
+            """CREATE TABLE IF NOT EXISTS web_tool_payloads (
+                call_id TEXT PRIMARY KEY,
+                raw_arguments TEXT NOT NULL,
+                created_at INTEGER
+            )"""
+        )
+        return True
+
+    @operation(write=True)
+    def save_turn_resume(
+        self,
+        db,
+        turn_id,
+        session_id,
+        *,
+        selected_tools,
+        permission,
+        profile=None,
+        attachments=None,
+        skills=None,
+        prompt=None,
+    ):
+        self._resume_tables(db, create=True)
+        db.execute(
+            """INSERT INTO web_turn_resume
+               (turn_id,session_id,selected_tools,permission,profile_json,
+                attachments_json,skills_json,prompt,created_at)
+               VALUES(?,?,?,?,?,?,?,?,?)
+               ON CONFLICT(turn_id) DO UPDATE SET
+                 session_id=excluded.session_id,
+                 selected_tools=excluded.selected_tools,
+                 permission=excluded.permission,
+                 profile_json=excluded.profile_json,
+                 attachments_json=excluded.attachments_json,
+                 skills_json=excluded.skills_json,
+                 prompt=excluded.prompt""",
+            (
+                turn_id,
+                session_id,
+                json.dumps(list(selected_tools or ()), ensure_ascii=False),
+                permission,
+                json.dumps(profile, ensure_ascii=False) if profile is not None else None,
+                json.dumps(list(attachments or ()), ensure_ascii=False),
+                json.dumps(list(skills or ()), ensure_ascii=False),
+                prompt,
+                now(),
+            ),
+        )
+        return db.execute(
+            "SELECT * FROM web_turn_resume WHERE turn_id=?", (turn_id,)
+        ).fetchone()
+
+    @operation()
+    def load_turn_resume(self, db, turn_id):
+        if not self._resume_tables(db):
+            return None
+        return db.execute(
+            "SELECT * FROM web_turn_resume WHERE turn_id=?", (turn_id,)
+        ).fetchone()
+
+    @operation(write=True)
+    def save_tool_payload(self, db, call_id, raw_arguments):
+        self._resume_tables(db, create=True)
+        db.execute(
+            """INSERT INTO web_tool_payloads(call_id,raw_arguments,created_at)
+               VALUES(?,?,?)
+               ON CONFLICT(call_id) DO UPDATE SET
+                 raw_arguments=excluded.raw_arguments""",
+            (call_id, raw_arguments, now()),
+        )
+        return raw_arguments
+
+    @operation()
+    def load_tool_payload(self, db, call_id):
+        present = db.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='web_tool_payloads'"
+        ).fetchone()
+        if not present:
+            return None
+        row = db.execute(
+            "SELECT raw_arguments FROM web_tool_payloads WHERE call_id=?", (call_id,)
+        ).fetchone()
+        return row.raw_arguments if row is not None else None
+
+    @operation(write=True)
+    def delete_tool_payload(self, db, call_id):
+        present = db.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='web_tool_payloads'"
+        ).fetchone()
+        if not present:
+            return 0
+        return db.execute(
+            "DELETE FROM web_tool_payloads WHERE call_id=?", (call_id,)
+        ).rowcount
+
+    @operation(write=True)
+    def clear_turn_payloads(self, db, session_id, turn_id):
+        present = db.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='web_tool_payloads'"
+        ).fetchone()
+        if not present:
+            return 0
+        return db.execute(
+            """DELETE FROM web_tool_payloads WHERE call_id IN
+               (SELECT id FROM tool_calls WHERE session_id=? AND turn_id=?)""",
+            (session_id, turn_id),
+        ).rowcount
