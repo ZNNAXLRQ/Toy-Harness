@@ -1435,7 +1435,9 @@ if ${restarted ? 'True' : 'False'}:
     # the store without invoking a second startup recovery on this database.
     store = SqliteStore(a.database, workspace=a.workspace)
     asyncio.run(store.create_session(session_id='${emptyId}'))
-    providers = iter([ResumeProvider(), offline_provider({'delegate_task'})])
+    # The rejected POST builds a provider before SQLite refuses a new turn.
+    # Leave the original continuation and the delegation their own providers.
+    providers = iter([FakeProvider([]), ResumeProvider(), offline_provider({'delegate_task'})])
 else:
     providers = iter([
         FakeProvider([call('read_file', {'file_path': 'hello.txt'}),
@@ -1540,6 +1542,20 @@ uvicorn.run(create_app(a.workspace, offline=True, fake_provider_factory=lambda: 
   const restarted = await json(detailPath);
   assert.deepEqual(restarted.project_context, locked);
   assert.doesNotMatch(JSON.stringify(restarted), privateContent);
+
+  const rejected = await fetch(new URL('/api/runs', second.origin), {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ session_id: id, prompt: 'Read instead', tools: ['read_file'] }),
+  });
+  assert.equal(rejected.status, 409);
+  const afterConflict = await json(detailPath);
+  assert.deepEqual(afterConflict.project_context, locked);
+  assert.equal(afterConflict.turns.length, restarted.turns.length);
+  await evaluate('document.body.dataset.beforeConflictReload = "1"');
+  await run('Page.reload');
+  await until(async () => !await evaluate('document.body?.dataset.beforeConflictReload') &&
+    (await summary('技能所属轮次')) === locked.turn_id, 'reloaded context');
+  await assertContext(locked, 'review');
   assert.match(await summary('恢复状态'), /可继续未完成轮次/);
   assert.equal(await summary('已报告 Tokens'), '8');
   await look(await href('#session-summary a[href*="approvals.html"]'), 'approvals');

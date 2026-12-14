@@ -497,9 +497,17 @@ class HistoryStore:
                 attachments_json TEXT,
                 skills_json TEXT,
                 prompt TEXT,
-                created_at INTEGER
+                created_at INTEGER,
+                agents_md_version TEXT,
+                prefix_hash TEXT
             )"""
         )
+        # This optional table predates per-turn context. Keep old rows readable
+        # as-is, and extend the table on the next metadata write without backfill.
+        columns = {row.name for row in db.execute("PRAGMA table_info(web_turn_resume)")}
+        for name in ("agents_md_version", "prefix_hash"):
+            if name not in columns:
+                db.execute(f"ALTER TABLE web_turn_resume ADD COLUMN {name} TEXT")
         db.execute(
             """CREATE TABLE IF NOT EXISTS web_tool_payloads (
                 call_id TEXT PRIMARY KEY,
@@ -522,13 +530,15 @@ class HistoryStore:
         attachments=None,
         skills=None,
         prompt=None,
+        agents_md_version=None,
+        prefix_hash=None,
     ):
         self._resume_tables(db, create=True)
         db.execute(
             """INSERT INTO web_turn_resume
                (turn_id,session_id,selected_tools,permission,profile_json,
-                attachments_json,skills_json,prompt,created_at)
-               VALUES(?,?,?,?,?,?,?,?,?)
+                attachments_json,skills_json,prompt,created_at,agents_md_version,prefix_hash)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?)
                ON CONFLICT(turn_id) DO UPDATE SET
                  session_id=excluded.session_id,
                  selected_tools=excluded.selected_tools,
@@ -536,7 +546,9 @@ class HistoryStore:
                  profile_json=excluded.profile_json,
                  attachments_json=excluded.attachments_json,
                  skills_json=excluded.skills_json,
-                 prompt=excluded.prompt""",
+                 prompt=excluded.prompt,
+                 agents_md_version=excluded.agents_md_version,
+                 prefix_hash=excluded.prefix_hash""",
             (
                 turn_id,
                 session_id,
@@ -547,6 +559,8 @@ class HistoryStore:
                 json.dumps(list(skills or ()), ensure_ascii=False),
                 prompt,
                 now(),
+                agents_md_version,
+                prefix_hash,
             ),
         )
         return db.execute(

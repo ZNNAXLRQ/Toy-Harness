@@ -1,6 +1,8 @@
 """Project instructions, skills, budgeted history and restart stability."""
 
 import json
+import sqlite3
+from contextlib import closing
 
 from app.common.api.context_manager import ContextBudgetExceeded, HistoryInfo
 from app.core.provider import FakeProvider
@@ -171,6 +173,40 @@ def test_skills_are_discoverable_but_loaded_only_on_explicit_reference(tmp_path)
     assert document.skills == ("review",)
     assert "MARKER-SKILL-42" in build_skill_messages("@review", document)[0]["content"]
     assert "MARKER-SKILL-42" not in build_project_prefix("base", document)[0]["content"]
+
+
+def test_legacy_resume_metadata_does_not_borrow_session_context(tmp_path):
+    database = tmp_path / "legacy.db"
+    write_skill(tmp_path)
+    runtime = make_runtime(tmp_path, database, FakeProvider([ModelResponse(content="old answer")]))
+    original = run_turn(runtime, "Use @review", "legacy", selected_tools=["read_file"])
+    with closing(sqlite3.connect(database)) as db, db:
+        db.execute("ALTER TABLE web_turn_resume DROP COLUMN agents_md_version")
+        db.execute("ALTER TABLE web_turn_resume DROP COLUMN prefix_hash")
+
+    restarted = make_runtime(tmp_path, database, FakeProvider([ModelResponse(content="new answer")]))
+    empty_context = dict(agents_md_version=None, prefix_hash=None, turn_id=None, selected_skills=None)
+    detail = restarted.session_snapshot("legacy")
+    assert detail["project_context"] == empty_context
+    assert any(row["content"] == "old answer" for row in detail["messages"])
+    assert restarted.state.load_session("legacy").prefix_hash == original.engine.prefix_hash
+
+    followup = run_turn(restarted, "Use @review again", "legacy", selected_tools=[])
+    # Neither the old session summary nor values from another turn may be
+    # substituted for the context associated with this follow-up.
+    restarted.state.update_session("legacy", agents_md_version="stale", prefix_hash="stale")
+    detail = restarted.state.session_detail("legacy", private_values=("review",))
+    context = detail["project_context"]
+    assert context == dict(
+        agents_md_version=DefaultAgentsMdLoader().load(tmp_path).version,
+        prefix_hash=followup.engine.prefix_hash,
+        turn_id=followup.id,
+        selected_skills=["[REDACTED]"],
+    )
+    assert context["prefix_hash"] != original.engine.prefix_hash
+    old_metadata = restarted.state.call("load_turn_resume", original.id)
+    assert json.loads(old_metadata.skills_json) == ["review"]
+    assert old_metadata.agents_md_version is None and old_metadata.prefix_hash is None
 
 
 def test_project_text_cannot_expand_tool_authorization(tmp_path):

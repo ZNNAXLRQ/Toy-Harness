@@ -1559,12 +1559,15 @@ class Runtime:
                     directory = self.state.session_directory(session_id)
                 except Exception:
                     raise RunConflict("session directory is unavailable") from None
-            # The first accepted non-empty prompt created the session.  Every
-            # later turn merges its freshly locked credential/endpoint into the
-            # session projection, so this turn's writes and the earlier runs'
-            # read models mask both the old and the new values.
-            session_values = self._remember_private_values(session_id, private_values)
+            # Redact the new message using both old and new private values,
+            # but do not change the session projection unless SQLite admits it.
+            session_values = _merge_private(self._private_values_for(session_id), private_values)
             tools = self.tools_for(selected_tools, permission, workspace=directory)
+            composed_prompt = compose_prompt(prompt, snapshot)
+            started = self.state.start_turn(session_id, composed_prompt, session_values)
+            run_id = started.turn_id
+            session_values = self._remember_private_values(
+                session_id, session_values, run_id=run_id)
             tools.private_values = session_values
             # One immutable project snapshot per session.  The persisted cache
             # is what keeps the prefix byte-stable after a process restart even
@@ -1598,13 +1601,8 @@ class Runtime:
                     prefix_hash=prefix_hash)
             except (StateError, ConflictError, NotFoundError):
                 pass
-            composed_prompt = compose_prompt(prompt, snapshot)
-            started = self.state.start_turn(session_id, composed_prompt,
-                                            session_values)
-            run_id = started.turn_id
-            session_values = self._remember_private_values(
-                session_id, session_values, run_id=run_id)
-            # Durable resume metadata: only public-safe run configuration.
+            # Durable resume metadata: keep context and skill selection tied
+            # to this accepted turn, not the mutable session-level summary.
             # Sensitive call payloads travel through the recorder's private
             # backend table and never through a public history row.
             self.state.call(
@@ -1616,6 +1614,8 @@ class Runtime:
                 attachments=attachment_view(snapshot),
                 skills=[skill.name for skill in selected_skills(prompt, project_document)],
                 prompt=self.public_text(prompt, session_values),
+                agents_md_version=project_document.version,
+                prefix_hash=prefix_hash,
             )
             # Every user turn rebuilds the transcript from SQLite, including
             # complete assistant tool-call / tool-result pairs.  The engine

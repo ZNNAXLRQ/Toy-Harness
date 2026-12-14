@@ -833,17 +833,22 @@ class WebState:
         # last item of the paginated history or the current workspace files.
         turn = self.call("latest_turn", session_id)
         resume = self.call("load_turn_resume", turn.id) if turn is not None else None
+        version = getattr(resume, "agents_md_version", None)
+        prefix_hash = getattr(resume, "prefix_hash", None)
         skills = _json(getattr(resume, "skills_json", None))
-        selected_skills = None  # No recorded selection (distinct from an empty selection).
-        if isinstance(skills, list):
-            selected_skills = [public_text(name, private_values) for name in skills
-                               if isinstance(name, str)]
+        # Session-level values cannot establish which turn produced the hash.
+        # Legacy/incomplete records remain browsable without inventing context.
+        recorded = (getattr(resume, "session_id", None) == session_id
+                    and isinstance(version, str) and bool(version)
+                    and isinstance(prefix_hash, str) and bool(prefix_hash)
+                    and isinstance(skills, list)
+                    and all(isinstance(name, str) for name in skills))
         return {
             "project_context": {
-                "agents_md_version": public_data(row.agents_md_version, private_values),
-                "prefix_hash": public_data(row.prefix_hash, private_values),
-                "turn_id": turn.id if turn is not None else None,
-                "selected_skills": selected_skills,
+                "agents_md_version": public_data(version, private_values) if recorded else None,
+                "prefix_hash": public_data(prefix_hash, private_values) if recorded else None,
+                "turn_id": turn.id if recorded else None,
+                "selected_skills": public_data(skills, private_values) if recorded else None,
             },
             "session": self.public_session_row(row, resumable=resumable,
                                                active=active,
