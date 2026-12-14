@@ -810,7 +810,7 @@ class Runtime:
         model = profile["model"] or getattr(client, "_harness_model", None) or "deepseek-flash"
         return _ConnectionSnapshot(base_url=base_url, api_key=api_key, model=model)
 
-    def _build_provider(self, tools, profile=None):
+    def _build_provider(self, tools, profile=None, *, config=None):
         """Create the per-run provider without changing process-wide settings.
 
         Adapter-native profiles go through the independent factory selected by
@@ -830,15 +830,24 @@ class Runtime:
             except Exception:  # noqa: BLE001 - a read-only fake may refuse attributes
                 pass
             return provider, (), None, None
+        # Recovery supplies the exact snapshot it authorized before any dispatch.
         if profile.get("provider") in LEGACY_PROVIDERS or not profile.get("adapter"):
-            client, connection = self._open_connection(profile)
+            if config is None:
+                client, connection = self._open_connection(profile)
+            else:
+                try:
+                    client = client_from_config({**config, "model": profile["model"]})
+                    connection = self._connection_snapshot(client, profile)
+                except Exception:
+                    raise ProviderUnavailable from None
             private_values = connection.private_values()
             tools.private_values = private_values
             return OpenAIProvider(client, connection.model), private_values, client, connection
         try:
-            config = effective_config(self.provider_env_file or ENV_FILE)
+            if config is None:
+                config = effective_config(self.provider_env_file or ENV_FILE)
             adapter = provider_adapter(profile.get("provider"))
-            base_url = (profile.get("base_url") or config["base_url"] or "").rstrip("/")
+            base_url = config["base_url"]
             resolved = ResolvedProvider(
                 name=profile.get("provider") or adapter,
                 adapter=adapter,
@@ -1356,7 +1365,8 @@ class Runtime:
                 "save_turn_resume", run_id, session_id,
                 selected_tools=sorted(tools.enabled),
                 permission=permission,
-                profile=profile,
+                profile=({**profile, "base_url": connection.base_url,
+                          "model": connection.model} if connection is not None else profile),
                 attachments=attachment_view(snapshot),
                 skills=[skill.name for skill in selected_skills(prompt, project_document)],
                 prompt=self.public_text(prompt, session_values),

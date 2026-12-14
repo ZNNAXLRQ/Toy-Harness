@@ -189,16 +189,23 @@ def _env_value(key: str, file_values: dict[str, str]) -> tuple[str | None, bool]
     return file_values.get(key), False
 
 
-def effective_config(path: Path = ENV_FILE) -> dict:
+def effective_config(path: Path = ENV_FILE, *, profile_id: str | None = None) -> dict:
+    """Resolve the managed connection and optionally its selected profile's adapter."""
     _, file_values = _parse(path)
-    base_url, base_overridden = _env_value("BASE_URL", file_values)
-    key, key_overridden = _env_value("OPENAI_API_KEY", file_values)
-    if base_overridden != key_overridden:
+    overrides = os.environ.copy()
+    if ("BASE_URL" in overrides) != ("OPENAI_API_KEY" in overrides):
         raise ProviderSettingsError("provider_env_override_conflict")
-    model, _ = _env_value("MODEL", file_values)
-    provider, _ = _env_value("PROVIDER", file_values)
+    values = {**file_values, **overrides}
+    base_url, key = values.get("BASE_URL"), values.get("OPENAI_API_KEY")
+    provider, model = values.get("PROVIDER"), values.get("MODEL")
     if not base_url or not key or key == "replace-with-your-own-key":
         raise ProviderSettingsError("provider_not_configured")
+    if profile_id not in (None, "", DEFAULT_PROFILE_ID):
+        profile = next((item for item in _decode_profiles(file_values.get(PROFILES_KEY))
+                        if item["id"] == profile_id), None)
+        if profile is None:
+            raise ProviderSettingsError("unknown_model_profile")
+        provider, model = profile["provider"], profile["model"]
     return {"base_url": _validate_url(base_url), "api_key": key,
             "model": model or DEFAULT_MODEL, "provider": provider or DEFAULT_PROVIDER}
 

@@ -302,24 +302,43 @@ def test_resume_uses_original_messages_attachments_permission_profile_and_locked
         assert second_provider.requests[0]["tools"]
 
 
+@pytest.mark.parametrize(("provider", "profile_id"), [
+    ("openai-compatible", "default"), ("openai", "default"), ("openai", "p-native"),
+])
 def test_resume_rejects_unavailable_server_connection_without_dispatch(
-        tmp_path, monkeypatch):
+        tmp_path, monkeypatch, provider, profile_id):
     import httpx
     from openai import OpenAI
 
-    from app.web import runtime as web_runtime
+    from app.web import run_recovery, runtime as web_runtime
 
+    for name in ("PROVIDER", "MODEL", "BASE_URL", "OPENAI_API_KEY"):
+        monkeypatch.delenv(name, raising=False)
     executions = tracked_writes(monkeypatch)
     root = tmp_path / "root"
     root.mkdir()
     database = tmp_path / "configured.db"
     env = tmp_path / ".env"
-    env.write_text(
-        'MODEL="locked-model"\nBASE_URL="https://locked.invalid/v1"\n'
-        'OPENAI_API_KEY="configured-key-123"\n', encoding="utf-8")
+    locked_url = "https://locked.invalid/v1"
+    changed_url = "https://changed.invalid/v1"
+
+    def configure(provider, url, key, model):
+        config = f"BASE_URL={url}\nOPENAI_API_KEY={key}\n"
+        if profile_id == "default":
+            config += f"PROVIDER={provider}\nMODEL={model}\n"
+        else:
+            profiles = json.dumps([{"id": profile_id, "label": "Native",
+                                    "provider": provider, "model": model}])
+            config += f"PROVIDER=deepseek\nMODEL=default-model\nMODEL_PROFILES='{profiles}'\n"
+        env.write_text(config, encoding="utf-8")
+
+    configure(provider, locked_url, "configured-key-123", "locked-model")
     requests_seen = []
+    connections = []
 
     def build_client(config):
+        connections.append(("openai", config["base_url"], config["api_key"], config["model"]))
+
         def handler(request):
             payload = json.loads(request.content)
             requests_seen.append(payload)
@@ -357,11 +376,35 @@ def test_resume_rejects_unavailable_server_connection_without_dispatch(
         client._harness_base_url = config["base_url"]
         return client
 
-    monkeypatch.setattr(web_runtime, "client_from_config", build_client)
-    with TestClient(create_app(root, offline=False, provider_env_file=env,
-                               database_path=database), base_url=BASE_URL) as client:
+    class ScriptedAdapter:
+        provider_name = "openai"
+
+        def __init__(self, model):
+            self.model = model
+
+        async def complete(self, request):
+            requests_seen.append({"model": self.model, "messages": request.messages})
+            if any(item["role"] == "tool" for item in request.messages):
+                return ApiResponse(content="configured resumed", tokens=2)
+            return ApiResponse(tool_calls=[api_call("write_file", {
+                "file_path": "locked.txt", "content": "locked body",
+            }, "cw-1")], finish_reason="tool_calls", tokens=1)
+
+    def build_adapter(resolved):
+        connections.append((resolved.adapter, resolved.base_url, resolved.api_key, resolved.model))
+        return ScriptedAdapter(resolved.model)
+
+    if provider == "openai":
+        monkeypatch.setattr(web_runtime, "build_provider", build_adapter)
+        monkeypatch.setattr(web_runtime, "client_from_config",
+                            lambda _: pytest.fail("native profile used the legacy factory"))
+    else:
+        monkeypatch.setattr(web_runtime, "client_from_config", build_client)
+        monkeypatch.setattr(web_runtime, "build_provider",
+                            lambda _: pytest.fail("legacy profile used the native factory"))
+    with make_client(root, database, offline=False, provider_env_file=env) as client:
         started = client.post("/api/runs", json={
-            "prompt": "write locked", "session_id": "configured",
+            "prompt": "write locked", "session_id": "configured", "profile_id": profile_id,
             "tools": ["write_file"], "permission": "read_only",
         })
         assert started.status_code == 200
@@ -396,13 +439,34 @@ def test_resume_rejects_unavailable_server_connection_without_dispatch(
                            json={"approval_id": approval_id}).status_code == 503
         assert executions == []
 
-    # Restore the server connection configuration: the original turn resumes
-    # with its stored model profile and executes its write exactly once.
-    env.write_text(
-        'MODEL="changed-model"\nBASE_URL="https://changed.invalid/v1"\n'
-        'OPENAI_API_KEY="new-key-456"\n', encoding="utf-8")
-    with TestClient(create_app(root, offline=False, provider_env_file=env,
-                               database_path=database), base_url=BASE_URL) as client:
+    # No connection may be constructed and no claim may be taken, either for a
+    # changed endpoint or for a different adapter on the original endpoint.
+    for current_provider, current_url in [(provider, changed_url), ("deepseek", locked_url)]:
+        configure(current_provider, current_url, "unmatched-key", "changed-model")
+        with make_client(root, database, offline=False, provider_env_file=env) as client:
+            rejected = client.post(f"/api/runs/{run_id}/resume", json={"approval_id": approval_id})
+            assert rejected.status_code == 503
+            assert rejected.json()["error"] == "provider_unavailable"
+            session = client.get("/api/sessions/configured").json()
+            assert [(row["id"], row["status"]) for row in session["tool_calls"]] == [
+                ("cw-1", "awaiting_approval")]
+            assert executions == [] and not (root / "locked.txt").exists()
+        assert connections == [("openai", locked_url, "configured-key-123", "locked-model")]
+        assert len(requests_seen) == 1
+
+    # Another rotation after snapshot resolution must not influence this resume.
+    configure(provider, locked_url + "/", "new-key-456", "changed-model")
+    original_config = run_recovery.effective_config
+    reads = []
+
+    def resolve_then_rotate(*args, **kwargs):
+        config = original_config(*args, **kwargs)
+        reads.append(True)
+        configure(provider, changed_url, "rogue-key", "changed-model")
+        return config
+
+    monkeypatch.setattr(run_recovery, "effective_config", resolve_then_rotate)
+    with make_client(root, database, offline=False, provider_env_file=env) as client:
         retried = client.post(f"/api/runs/{run_id}/resume",
                               json={"approval_id": approval_id})
         assert retried.status_code == 200, retried.text
@@ -410,11 +474,25 @@ def test_resume_rejects_unavailable_server_connection_without_dispatch(
         assert payload["run_status"] == "completed"
         assert payload["result"]["success"] is True
         assert payload["result"]["response"] == "configured resumed"
-        assert payload["model"]["profile_id"] == "default"
+        assert payload["model"]["profile_id"] == profile_id
         assert payload["model"]["model"] == "locked-model"
         assert executions == [("locked.txt", "locked body")]
         assert (root / "locked.txt").read_text(encoding="utf-8") == "locked body"
+        assert client.post(f"/api/runs/{run_id}/resume",
+                           json={"approval_id": approval_id}).status_code == 409
+        assert executions == [("locked.txt", "locked body")]
+    assert reads == [True]
+    assert connections == [
+        ("openai", locked_url, "configured-key-123", "locked-model"),
+        ("openai", locked_url, "new-key-456", "locked-model"),
+    ]
+    assert len(requests_seen) == 2
     assert requests_seen[-1]["model"] == "locked-model"
+    with sqlite3.connect(database) as db:
+        row = db.execute("SELECT profile_json FROM web_turn_resume WHERE turn_id = ?",
+                         (run_id,)).fetchone()
+        assert json.loads(row[0])["base_url"] == locked_url
+        assert not any(key in row[0] for key in ("configured-key-123", "new-key-456", "rogue-key"))
 
 
 def test_unknown_dispatched_write_stays_blocked_and_never_auto_dispatches(

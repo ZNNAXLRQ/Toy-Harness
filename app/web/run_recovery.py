@@ -51,6 +51,7 @@ from app.web.history import (
     safe_tool_arguments,
     stored_public_arguments,
 )
+from app.web.provider_settings import ENV_FILE, effective_config, provider_adapter
 from app.web.redaction import public_text
 
 
@@ -518,7 +519,23 @@ def _resume_provider(runtime, tools, profile, selected_tools, has_assistant):
         except Exception:  # noqa: BLE001 - scripted provider may be read-only
             pass
         return provider, (), None, None
-    return runtime._build_provider(tools, profile)
+    if runtime.offline:
+        return runtime._build_provider(tools, profile)
+
+    from app.web.runtime import ProviderUnavailable
+
+    try:
+        config = effective_config(runtime.provider_env_file or ENV_FILE,
+                                  profile_id=profile.get("id"))
+        adapter = provider_adapter(config["provider"])
+        if (not profile.get("base_url") or config["base_url"] != profile["base_url"]
+                or adapter != profile.get("adapter")
+                or adapter != provider_adapter(profile.get("provider"))
+                or not profile.get("model")):
+            raise ProviderUnavailable
+    except (ValueError, OSError, TypeError):
+        raise ProviderUnavailable from None
+    return runtime._build_provider(tools, profile, config=config)
 
 
 def _project_document(runtime, session_id, directory):
@@ -571,6 +588,7 @@ def restore_durable_run(runtime, run_id, *, on_event=None):
         DEFAULT_PERMISSION,
         PERMISSIONS,
         READ_TOOLS,
+        ProviderUnavailable,
         RunConflict,
         RunNotFound,
         WEB_PROMPT,
@@ -631,6 +649,10 @@ def restore_durable_run(runtime, run_id, *, on_event=None):
         if not isinstance(profile, dict):
             raise RunConflict("stored model config is invalid")
     else:
+        if not runtime.offline:
+            # A legacy turn is still browsable, but cannot prove where a live
+            # provider continuation would send its transcript.
+            raise ProviderUnavailable
         selected_tools = sorted({
             call.tool_name for call in turn_calls
             if call.tool_name in AVAILABLE_TOOLS
