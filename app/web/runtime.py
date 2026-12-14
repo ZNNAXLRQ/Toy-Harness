@@ -20,6 +20,7 @@ from app.core.loop import (
     TurnConflict,
     WebTurnEngine,
 )
+from app.core.loop.approval_store import APPROVED, PENDING
 from app.core.provider import (
     FakeProvider,
     OpenAIProvider,
@@ -33,6 +34,7 @@ from app.state.agents.project_context import (
     build_project_prefix,
     build_skill_messages,
     prefix_digest,
+    selected_skills,
 )
 from app.state.cache.project_context import ProjectContextCache
 from app.state.context.factory import create_context_manager
@@ -53,6 +55,7 @@ from app.web.history import (
     PersistentApprovalStore,
     SqliteSubagentRunStore,
     WebState,
+    original_call_id,
     public_event,
     public_message,
     public_session,
@@ -63,6 +66,15 @@ from app.web.history import (
     stored_public_arguments,
 )
 from app.web.redaction import WEB_PROMPT, public_data, public_text as _public_text
+from app.web.run_recovery import (
+    DurableApprovalStore,
+    DurableTurnRecorder,
+    DurableWebState,
+    durable_resumable,
+    load_turn_meta,
+    open_turn_state,
+    restore_durable_run,
+)
 from app.web.subagents import DELEGATE_SCHEMA, DELEGATE_TOOL, SubagentService, public_subagent
 
 READ_TOOLS = frozenset({"read_file", "list_files"})
@@ -706,6 +718,7 @@ class WebRun:
     permission: str = DEFAULT_PERMISSION
     profile: dict | None = None
     attachments: list[dict] = field(default_factory=list)
+    restored: bool = False
 
     def close_provider(self):
         client = self.client
@@ -735,8 +748,8 @@ class Runtime:
         # Assemble the real database at startup.  Only the first accepted
         # non-empty prompt creates a session; startup recovery settles turns
         # that the previous process left unfinished.
-        self.state = WebState(database_path, workspace)
-        self.approvals = PersistentApprovalStore(
+        self.state = DurableWebState(database_path, workspace)
+        self.approvals = DurableApprovalStore(
             self.state, private_values_for_turn=self._private_values_for_turn)
         # Background subagents own a process-local queue; their decisions are
         # mirrored into the persistent audit log below.
@@ -762,6 +775,7 @@ class Runtime:
         self.tools = ReadOnlyTools(workspace, subagents=self.subagents, claims=self.claims)
         self._runs: dict[str, WebRun] = {}
         self._active: dict[str, str] = {}
+        self._recovering: set[str] = set()
         self._runs_lock = RLock()
 
     @contextmanager
@@ -1086,12 +1100,28 @@ class Runtime:
                              attachments=attachments, workspace_id=workspace_id)
         return self.http_status(run), self.run_envelope(run)
 
+    def _session_flags(self, session_id, live):
+        resumable = any(run.status == "waiting_approval" for run in live)
+        active = any(run.status in {"running", "waiting_approval"} for run in live)
+        if not live and durable_resumable(self, session_id):
+            resumable = True
+            active = True
+        return resumable, active
+
     def approval_view(self, approval):
         view = public_approval(approval, self._private_values_for(approval.session_id))
         # A subagent approval is released by the background approval gate; only a
-        # parent Web run has a suspended turn that ``/resume`` can continue.
+        # parent Web turn has a suspended turn that ``/resume`` can continue.
         with self._runs_lock:
-            view["resume_required"] = approval.run_id in self._runs
+            resumable = approval.run_id in self._runs
+        if not resumable:
+            try:
+                turn = self.state.find_turn(approval.run_id)
+            except Exception:  # noqa: BLE001
+                turn = None
+            if turn is not None:
+                resumable = durable_resumable(self, turn.session_id, approval.run_id)
+        view["resume_required"] = bool(resumable)
         return view
 
     def list_approvals(self, session_id=None, *, pending_only=False):
@@ -1319,6 +1349,18 @@ class Runtime:
             run_id = started.turn_id
             session_values = self._remember_private_values(
                 session_id, session_values, run_id=run_id)
+            # Durable resume metadata: only public-safe run configuration.
+            # Sensitive call payloads travel through the recorder's private
+            # backend table and never through a public history row.
+            self.state.call(
+                "save_turn_resume", run_id, session_id,
+                selected_tools=sorted(tools.enabled),
+                permission=permission,
+                profile=profile,
+                attachments=attachment_view(snapshot),
+                skills=[skill.name for skill in selected_skills(prompt, project_document)],
+                prompt=self.public_text(prompt, session_values),
+            )
             # Every user turn rebuilds the transcript from SQLite, including
             # complete assistant tool-call / tool-result pairs.  The engine
             # keeps this as its base and only trims the request view by budget.
@@ -1338,8 +1380,8 @@ class Runtime:
             context = create_context_manager(budget=context_budget)
             summary_sink = lambda text: self.state.append_message(
                 session_id, "summary", text, session_values)
-            recorder = self.state.turn_recorder(
-                session_id, run_id, self._provider_name(provider),
+            recorder = DurableTurnRecorder(
+                self.state, session_id, run_id, self._provider_name(provider),
                 self._resolved_model(provider, profile), session_values)
             engine = WebTurnEngine(
                 run_id=run_id,
@@ -1410,27 +1452,80 @@ class Runtime:
                         self._active.pop(session_id, None)
         return run
 
+    def _mark_resumed_turn(self, session_id):
+        try:
+            self.state.call("resume_history", session_id)
+        except (ConflictError, StateError, NotFoundError):
+            pass
+
     def resume_run(self, run_id, approval_id=None, *, on_event=None):
         with self._runs_lock:
             run = self._runs.get(run_id)
+            restoring = False
+            if run is None:
+                if run_id in self._recovering:
+                    raise RunConflict("run is already resuming")
+                self._recovering.add(run_id)
+                restoring = True
+        if restoring:
+            try:
+                run = restore_durable_run(self, run_id, on_event=on_event)
+            finally:
+                with self._runs_lock:
+                    self._recovering.discard(run_id)
         if run is None:
             raise RunNotFound(run_id)
         with run.lock:
-            if run.status != "waiting_approval":
+            engine = run.engine
+            if (getattr(engine, "pending", None) is not None
+                    and engine.status == "waiting_approval"):
+                if run.status != "waiting_approval":
+                    raise RunConflict("run is not waiting for approval")
+                if on_event is not None:
+                    engine.on_event = on_event
+                    run.on_event = on_event
+                if run.restored:
+                    pending = engine.pending
+                    approval = (self.approvals.get(pending.approval.id)
+                                if pending is not None else None)
+                    if approval is None:
+                        raise TurnConflict("approval record is missing")
+                    if approval.status == PENDING:
+                        raise TurnConflict("approval is not decided")
+                    if approval_id is not None and approval.id != approval_id:
+                        raise TurnConflict("approval does not belong to the pending call")
+                    if approval.status == APPROVED:
+                        self._mark_resumed_turn(run.session_id)
+                try:
+                    outcome = engine.resume(approval_id)
+                except TurnConflict:
+                    raise
+                except Exception:
+                    run.status = "failed"
+                    run.close_provider()
+                    with self._runs_lock:
+                        if self._active.get(run.session_id) == run.id:
+                            self._active.pop(run.session_id, None)
+                    raise
+            elif getattr(engine, "status", None) == "open_restored":
+                if on_event is not None:
+                    engine.on_event = on_event
+                    run.on_event = on_event
+                if run.restored:
+                    self._mark_resumed_turn(run.session_id)
+                try:
+                    outcome = engine.resume_restored(approval_id)
+                except TurnConflict:
+                    raise
+                except Exception:
+                    run.status = "failed"
+                    run.close_provider()
+                    with self._runs_lock:
+                        if self._active.get(run.session_id) == run.id:
+                            self._active.pop(run.session_id, None)
+                    raise
+            else:
                 raise RunConflict("run is not waiting for approval")
-            if on_event is not None:
-                run.engine.on_event = on_event
-            try:
-                outcome = run.engine.resume(approval_id)
-            except TurnConflict:
-                raise
-            except Exception:
-                run.status = "failed"
-                run.close_provider()
-                with self._runs_lock:
-                    if self._active.get(run.session_id) == run.id:
-                        self._active.pop(run.session_id, None)
-                raise
             if outcome is None:
                 raise RunConflict("resume produced no outcome")
             run.outcome = outcome
@@ -1489,11 +1584,17 @@ class Runtime:
             if approval is not None and approval.session_id != session_id:
                 raise ApprovalConflict("approval belongs to another session")
         run = self.waiting_run_for_session(session_id)
-        if run is None:
-            if not self.session_exists(session_id):
-                raise RunNotFound(session_id)
+        if run is not None:
+            return self.resume_run(run.id, approval_id, on_event=on_event)
+        if not self.session_exists(session_id):
+            raise RunNotFound(session_id)
+        try:
+            latest = self.state.call("latest_turn", session_id)
+        except Exception:  # noqa: BLE001
+            latest = None
+        if latest is None or not durable_resumable(self, session_id, latest.id):
             raise RunConflict("session has no waiting turn")
-        return self.resume_run(run.id, approval_id, on_event=on_event)
+        return self.resume_run(latest.id, approval_id, on_event=on_event)
 
     def session_exists(self, session_id):
         if self.state.load_session(session_id) is not None:
@@ -1573,7 +1674,12 @@ class Runtime:
                   if row.turn_id == run_id]
         calls = self.state.model_calls(session_id, turn_id=run_id)
         last_call = calls[-1] if calls else None
-        return {
+        meta = load_turn_meta(self, run_id)
+        profile = meta.get("profile") if meta else None
+        permission = meta.get("permission") if meta else DEFAULT_PERMISSION
+        resumable = durable_resumable(self, session_id, run_id)
+        approvals = self.list_approvals(session_id)
+        snapshot = {
             "run": {
                 "run_id": run_id,
                 "session_id": session_id,
@@ -1581,20 +1687,41 @@ class Runtime:
                 "run_status": turn.status,
                 "created_at": turn.started_at,
                 "updated_at": turn.finished_at or turn.started_at,
-                "permission": DEFAULT_PERMISSION,
-                "model": {"profile_id": None, "label": None,
-                          "model": getattr(last_call, "model", None),
-                          "provider": getattr(last_call, "provider", None)},
-                # The new process has no engine/message state to continue; the
-                # durable row must never advertise itself as resumable.
-                "resumable": False,
+                "permission": permission or DEFAULT_PERMISSION,
+                "model": {
+                    "profile_id": (profile or {}).get("id") if profile else None,
+                    "label": (profile or {}).get("label") if profile else None,
+                    "model": ((profile or {}).get("model") if profile
+                              else getattr(last_call, "model", None)),
+                    "provider": ((profile or {}).get("provider") if profile
+                                 else getattr(last_call, "provider", None)),
+                },
+                "resumable": bool(resumable),
             },
             "result": result,
             "events": events,
             "subagents": self.subagent_rows(session_id, parent_run_id=run_id),
-            "approvals": self.list_approvals(session_id),
+            "approvals": approvals,
             "audits": self.list_audits(session_id),
+            "attachments": list(meta.get("attachments") or []) if meta else [],
         }
+        open_state = open_turn_state(self, session_id)
+        open_status = (str(getattr(open_state.status, "value", open_state.status))
+                       if open_state is not None else None)
+        if resumable and open_status == "waiting_approval":
+            pending_call_id = original_call_id(
+                getattr(open_state, "pending_call_id", None), run_id)
+            pending = next(
+                (row for row in approvals
+                 if row.get("run_id") == run_id
+                 and (pending_call_id is None or row.get("call_id") == pending_call_id)),
+                None,
+            )
+            if pending is not None:
+                snapshot["pending_approval"] = pending
+                snapshot["pending_approval_id"] = pending["id"]
+                snapshot["pending_call_id"] = pending["call_id"]
+        return snapshot
 
     def run_session_id(self, run_id):
         with self._runs_lock:
@@ -1608,8 +1735,7 @@ class Runtime:
 
     def session_snapshot(self, session_id):
         live = self.session_runs(session_id)
-        resumable = any(run.status == "waiting_approval" for run in live)
-        active = any(run.status in {"running", "waiting_approval"} for run in live)
+        resumable, active = self._session_flags(session_id, live)
         detail = self.state.session_detail(
             session_id, resumable=resumable, active=active,
             private_values=self._private_values_for(session_id))
@@ -1632,10 +1758,10 @@ class Runtime:
         result = []
         for row in rows:
             live = self.session_runs(row.id)
+            resumable, active = self._session_flags(row.id, live)
             result.append(public_session(
                 row, workspace_id=self.state.session_workspace_id(row.id),
-                resumable=any(run.status == "waiting_approval" for run in live),
-                active=any(run.status in {"running", "waiting_approval"} for run in live),
+                resumable=resumable, active=active,
                 private_values=self._private_values_for(row.id)))
         return result
 

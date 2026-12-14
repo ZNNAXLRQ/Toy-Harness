@@ -32,6 +32,7 @@ from threading import RLock
 from typing import Any, Callable
 
 from app.common.api.context_manager import ContextBudgetExceeded, HistoryInfo
+from app.common.exception import ConflictError, StateError
 from app.common.model.runtime import ModelResponse, ToolResult
 from app.common.security import redact, redact_value
 from app.core.loop.approval_store import (
@@ -46,6 +47,7 @@ WAITING_APPROVAL = "waiting_approval"
 COMPLETED = "completed"
 FAILED = "failed"
 RUNNING = "running"
+OPEN_RESTORED = "open_restored"
 
 
 class TurnConflict(Exception):
@@ -147,6 +149,8 @@ class WebTurnEngine:
         self.status = "idle"
         self.pending: _Pending | None = None
         self.consumed_approval_ids: set[str] = set()
+        self.restored_response: ModelResponse | None = None
+        self.restored_index = 0
         self._emit_lock = RLock()
         self._joined_subagents = False
         # Monotonic count of background observations appended to ``messages``.
@@ -214,6 +218,15 @@ class WebTurnEngine:
             call = pending.response.tool_calls[pending.index]
             try:
                 self._begin_call(call.id)
+            except (ConflictError, StateError):
+                # The durable CAS claim lost: another executor already
+                # dispatched this call (or the turn is no longer dispatchable).
+                # Do not execute and do not settle the shared turn as a local
+                # failure; report a conflict to this caller instead.
+                self.pending = pending
+                self.status = WAITING_APPROVAL
+                self.consumed_approval_ids.discard(approval.id)
+                raise TurnConflict("tool call is no longer dispatchable")
             except Exception:
                 return self._finish(False, "", "Tool approval denied")
             self.emit("tool_start", iteration=self.iteration, call_id=call.id,
@@ -229,6 +242,75 @@ class WebTurnEngine:
                 return self._finish(False, "", "Tool approval denied")
             outcome = self._process_calls(pending.response, pending.index + 1)
             return outcome if outcome is not None else self._drive()
+        except Exception as error:
+            return self._finish(False, "", redact(f"{type(error).__name__}: {error}"))
+
+    # --- durable restore ----------------------------------------------
+    def restore(
+        self,
+        *,
+        messages: list[dict],
+        history_sources: list[tuple[int, str, str]],
+        current_user_index: int,
+        iteration: int = 0,
+        used_ids=(),
+        tokens: int = 0,
+        tool_calls: int = 0,
+        consumed_approval_ids=(),
+        pending: tuple[ModelResponse, int, dict[str, Any], ProcessApproval] | None = None,
+        restored_response: ModelResponse | None = None,
+        restored_index: int = 0,
+    ) -> None:
+        """Rehydrate a durable turn reconstructed from SQLite after a restart.
+
+        The caller has already rebuilt the provider, tool view, stable prefix
+        and wire transcript.  A turn parked on approval is restored into the
+        regular ``resume`` path; a turn that crashed before/after an
+        undispatched call is restored into ``resume_restored`` so an explicit
+        resume call claims and continues it without re-running the model turn.
+        """
+
+        if len(history_sources) != len(messages):
+            raise ValueError("history sources must match history messages")
+        self.messages = [dict(message) for message in messages]
+        self.history_messages = list(self.messages)
+        self.history_sources = [tuple(source) for source in history_sources]
+        self.extra_messages = []
+        self._persisted_count = len(self.messages)
+        self._current_user_index = current_user_index
+        self.iteration = iteration
+        self.used_ids = set(used_ids)
+        self.tokens = tokens
+        self.tool_calls = tool_calls
+        self.consumed_approval_ids = set(consumed_approval_ids)
+        if pending is not None:
+            response, index, arguments, approval = pending
+            self.pending = _Pending(response, index, arguments, approval)
+            self.restored_response = None
+            self.restored_index = 0
+            self.status = WAITING_APPROVAL
+        else:
+            self.pending = None
+            self.restored_response = restored_response
+            self.restored_index = restored_index
+            self.status = OPEN_RESTORED
+
+    def resume_restored(self, approval_id: str | None = None) -> TurnOutcome:
+        """Continue a turn restored from SQLite in an explicit resume call."""
+
+        if self.status == WAITING_APPROVAL and self.pending is not None:
+            return self.resume(approval_id)
+        if self.status != OPEN_RESTORED:
+            raise TurnConflict("turn is not restored")
+        self.status = RUNNING
+        try:
+            outcome = None
+            if self.restored_response is not None:
+                outcome = self._process_calls(self.restored_response, self.restored_index)
+            self.restored_response = None
+            return outcome if outcome is not None else self._drive()
+        except TurnConflict:
+            raise
         except Exception as error:
             return self._finish(False, "", redact(f"{type(error).__name__}: {error}"))
 

@@ -194,19 +194,20 @@ def test_restart_settles_unfinished_turns_without_redispatching(tmp_path):
         sessions = client.get("/api/sessions").json()["sessions"]
         assert {row["id"]: (row["status"], row["resumable"]) for row in sessions} == {
             crash: ("failed", False),
-            waiting: ("failed", False),
-            approved: ("failed", False),
+            waiting: ("waiting_approval", True),
+            approved: ("waiting_approval", True),
         }
         crash_tools = client.get(f"/api/sessions/{crash}/tool-calls").json()["tool_calls"]
         assert [(row["id"], row["status"]) for row in crash_tools] == [
             ("write-crash", "unknown")]
         waiting_approvals = client.get(f"/api/sessions/{waiting}/approvals").json()["approvals"]
         assert [(row["id"], row["status"]) for row in waiting_approvals] == [
-            (approval_id, "denied")]
-        assert waiting_approvals[0]["decided_by"] == "system:restart"
-        assert "approval_expired" in [
+            (approval_id, "pending")]
+        assert waiting_approvals[0]["decided_by"] is None
+        assert "approval_expired" not in [
             row["action"] for row in client.get(f"/api/sessions/{waiting}/audit").json()["audits"]]
-        # The already approved call is still not dispatched by the new process.
+        # The already approved call is still not dispatched by the new process
+        # until an explicit resume claims it.
         approved_tools = client.get(f"/api/sessions/{approved}/tool-calls").json()["tool_calls"]
         assert [(row["id"], row["status"]) for row in approved_tools] == [
             ("write-approved", "awaiting_approval")]
@@ -218,11 +219,11 @@ def test_restart_settles_unfinished_turns_without_redispatching(tmp_path):
         assert not (root / "waiting.txt").exists()
         assert not (root / "approved.txt").exists()
 
-        # Every entry point reports the settled turn as non-resumable.
+        # Unknown stays blocked; an undecided approval cannot resume yet; a new
+        # prompt cannot steal the still-active turn.
         assert client.post(f"/api/sessions/{waiting}/resume", json={}).status_code == 409
-        assert client.post(f"/api/sessions/{approved}/resume", json={}).status_code == 409
         crash_turn = client.get(f"/api/sessions/{crash}").json()["turns"][0]["id"]
-        assert client.post(f"/api/runs/{crash_turn}/resume", json={}).status_code == 404
+        assert client.post(f"/api/runs/{crash_turn}/resume", json={}).status_code == 409
         assert client.post("/api/runs", json={
             "prompt": "do not replay", "session_id": approved}).status_code == 409
         assert not (root / "approved.txt").exists()
@@ -372,7 +373,7 @@ def test_permission_and_redaction_survive_restart(tmp_path, monkeypatch):
         assert secret not in json.dumps(detail)
         assert detail["usage"]["total_tokens"] == 3
         assert (root / "secret.txt").read_text(encoding="utf-8") == secret
-        assert client.post(f"/api/runs/{run_id}/resume", json={}).status_code == 404
+        assert client.post(f"/api/runs/{run_id}/resume", json={}).status_code == 409
 
 
 def test_config_credentials_do_not_reappear_in_history_after_restart(tmp_path, monkeypatch):
@@ -953,12 +954,13 @@ def test_configured_credentials_never_reach_persisted_public_history(tmp_path, m
                            rotated_canary, rotated_endpoint, "rotated-provider",
                            path_canary):
                 assert secret not in body, (path, secret)
-        # The unapproved path write is still traceable by id, stays terminal,
-        # and never executed in either process.
+        # The unapproved path write is still traceable by id and pending for an
+        # explicit decision, but never executed automatically in either process.
         path_approvals = client.get(
             "/api/sessions/path-review/approvals").json()["approvals"]
         assert [row["id"] for row in path_approvals] == [path_approval["id"]]
-        assert path_approvals[0]["status"] in {"denied", "expired"}
+        assert path_approvals[0]["status"] == "pending"
+        assert path_approvals[0]["decided_by"] is None
         assert path_approvals[0]["call_id"] == "write-path-secret"
         assert path_approvals[0]["description"] == "write_file: [REDACTED].txt"
         path_tools = client.get(

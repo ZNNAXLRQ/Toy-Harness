@@ -578,6 +578,10 @@ def create_app(workspace, *, offline=False, fake_provider_factory=None, provider
             run = runtime.resume_run(run_id, body.approval_id if body else None)
         except RunNotFound:
             return reject(404, "not_found")
+        except ProviderUnavailable:
+            return reject(503, "provider_unavailable")
+        except ModelProfileError as error:
+            return reject(422, str(error) or "unknown_model_profile")
         except (RunConflict, TurnConflict):
             return reject(409, "conflict")
         return JSONResponse(runtime.run_envelope(run), status_code=runtime.http_status(run))
@@ -592,6 +596,10 @@ def create_app(workspace, *, offline=False, fake_provider_factory=None, provider
             run = runtime.resume_session(session_id, body.approval_id if body else None)
         except (RunNotFound, ApprovalNotFound):
             return reject(404, "not_found")
+        except ProviderUnavailable:
+            return reject(503, "provider_unavailable")
+        except ModelProfileError as error:
+            return reject(422, str(error) or "unknown_model_profile")
         except (RunConflict, TurnConflict, ApprovalConflict):
             return reject(409, "conflict")
         return JSONResponse(runtime.run_envelope(run), status_code=runtime.http_status(run))
