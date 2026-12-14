@@ -679,6 +679,9 @@ class SqliteStore(HistoryStore, WorkspaceStore):
 
     @operation(write=True)
     def update_run(self, db, run_id, *, status, result_json=None):
+        return self._write_run(db, run_id, status=status, result_json=result_json)
+
+    def _write_run(self, db, run_id, *, status, result_json=None):
         require(db, "subagent_runs", run_id)
         db.execute(
             "UPDATE subagent_runs SET status=?,result_json=coalesce(?,result_json) WHERE id=?",
@@ -703,6 +706,32 @@ class SqliteStore(HistoryStore, WorkspaceStore):
             subagent_run_id=run.id,
         )
         return run
+
+    @operation(write=True)
+    def settle_interrupted_run(
+        self, db, run_id, *, status, result_json, audit_action,
+        actor="system:restart", audit_detail=None,
+    ):
+        """Settle one restart-leaked run and write its audit entry atomically.
+
+        A second process start finds the run already terminal and performs no
+        write, so the interruption audit is written exactly once.
+        """
+
+        run = require(db, "subagent_runs", run_id)
+        if run.status not in {"running", "waiting_approval"}:
+            return run
+        settled = self._write_run(db, run_id, status=status, result_json=result_json)
+        insert(
+            db,
+            "audit_logs",
+            session_id=settled.session_id,
+            turn_id=settled.turn_id,
+            actor=actor,
+            action=audit_action,
+            detail=json.dumps(redact_values(audit_detail or {}), ensure_ascii=False),
+        )
+        return settled
 
     @operation()
     def load_run(self, db, run_id):

@@ -143,6 +143,32 @@ def _public_tool_arguments(tool_name: str | None, arguments: str | None,
     return public_data(parsed, private_values)
 
 
+def _interrupted_subagent_result(run, *, status, summary, approval_status=None):
+    """Keep one leaked run's usage/tools/ids and settle its approval state."""
+
+    result = _json(run.result_json)
+    result = dict(result) if isinstance(result, dict) else {}
+    detail = result.get("detail")
+    detail = dict(detail) if isinstance(detail, dict) else {}
+    approval = detail.get("approval")
+    if approval_status is not None and isinstance(approval, dict):
+        approval = dict(approval)
+        approval["status"] = approval_status
+        detail["approval"] = approval
+    result.update({
+        "status": status,
+        "summary": summary,
+        "tokens": result.get("tokens", 0)
+        if isinstance(result.get("tokens", 0), int) and not isinstance(result.get("tokens", 0), bool)
+        else 0,
+        "steps": result.get("steps", 0)
+        if isinstance(result.get("steps", 0), int) and not isinstance(result.get("steps", 0), bool)
+        else 0,
+        "detail": detail,
+    })
+    return result
+
+
 def public_session(row, *, workspace_id: str | None = None, resumable: bool = False,
                    active: bool = False, private_values: Sequence[str] = ()) -> dict[str, Any]:
     return {
@@ -314,12 +340,38 @@ class WebState:
                     pass
 
         for run in self.call("list_all_runs") or ():
-            if run.status != "running":
+            if run.status not in {"running", "waiting_approval"}:
                 continue
+            waiting = run.status == "waiting_approval"
+            result = _interrupted_subagent_result(
+                run,
+                status="failed",
+                summary=("Subagent interrupted by a process restart while waiting "
+                         "for host approval." if waiting
+                         else "Subagent interrupted by a process restart."),
+                approval_status="expired" if waiting else None,
+            )
+            detail = result.get("detail") or {}
+            approval = detail.get("approval") if isinstance(detail, dict) else None
+            audit = {
+                "subagent_run_id": run.id,
+                "status": "failed",
+                "reason": "process_restart",
+            }
+            if isinstance(approval, dict) and approval.get("id"):
+                audit["approval_id"] = approval["id"]
+                audit["decision"] = approval.get("status")
             try:
-                self.call("update_run", run.id, status="failed", result_json=json.dumps(
-                    {"summary": "Subagent interrupted by a process restart.",
-                     "tokens": 0, "steps": 0}, ensure_ascii=False))
+                # One transaction updates the run and writes the interruption
+                # audit.  Already-terminal runs are skipped, so repeated starts
+                # never add a second audit.
+                self.call(
+                    "settle_interrupted_run", run.id, status="failed",
+                    result_json=json.dumps(result, ensure_ascii=False),
+                    audit_action=("approval_expired" if waiting
+                                  else "subagent_interrupted"),
+                    actor="system:restart", audit_detail=audit,
+                )
             except (ConflictError, StateError, NotFoundError):
                 pass
 
@@ -381,8 +433,10 @@ class WebState:
         return self.call("complete_turn", session_id, reason)
 
     def fail_turn(self, session_id, reason=None):
-        return self.call("update_session", session_id, status="failed",
-                         finish_reason=reason or "turn_failed")
+        # ``fail_turn`` distinguishes an ordinary settled failure (the session
+        # stays promptable) from one with an unknown or in-flight side effect
+        # (the session stays failed).  It is one SQLite transaction.
+        return self.call("fail_turn", session_id, reason or "turn_failed")
 
     def list_tool_calls(self, session_id):
         return self.call("list_tool_calls", session_id)

@@ -2,7 +2,9 @@
 
 import asyncio
 import json
+import time
 
+import pytest
 from fastapi.testclient import TestClient
 
 from app.common.api.llm_provider import ModelResponse as ApiResponse, ModelToolCall
@@ -43,6 +45,16 @@ def event_pages(client, session_id, limit=2):
             return rows
         assert body["next_cursor"] > cursor
         cursor = body["next_cursor"]
+
+
+def wait_until(predicate, *, timeout=10.0, message="condition"):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        value = predicate()
+        if value:
+            return value
+        time.sleep(0.01)
+    raise AssertionError(f"timed out waiting for {message}")
 
 
 def test_restart_keeps_sessions_messages_turns_and_event_cursor(tmp_path):
@@ -430,3 +442,177 @@ def test_reused_model_call_ids_are_scoped_per_turn(tmp_path):
         assert [(row["id"], row["status"]) for row in rows] == [
             ("offline-list", "completed"), ("offline-list", "completed")]
         assert len({row["stored_id"] for row in rows}) == 2
+
+
+@pytest.mark.parametrize("failure", ["truncation", "exception"])
+def test_settled_model_failure_keeps_session_promptable_across_restart(tmp_path, failure):
+    root = tmp_path / "root"
+    root.mkdir()
+    database = tmp_path / f"failure-{failure}.db"
+
+    def failed_provider():
+        if failure == "truncation":
+            return FakeProvider([ModelResponse(
+                content="partial answer", finish_reason="length", tokens=2)])
+        return FakeProvider([])
+
+    queued = [
+        failed_provider(),
+        FakeProvider([ModelResponse(content="recovered before restart", tokens=1)]),
+        FakeProvider([ModelResponse(content="recovered after restart", tokens=1)]),
+    ]
+
+    def factory():
+        return queued.pop(0)
+
+    with make_client(root, database, factory=factory) as client:
+        failed = client.post("/api/runs", json={
+            "prompt": "fail the first turn", "session_id": "retry-session",
+        })
+        assert failed.status_code == 502
+        assert failed.json()["result"]["success"] is False
+        failed_run = failed.json()["result"]["run_id"]
+        detail = client.get("/api/sessions/retry-session").json()
+        assert detail["session"]["status"] == "open"
+        assert detail["session"]["resumable"] is False
+        assert [(turn["id"], turn["status"]) for turn in detail["turns"]] == [
+            (failed_run, "failed")]
+        reason = detail["turns"][0]["finish_reason"]
+        assert reason
+
+        # A settled failure is not an unfinished turn: the same explicit prompt
+        # opens a new turn before any restart.
+        retried = client.post("/api/runs", json={
+            "prompt": "try again", "session_id": "retry-session",
+        })
+        assert retried.status_code == 200
+        assert retried.json()["result"]["success"] is True
+        second_run = retried.json()["result"]["run_id"]
+        assert second_run != failed_run
+
+    with make_client(root, database, factory=factory) as client:
+        after = client.post("/api/runs", json={
+            "prompt": "once more after restart", "session_id": "retry-session",
+        })
+        assert after.status_code == 200
+        assert after.json()["result"]["success"] is True
+        detail = client.get("/api/sessions/retry-session").json()
+        assert [(turn["id"], turn["status"]) for turn in detail["turns"]] == [
+            (failed_run, "failed"), (second_run, "completed"),
+            (after.json()["result"]["run_id"], "completed")]
+        # The settled failure keeps its own reason and event history.
+        assert detail["turns"][0]["finish_reason"] == reason
+        kinds = [event["kind"] for event in event_pages(client, "retry-session", limit=100)]
+        assert kinds.count("turn_failed") == 1
+        assert kinds.count("turn_completed") == 2
+
+
+def test_failure_with_unknown_side_effect_keeps_session_blocked(tmp_path):
+    root = tmp_path / "root"
+    root.mkdir()
+    database = tmp_path / "unknown-failure.db"
+
+    async def prepare():
+        store = SqliteStore(database, workspace=root)
+        session_id = (await store.create_session(title="unknown failure")).id
+        await store.start_turn(session_id, "dispatch a write and fail")
+        await store.record_assistant_turn(session_id, ApiResponse(tool_calls=[
+            api_call("write_file", {"file_path": "unknown.txt", "content": "unobserved"},
+                     "write-unknown")]))
+        assert await store.claim_tool_call(
+            "write-unknown", from_status=ToolCallStatus.PENDING,
+            to_status=ToolCallStatus.DISPATCHED)
+        # No observation exists: this failure cannot prove the write did not
+        # happen, so it must not reopen the session like an ordinary failure.
+        await store.fail_turn(session_id, "model_failed_after_dispatch")
+        return session_id
+
+    session_id = asyncio.run(prepare())
+    with make_client(root, database) as client:
+        session = client.get(f"/api/sessions/{session_id}").json()["session"]
+        assert session["status"] == "failed" and session["resumable"] is False
+        assert client.post("/api/runs", json={
+            "prompt": "do not replay", "session_id": session_id}).status_code == 409
+        assert client.post(f"/api/sessions/{session_id}/resume", json={}).status_code == 409
+        assert not (root / "unknown.txt").exists()
+
+
+def test_restart_settles_subagent_waiting_approval_without_redispatch(tmp_path, monkeypatch):
+    from app.tools.builtin import BuiltinTools
+
+    root = tmp_path / "root"
+    root.mkdir()
+    database = tmp_path / "subagent-restart.db"
+    executions = []
+    original = BuiltinTools.write_file
+
+    def tracked(self, file_path, content):
+        executions.append((file_path, content))
+        return original(self, file_path, content)
+
+    monkeypatch.setattr(BuiltinTools, "write_file", tracked)
+    parent = FakeProvider([
+        ModelResponse(tool_calls=[call(DELEGATE_TOOL, {"prompt": "write delegated"},
+                                       "delegate-wait")], finish_reason="tool_calls"),
+        ModelResponse(content="parent finished", tokens=1),
+        ModelResponse(content="parent finished", tokens=1),
+    ])
+    subagent = FakeProvider([
+        ModelResponse(tool_calls=[call("write_file", {
+            "file_path": "restart-write.txt", "content": "must not be written"}, "sub-write")],
+            finish_reason="tool_calls", tokens=4),
+        ModelResponse(content="subagent wrote", tokens=6),
+    ])
+
+    with make_client(root, database, factory=lambda: parent,
+                     subagent_factory=lambda: subagent) as client:
+        body = client.post("/api/runs", json={
+            "prompt": "delegate a write and restart", "session_id": "restart-subagent",
+            "tools": ["read_file", "write_file", DELEGATE_TOOL],
+        }).json()
+        assert body["result"]["success"] is True
+        row = wait_until(
+            lambda: (lambda items: items[0] if items and items[0]["status"] == "waiting_approval"
+                     else None)(client.get(
+                         "/api/subagents?session_id=restart-subagent").json()["subagents"]),
+            message="subagent waiting for approval",
+        )
+        run_id, approval_id = row["id"], row["approval_id"]
+        assert approval_id and row["approval_status"] == "pending"
+        assert (row["tokens"], row["steps"]) == (4, 1)
+        allowed_tools, parent_run = row["allowed_tools"], body["result"]["run_id"]
+        assert client.get("/api/approvals?pending=1").json()["approvals"]
+
+    assert executions == [] and not (root / "restart-write.txt").exists()
+
+    with make_client(root, database) as client:
+        detail = client.get(f"/api/subagents/{run_id}").json()["subagent"]
+        assert detail["status"] == "failed"
+        assert detail["approval_id"] == approval_id
+        assert detail["approval_status"] == "expired"
+        assert (detail["tokens"], detail["steps"]) == (4, 1)
+        assert detail["allowed_tools"] == allowed_tools
+        session = client.get("/api/sessions/restart-subagent").json()
+        assert session["session"]["status"] == "completed"
+        assert session["session"]["resumable"] is False
+        assert [turn["status"] for turn in session["turns"]] == ["completed"]
+        assert session["subagents"][0]["status"] == "failed"
+        assert client.get("/api/approvals?pending=1").json()["approvals"] == []
+        assert client.get(
+            "/api/sessions/restart-subagent/approvals?pending=1").json()["approvals"] == []
+        audits = client.get("/api/audit?session_id=restart-subagent").json()["audits"]
+        expired = [row for row in audits if row["action"] == "approval_expired"]
+        assert len(expired) == 1
+        assert json.loads(expired[0]["detail"])["approval_id"] == approval_id
+        assert client.get(f"/api/runs/{parent_run}").json()["subagents"][0]["status"] == "failed"
+
+        late = client.post(f"/api/approvals/{approval_id}", json={"decision": "approved"})
+        assert late.status_code == 404
+        assert executions == [] and not (root / "restart-write.txt").exists()
+
+    # A second restart finds the terminal row and must not add another audit.
+    with make_client(root, database) as client:
+        assert client.get(f"/api/subagents/{run_id}").json()["subagent"]["status"] == "failed"
+        audits = client.get("/api/audit?session_id=restart-subagent").json()["audits"]
+        assert [row["action"] for row in audits].count("approval_expired") == 1
+        assert executions == [] and not (root / "restart-write.txt").exists()
