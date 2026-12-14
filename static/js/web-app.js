@@ -2,7 +2,7 @@ import { mountSidebar } from './sidebar.js';
 import { mountSelectControls } from './select-control.js';
 import { code, el, kv, table } from './views.js';
 import { createWebService } from './web-service.js';
-import { operationApprovalId, operationLink, operationRoute, projectArchivedOperations, projectHistoryOperations, projectTurnOperations, resolveOperationTarget } from './operation-model.js';
+import { isRecoveryCheckpoint, operationApprovalId, operationLink, operationRoute, projectArchivedOperations, projectHistoryOperations, projectRecoveryOperations, projectTurnOperations, resolveOperationTarget } from './operation-model.js';
 import { mountProviderSettings, mountModelProfiles } from './settings-provider.js';
 import { autoNameBrowserSession, createBrowserSession, latestTurn, loadSessionHistory, mergeSessionViews, mergeTurnViews, renameBrowserSession, saveSessionHistory, serverSessionView, serverTitleSource, stableTurnId, turnAnchor, turnForRun, turnsFromServerDetail } from './session-history.js';
 import { searchBrowserSessions, searchHref, sessionTurnMatches } from './session-search.js';
@@ -218,8 +218,19 @@ function detailUrl(id, anchor = '') {
 // conversation; on the detail page it must stay on the detail page and swap the
 // shown session, otherwise the history column would leave the page it serves.
 function sessionHref(id, anchor = '') {
+  if (route === 'checkpoints') return checkpointUrl(id);
   return route === 'sessions' ? detailUrl(id, anchor) : sessionUrl(id, anchor);
 }
+function recoveryUrl(pageName, id, params = {}) {
+  const url = new URL(`${pageName}.html`, location.href);
+  url.search = new URLSearchParams({ mode: 'web', session: id, ...params });
+  return `${url.pathname}${url.search}`;
+}
+function checkpointUrl(id, checkpoint, rollback) {
+  return recoveryUrl('checkpoints', id, { ...(checkpoint && { checkpoint }), ...(rollback && { rollback }) });
+}
+function rollbackAuditUrl(id, rollback) { return recoveryUrl('audit', id, { rollback }); }
+
 function settingsUrl(id) {
   const url = new URL('settings.html', location.href);
   url.searchParams.set('mode', 'web');
@@ -265,7 +276,7 @@ function renderNavigation() {
       [el('option', {}, '尚未创建会话')]));
     selector.value = currentSessionId ?? '';
     selector.disabled = sessions.length === 0;
-    selector.onchange = () => location.assign(sessionUrl(selector.value));
+    selector.onchange = () => location.assign(sessionHref(selector.value));
   }
   const history = $('session-history');
   // The detail page keeps the shared history column: it is the only way to jump
@@ -294,6 +305,8 @@ function renderNavigation() {
   }
   const settings = sidebar?.querySelector('.sidebar-foot');
   if (settings) settings.href = settingsUrl(currentSessionId);
+  const checkpoints = sidebar?.querySelector('.task-nav a[href*="checkpoints.html"]');
+  if (checkpoints) checkpoints.href = checkpointUrl(currentSessionId ?? NO_SESSION);
 }
 
 function titleSourceLabel(session, detail = null) {
@@ -345,6 +358,9 @@ function renderSessionDetail(session, detail = null) {
     chatLink.href = sessionUrl(session.id);
     chatLink.hidden = false;
   }
+  const checkpointLink = $('session-checkpoint-link');
+  checkpointLink.hidden = !session.server;
+  if (session.server) checkpointLink.href = checkpointUrl(session.id);
   const workspace = sessionWorkspace(session, detail);
   const cwd = detail?.session?.cwd ?? session.cwd;
   const turns = detail ? (detail.turns?.length ?? 0) : (session.turns?.length ?? 0);
@@ -819,9 +835,11 @@ async function initChat(runtimeInfo) {
   // same persisted payload as the queues, so a history link focuses the exact
   // session/turn/operation instead of the latest round's first row.
   const operationHistory = $('operation-history');
+  const recoveryRows = await loadRecoveryOperations(initial).catch(() => []);
   const renderOperationHistory = () => {
     if (!operationHistory) return;
-    const rows = session ? projectArchivedOperations(session) : [];
+    const rows = session ? [...recoveryRows, ...projectArchivedOperations(session)
+      .filter((row) => !recoveryRows.some((item) => item.id === row.id))] : [];
     if (!rows.length) {
       operationHistory.replaceChildren(el('p', { class: 'empty' }, session
         ? '还没有历史操作。开始下一轮后，上一轮的操作会归档到这里。'
@@ -838,17 +856,17 @@ async function initChat(runtimeInfo) {
       group.rows.push(row);
     }
     operationHistory.replaceChildren(...groups.map((group) => el('section', {
-      class: 'operation-turn', 'data-turn-id': group.turn_id ?? '',
-      'data-session-id': session.id, 'aria-label': `历史轮次 ${group.turn_id ?? ''}`,
+      class: 'operation-turn', 'data-turn-id': group.turn_id,
+      'data-session-id': session.id, 'aria-label': group.turn_id ? `历史轮次 ${group.turn_id}` : '会话检查点与回滚',
     },
       el('p', { class: 'meta turn-label' },
-        group.prompt ? `轮次 · ${String(group.prompt).slice(0, 60)}` : `轮次 ${group.turn_id ?? '—'}`),
+        group.prompt ? `轮次 · ${String(group.prompt).slice(0, 60)}` : (group.turn_id ? `轮次 ${group.turn_id}` : '会话检查点与回滚')),
       el('div', { class: 'operation-links' }, ...group.rows.map((row) => {
         const href = operationLink(row);
         const queue = operationRoute(row);
         return href ? el('a', {
           class: 'operation-link', href, 'data-operation-id': row.id,
-          'data-session-id': row.session_id ?? '', 'data-turn-id': row.turn_id ?? '',
+          'data-session-id': row.session_id ?? '', 'data-turn-id': row.turn_id,
           'data-approval-id': operationApprovalId(row) ?? '', 'data-queue': queue,
         }, row.label, el('span', { class: 'meta' }, queue === 'approval' ? ' · 审批队列' : ' · 操作队列'))
           : el('span', { class: 'meta' }, `${row.label} · 无可用链接`);
@@ -1138,9 +1156,17 @@ const approvalLabels = {
 const operationStatusLabels = {
   pending: '待处理', pending_approval: '待审批', waiting_approval: '等待审批', running: '运行中',
   completed: '已完成', success: '成功', failed: '失败', approved: '已批准', denied: '已拒绝',
-  expired: '已过期', cancelled: '已取消', created: '已创建', dispatched: '已派发', unknown: '未知',
+  partial: '部分失败', expired: '已过期', cancelled: '已取消', created: '已创建', dispatched: '已派发', unknown: '未知',
 };
-const auditLabels = { approval_decided: '审批决定' };
+const auditLabels = { approval_decided: '审批决定', rollback_performed: '检查点回滚' };
+
+async function loadRecoveryOperations(session) {
+  if (!session?.server) return [];
+  const [points, audits] = await Promise.all([
+    service.listCheckpoints(session.id), service.listAudits({ session_id: session.id, limit: 1000 }),
+  ]);
+  return projectRecoveryOperations(session, points, audits);
+}
 const stamp = (value) => value ? new Date(value).toLocaleString('zh-CN') : '—';
 const detailOf = (value) => {
   try { return typeof value === 'string' ? JSON.parse(value) : (value ?? {}); }
@@ -1164,11 +1190,20 @@ async function initTasks() {
   if (focusRequested) {
     search.value = ''; scopeFilter.value = 'all'; statusFilter.value = '';
   }
-  await hydrateServerSessionViews(requestedSession ? [requestedSession] : null);
+  const recoverySessions = sessions.filter((session) => session.server && (!requestedSession || session.id === requestedSession))
+    .slice(0, 25);
+  const [recoveryRows] = await Promise.all([
+    Promise.all(recoverySessions.map((session) => loadRecoveryOperations(session).catch(() => []))),
+    hydrateServerSessionViews(requestedSession ? [requestedSession] : null),
+  ]);
   // Only ordinary operations belong here.  A call with a real approval id is
   // routed to the approval queue by operationLink, so rendering it here too
   // would show the same call in both queues.
-  const allRows = projectHistoryOperations(sessions).filter((row) => operationRoute(row) === 'operation');
+  const recovered = recoveryRows.flat();
+  const ordinary = projectHistoryOperations(sessions).filter((row) => operationRoute(row) === 'operation');
+  const recoveryKeys = new Set(recovered.map((row) => JSON.stringify([row.session_id, row.id])));
+  const allRows = [...recovered, ...ordinary.filter((row) => !recoveryKeys.has(JSON.stringify([row.session_id, row.id])))]
+    .sort((a, b) => (Number(b.created_at) || 0) - (Number(a.created_at) || 0));
   const statuses = [...new Set(allRows.map((row) => row.status).filter(Boolean))];
   statusFilter.replaceChildren(el('option', { value: '' }, '全部状态'),
     ...statuses.map((status) => el('option', { value: status }, operationStatusLabels[status] ?? status)));
@@ -1251,7 +1286,11 @@ async function initTasks() {
             href: searchHref({ session_id: row.session_id, anchor: turnAnchor(row.session_id, row.turn_id) }, location),
           }, '查看对话'),
           href && el('a', { class: 'button operation-link', href },
-            needsApproval ? '打开审批' : '定位操作')),
+            needsApproval ? '打开审批' : '定位操作'),
+          row.checkpoint_id && el('a', { href: checkpointUrl(row.session_id, row.checkpoint_id, row.recovery && row.id) },
+            row.recovery ? '查看回滚结果' : '预览检查点'),
+          row.recovery && el('a', { href: rollbackAuditUrl(row.session_id, row.id) }, '查看回滚审计')),
+        row.recovery && el('p', { class: 'meta' }, recoveryCounts(row.recovery.counts)),
         eventItems.length > 0 && el('details', {}, el('summary', {}, '展开过程事件'), ...eventItems));
     }) : [el('p', { class: 'empty' }, focusRequested && !target
       ? '没有可定位的操作；可清除链接筛选后查看全部历史。' : '没有符合筛选条件的操作。')]));
@@ -1517,9 +1556,192 @@ async function initApprovals() {
   await refresh();
 }
 
+const recoveryLabels = {
+  ready: '可补偿', conflict: '冲突', unknown: '状态未确认', not_applied: '未写入',
+  skipped: '已跳过', failed: '失败', unavailable: '不可用', reverted: '已补偿',
+};
+const pointKind = (point) => ({ write: '自动检查点', manual: '手动检查点' }[point.kind] ?? '检查点');
+const recoveryCounts = (counts) => Object.entries(counts ?? {}).filter(([, count]) => count > 0)
+  .map(([status, count]) => `${recoveryLabels[status] ?? status} ${count}`).join(' · ') || '无补偿项';
+function compensationItems(items) {
+  return items.length ? el('ol', { class: 'stack compensation-list' }, ...items.map((item) => {
+    const status = item.code === 'rollback_conflict' ? 'conflict' : item.status;
+    return el('li', { class: 'item stack', 'data-compensation-status': status },
+      el('div', { class: 'row-head' }, el('strong', {}, item.file_path ?? '目标未公开'),
+        el('span', { class: `badge ${status === 'reverted' ? 'success' : status}` }, recoveryLabels[status] ?? status)),
+      el('p', { class: 'meta' }, [item.tool_name, { restore: '恢复原内容', remove: '移除新建文件' }[item.action], item.code]
+        .filter(Boolean).join(' · ')));
+  })) : el('p', { class: 'empty' }, '没有需要补偿的写入。');
+}
+
+async function initCheckpoints() {
+  intro.textContent = '回滚只补偿检查点之后的可逆工作区写入，不删除或改写聊天记录。';
+  const session = sessions.find((row) => row.id === currentSessionId);
+  $('checkpoint-empty').hidden = Boolean(session?.server);
+  $('checkpoint-content').hidden = !session?.server;
+  if (!session?.server) {
+    $('checkpoint-empty').textContent = session ? '仅本标签页的旧会话没有服务端检查点。' : '请选择一个服务端会话以查看检查点。';
+    return;
+  }
+  const id = session.id;
+  const form = $('checkpoint-form');
+  const input = $('checkpoint-description');
+  const create = form.querySelector('button');
+  const list = $('checkpoint-list');
+  const previewPanel = $('rollback-preview');
+  const resultPanel = $('rollback-result');
+  const review = $('rollback-review');
+  const params = new URLSearchParams(location.search);
+  let selection = 0;
+  let selectedId = params.get('checkpoint');
+  let preview = null;
+  let busy = false;
+  const points = (await service.listCheckpoints(id)).filter(isRecoveryCheckpoint);
+  const message = (text, type = 'notice') => el('p', { class: type, role: type.includes('error') ? 'alert' : 'status' }, text);
+  $('checkpoint-session').textContent = session.title;
+  $('checkpoint-detail-link').href = detailUrl(id);
+  $('checkpoint-chat-link').href = sessionUrl(id);
+  const controls = () => {
+    review.disabled = busy || !preview?.can_execute;
+    create.disabled = busy;
+    for (const button of list.querySelectorAll('button')) {
+      button.disabled = busy;
+      button.setAttribute('aria-pressed', String(button.dataset.checkpointId === selectedId));
+    }
+  };
+  const renderPoints = () => {
+    $('checkpoint-count').textContent = `${points.length} 个`;
+    list.replaceChildren(...[...points].reverse().sort((a, b) => Number(b.created_at) - Number(a.created_at))
+      .map((point) => el('article', { class: 'item stack' },
+        el('div', { class: 'row-head' }, el('h3', {}, point.description || pointKind(point)),
+          el('span', { class: 'badge' }, pointKind(point))),
+        el('p', { class: 'meta' }, `${stamp(point.created_at)} · 消息序号 ${point.seq}`),
+        point.target && el('p', {}, `写入目标：${point.target}`),
+        el('button', { type: 'button', 'data-checkpoint-id': point.id, 'data-checkpoint-kind': point.kind,
+          'aria-label': `预览回滚：${point.description || pointKind(point)}，消息序号 ${point.seq}`,
+          onclick: () => void selectPoint(point.id, { focus: true }) }, '预览回滚'))));
+    if (!points.length) list.append(message('这个会话还没有检查点。可以手动创建；可逆写入前也会自动创建。', 'empty'));
+    controls();
+  };
+  function renderResult(result) {
+    const title = result.ok ? (result.counts.reverted ? '回滚成功' : '回滚完成：没有文件需要恢复')
+      : result.counts.reverted ? '回滚部分失败：已完成的补偿不会撤销' : '回滚失败';
+    resultPanel.replaceChildren(el('h3', {}, title), el('p', {}, recoveryCounts(result.counts)),
+      compensationItems(result.results ?? []), el('div', { class: 'actions' },
+        el('a', { href: rollbackAuditUrl(id, result.rollback_id) }, '查看本次回滚审计'),
+        el('a', { href: operationLink({ id: result.rollback_id, session_id: id }) }, '定位操作历史')));
+    resultPanel.hidden = false;
+    announced(title);
+  }
+  async function selectPoint(pointId, { focus = false, keepResult = false, writeUrl = true } = {}) {
+    const token = ++selection;
+    selectedId = pointId;
+    preview = null;
+    controls();
+    if (!keepResult) resultPanel.hidden = true;
+    if (writeUrl) history.replaceState(null, '', checkpointUrl(id, pointId));
+    if (focus) $('restore-title').focus();
+    previewPanel.replaceChildren(message('正在读取补偿计划…'));
+    try {
+      const data = await service.previewRollback(id, pointId);
+      if (token !== selection) return;
+      preview = data;
+      const point = data.checkpoint;
+      previewPanel.replaceChildren(el('p', {}, `目标：${point.description || pointKind(point)} · 消息序号 ${point.seq}`),
+        el('p', { class: 'meta' }, `检查点 ID：${point.id}`),
+        el('p', {}, recoveryCounts(data.counts)), compensationItems(data.items),
+        ...(data.can_execute ? [] : [message('没有可执行的补偿项。')]));
+      announced(`回滚预览：${recoveryCounts(data.counts)}`);
+    } catch (error) {
+      if (token === selection) previewPanel.replaceChildren(message(`无法预览回滚：${error.message}`, 'notice error'));
+    } finally {
+      if (token === selection) controls();
+    }
+  }
+  form.onsubmit = async (event) => {
+    event.preventDefault();
+    if (busy) return;
+    busy = true;
+    controls();
+    report();
+    try {
+      const point = await service.createCheckpoint(id, input.value.trim() || null);
+      points.push(point);
+      input.value = '';
+      renderPoints();
+      await selectPoint(point.id, { focus: true });
+    } catch (error) { report(`无法创建检查点：${error.message}`); }
+    finally { busy = false; controls(); }
+  };
+  const dialog = $('dialog');
+  const close = $('dialog-close');
+  const dialogError = $('dialog-error');
+  close.onclick = () => dialog.close();
+  dialog.oncancel = (event) => { if (busy) event.preventDefault(); };
+  dialog.onclose = () => {
+    if (!review.disabled) review.focus();
+    else if (!busy && !preview && selectedId) void selectPoint(selectedId, { focus: true });
+  };
+  review.onclick = () => {
+    if (!preview?.can_execute || busy) return;
+    const plan = preview;
+    const point = plan.checkpoint;
+    $('dialog-title').textContent = '确认回滚';
+    $('dialog-description').textContent = '将重新检查工作区并按逆序补偿可逆写入。聊天记录保留，冲突项不会覆盖。';
+    $('dialog-body').replaceChildren(el('p', {}, `${point.description || pointKind(point)} · 消息序号 ${point.seq}`),
+      el('p', {}, recoveryCounts(plan.counts)), compensationItems(plan.items));
+    dialogError.hidden = true;
+    const cancel = el('button', { type: 'button', onclick: () => dialog.close() }, '取消');
+    const confirm = el('button', { type: 'button', class: 'primary', onclick: async () => {
+      if (busy || !preview) return;
+      busy = true;
+      close.disabled = cancel.disabled = confirm.disabled = true;
+      controls();
+      try {
+        const result = await service.executeRollback(id, point.id);
+        dialog.close();
+        history.replaceState(null, '', checkpointUrl(id, point.id, result.rollback_id));
+        renderResult(result);
+        resultPanel.focus();
+        await selectPoint(point.id, { keepResult: true, writeUrl: false });
+      } catch (error) {
+        dialogError.textContent = `未能确认回滚结果：${error.message} 请关闭弹窗后重新预览，或检查操作历史和审计。`;
+        dialogError.hidden = false;
+        preview = null;
+      } finally {
+        busy = close.disabled = cancel.disabled = false;
+        if (dialog.open) cancel.focus();
+        controls();
+      }
+    } }, '确认执行回滚');
+    $('dialog-actions').replaceChildren(cancel, confirm);
+    dialog.showModal();
+    cancel.focus();
+  };
+  renderPoints();
+  if (selectedId && points.some((point) => point.id === selectedId)) {
+    await selectPoint(selectedId, { writeUrl: false });
+    if (params.has('rollback')) {
+      try {
+        const audits = await service.listAudits({ session_id: id, limit: 1000 });
+        const result = projectRecoveryOperations(session, [], audits)
+          .find((row) => row.id === params.get('rollback') && row.checkpoint_id === selectedId)?.recovery;
+        if (!result) throw new Error('找不到该次回滚的审计记录。');
+        renderResult(result);
+        setTimeout(() => resultPanel.focus(), 0);
+      } catch (error) { report(`无法加载回滚结果：${error.message}`); }
+    }
+  } else if (selectedId) {
+    previewPanel.replaceChildren(message('所选会话中找不到链接指向的检查点。', 'notice error'));
+  }
+}
+
 async function initAudit() {
   heading.textContent = '审计日志';
-  intro.textContent = '来自当前 Web 进程的真实审批审计；最新记录在前。';
+  intro.textContent = '来自服务端的审批与回滚审计；最新记录在前。';
+  const params = new URLSearchParams(location.search);
+  const rollback = params.get('rollback');
+  const sessionId = params.get('session');
   const search = $('audit-search');
   const scopeFilter = $('audit-scope');
   const actionFilter = $('audit-action');
@@ -1530,13 +1752,20 @@ async function initAudit() {
       if (scopeFilter.value === 'current' && row.session_id !== currentSessionId) return false;
       if (actionFilter.value && row.action !== actionFilter.value) return false;
       const detail = detailOf(row.detail);
-      return !term || `${row.actor} ${row.action} ${row.session_id ?? ''} ${detail.tool_name ?? ''} ${detail.decision ?? ''}`
-        .toLowerCase().includes(term);
+      return !term || [row.actor, row.action, row.session_id, detail.tool_name, detail.decision,
+        detail.rollback_id, detail.checkpoint_id].join(' ').toLowerCase().includes(term);
     }).slice().reverse().map((row) => {
       const detail = detailOf(row.detail);
+      const recovery = row.action === 'rollback_performed' && detail.rollback_id;
+      const status = recovery ? (detail.ok ? 'completed' : detail.counts?.reverted ? 'partial' : 'failed') : detail.decision;
       return [stamp(row.created_at), row.actor, auditLabels[row.action] ?? row.action,
-        el('span', {}, row.session_id ?? '无关联会话', el('div', { class: 'meta' }, detail.approval_id ?? '')),
-        el('span', { class: `badge ${detail.decision ?? ''}` }, approvalLabels[detail.decision] ?? detail.decision ?? '—')];
+        el('span', {}, row.session_id ?? '无关联会话', el('div', { class: 'meta' }, detail.approval_id ?? ''),
+          recovery && el('div', { class: 'stack' },
+            el('p', { class: 'meta' }, `回滚 ID：${detail.rollback_id}`),
+            el('a', { href: checkpointUrl(row.session_id, detail.checkpoint_id, detail.rollback_id) }, '查看回滚结果'))),
+        el('span', {}, el('span', { class: `badge ${status ?? ''}` },
+          recovery ? operationStatusLabels[status] : approvalLabels[status] ?? status ?? '—'),
+          recovery && el('p', { class: 'meta' }, recoveryCounts(detail.counts)))];
     });
     table('audit-list', rows, '没有符合筛选条件的审计记录。');
     announced(`共 ${rows.length} 条审计记录。`);
@@ -1544,9 +1773,16 @@ async function initAudit() {
   search.oninput = render;
   scopeFilter.onchange = render;
   actionFilter.onchange = render;
-  audits = await service.listAudits({ limit: 500 });
   actionFilter.replaceChildren(el('option', { value: '' }, '全部动作'),
-    el('option', { value: 'approval_decided' }, '审批决定'));
+    ...Object.entries(auditLabels).map(([value, label]) => el('option', { value }, label)));
+  audits = await service.listAudits(rollback && sessionId ? { session_id: sessionId, limit: 1000 } : { limit: 500 });
+  if (rollback) {
+    // Resolve an exact id before setting the searchable deep-link filter.
+    const exact = audits.find((row) => row.action === 'rollback_performed' && detailOf(row.detail).rollback_id === rollback);
+    actionFilter.value = 'rollback_performed';
+    search.value = rollback;
+    if (!exact) report('未找到链接指向的回滚审计记录。');
+  }
   render();
 }
 
@@ -1798,14 +2034,12 @@ async function start() {
     // server-side approval), so a stale id must not fail the whole page.
     if (route === 'tasks' || route === 'approvals') currentSessionId = requested ?? undefined;
     else {
-      currentSessionId = location.hash === '#new-session' || (route === 'settings' && requested === NO_SESSION)
+      currentSessionId = location.hash === '#new-session' || (['settings', 'checkpoints'].includes(route) && requested === NO_SESSION)
         ? undefined
         : (route === 'sessions' ? requestedSession() : currentSession())?.id;
     }
-    if (route === 'context' || route === 'checkpoints') {
-      // Both pages only described capabilities the Web service does not expose.
-      // Their navigation entries are gone, so an old bookmark lands on the kept
-      // session detail instead of a permanently disabled card.
+    if (route === 'context') {
+      // Context is not exposed in Web; preserve old bookmarks as detail links.
       const target = new URL('sessions.html', location.href);
       target.searchParams.set('mode', 'web');
       if (currentSessionId) target.searchParams.set('session', currentSessionId);
@@ -1822,6 +2056,7 @@ async function start() {
     if (provider) mode.textContent = provider === 'offline' ? 'Web 模式 · 离线' : 'Web 模式 · 已配置 Provider';
     if (route === 'chat') await initChat(runtimeInfo);
     else if (route === 'sessions') await initSessionPage();
+    else if (route === 'checkpoints') await initCheckpoints();
     else if (route === 'tasks') await initTasks();
     else if (route === 'approvals') await initApprovals();
     else if (route === 'audit') await initAudit();

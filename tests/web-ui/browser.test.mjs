@@ -121,7 +121,7 @@ async function evaluateIn(run, expression) {
 }
 
 async function offlineServer(t, { profiles = [], database = null, workspace = null,
-  port: reservedPort = null } = {}) {
+  port: reservedPort = null, script = null } = {}) {
   ensureProjectEnvironment();
   let port = reservedPort;
   if (port == null) {
@@ -156,7 +156,8 @@ async function offlineServer(t, { profiles = [], database = null, workspace = nu
   await writeFile(providerEnvFile, `${envLines.join('\n')}\n`, 'utf8');
   const { command, args: commandArgs } = pythonLauncher();
   const log = await open(logPath, 'w');
-  const server = spawn(command, [...commandArgs, 'app.web', '--workspace', workspacePath,
+  const entry = script ? ['-c', script] : [...commandArgs, 'app.web'];
+  const server = spawn(command, [...entry, '--workspace', workspacePath,
     '--offline', '--port', String(port), '--provider-env-file', providerEnvFile,
     '--database', databasePath],
   { cwd: repo, stdio: ['ignore', log.fd, log.fd] });
@@ -1228,6 +1229,157 @@ test('browser: real subagent delegation streams, shows the summary and re-querie
   assert.match(await text('#subagent-results'), /Offline subagent review complete\./);
   assert.match(await text('#subagent-detail'), /授权工具/);
   assert.deepEqual(exceptions, []);
+});
+
+test('browser: SQLite checkpoint rollback preserves chat and links to persisted results', { timeout: 240_000 }, async (t) => {
+  // Only the model is scripted; file writes, compensation, HTTP and SQLite are real.
+  const script = `
+import argparse, json, uvicorn
+from pathlib import Path
+from app.common.model.runtime import ModelResponse, ToolCall
+from app.core.provider import FakeProvider
+from app.web.api import create_app
+p = argparse.ArgumentParser()
+for flag in ('workspace', 'port', 'provider-env-file', 'database'):
+    p.add_argument('--' + flag)
+p.add_argument('--offline', action='store_true')
+a = p.parse_args()
+writes = iter([[], [('note.txt', 'first')], [('note.txt', 'second')],
+               [('left.txt', 'new left'), ('right.txt', 'new right')]])
+def provider():
+    calls = [ToolCall(str(i), 'write_file', json.dumps({'file_path': path, 'content': content}))
+             for i, (path, content) in enumerate(next(writes))]
+    responses = [ModelResponse(tool_calls=calls, finish_reason='tool_calls', tokens=1)] if calls else []
+    return FakeProvider(responses + [ModelResponse(content='checkpoint test answer', tokens=1)])
+uvicorn.run(create_app(a.workspace, offline=True, fake_provider_factory=provider,
+                       database_path=a.database, provider_env_file=Path(a.provider_env_file)),
+            host='127.0.0.1', port=int(a.port), access_log=False)
+`;
+  const first = await offlineServer(t, { script });
+  const { tab, exceptions } = await browser(t, browserExecutable());
+  const run = await tab();
+  const evaluate = (expr) => evaluateIn(run, expr);
+  const text = (selector) => evaluate(`document.querySelector(${JSON.stringify(selector)}).textContent`);
+  const ready = (page) => until(() => evaluate(`Boolean(document.querySelector('#page[data-page="${page}"]:not([hidden])[aria-busy="false"]'))`), page);
+  const look = async (path, page, origin = first.origin) => {
+    await run('Page.navigate', { url: new URL(path, origin).href });
+    await ready(page);
+  };
+  const click = (selector) => evaluate(`document.querySelector(${JSON.stringify(selector)}).click()`);
+  const href = (selector) => evaluate(`document.querySelector(${JSON.stringify(selector)}).getAttribute('href')`);
+  const key = async (name, vk) => {
+    await run('Input.dispatchKeyEvent', { type: 'keyDown', key: name, code: name, windowsVirtualKeyCode: vk,
+      ...(name === 'Enter' ? { text: '\r' } : {}) });
+    await run('Input.dispatchKeyEvent', { type: 'keyUp', key: name, code: name, windowsVirtualKeyCode: vk });
+  };
+  const id = 'browser-rollback-session';
+  const checkpoints = `/html/checkpoints.html?session=${id}`;
+  const start = async (prompt, tools) => {
+    const response = await fetch(`${first.origin}/api/runs`, { method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ session_id: id, prompt, tools, permission: 'workspace_write' }) });
+    const body = await response.json();
+    assert.ok(response.ok && body.result?.success, JSON.stringify(body));
+  };
+  const points = '#checkpoint-list button[data-checkpoint-id]';
+  const current = () => evaluate(`document.querySelector('${points}[aria-pressed="true"]').dataset.checkpointId`);
+  const create = async (description) => {
+    await until(() => evaluate('!document.querySelector("#checkpoint-form button").disabled'), 'checkpoint creation available');
+    await evaluate(`document.querySelector('#checkpoint-description').value = ${JSON.stringify(description)};
+      document.querySelector('#checkpoint-form').requestSubmit()`);
+    await until(() => text('#rollback-preview').then((value) => value.includes(description)), 'created checkpoint preview');
+    return current();
+  };
+  const status = (name, panel = '#rollback-preview') => evaluate(`document.querySelectorAll('${panel} [data-compensation-status="${name}"]').length`);
+  const canReview = () => until(() => evaluate('!document.querySelector("#rollback-review").disabled'), 'ready to review')
+    .catch(async (error) => { throw new Error(`${error.message}: ${await text('#rollback-preview')}`); });
+  const path = (name) => join(first.workspace, name);
+
+  await look('/html/checkpoints.html', 'checkpoints');
+  assert.match(await text('#checkpoint-empty'), /请选择/);
+  await start('prepare rollback history', ['read_file']);
+  await look(`/html/sessions.html?session=${id}`, 'sessions');
+  assert.equal(await href('#session-checkpoint-link'), await href('.task-nav a[href*="checkpoints.html"]'));
+  await click('#session-checkpoint-link');
+  await ready('checkpoints');
+  assert.match(await text('#checkpoint-list'), /还没有检查点/);
+  assert.equal(await evaluate('document.querySelector("#rollback-review").disabled'), true);
+  await create('写入之前');
+  await start('first write in same session', ['write_file']);
+  await start('second write in same session', ['write_file']);
+  assert.equal(await readFile(path('note.txt'), 'utf8'), 'second');
+  await look(checkpoints, 'checkpoints');
+  assert.match(await text('#checkpoint-list'), /自动检查点/);
+  assert.match(await text('#checkpoint-list'), /手动检查点/);
+  const latestWrite = `${points}[data-checkpoint-kind="write"]`;
+  const secondWrite = await evaluate(`document.querySelector('${latestWrite}').dataset.checkpointId`);
+  await run('Emulation.setDeviceMetricsOverride', { width: 320, height: 720, deviceScaleFactor: 1, mobile: false });
+  await evaluate(`document.querySelector('${latestWrite}').focus()`);
+  await key('Enter', 13);
+  await canReview();
+  assert.equal(await current(), secondWrite);
+  assert.equal(await status('ready'), 1);
+  assert.match(await text('#rollback-preview'), /note[.]txt/);
+  assert.equal(await evaluate('document.activeElement.id'), 'restore-title');
+  await key('Tab', 9);
+  assert.equal(await evaluate('document.activeElement.id'), 'rollback-review');
+  await key('Enter', 13);
+  assert.equal(await evaluate('document.activeElement.textContent'), '取消');
+  assert.equal(await evaluate(`document.documentElement.scrollWidth <= innerWidth &&
+    document.querySelector('dialog').getBoundingClientRect().right <= innerWidth`), true);
+  await key('Escape', 27);
+  await until(() => evaluate('!document.querySelector("dialog").open && document.activeElement.id === "rollback-review"'), 'cancel restores focus');
+  assert.equal(await readFile(path('note.txt'), 'utf8'), 'second');
+  await key('Enter', 13);
+  await key('Tab', 9);
+  await key('Enter', 13);
+  await until(() => status('reverted', '#rollback-result'), 'confirmed rollback');
+  assert.match(await text('#rollback-result'), /回滚成功/);
+  assert.equal(await readFile(path('note.txt'), 'utf8'), 'first');
+  const successHref = await evaluate('location.pathname + location.search');
+
+  const beforePartial = await create('两项补偿之前');
+  await start('two independent writes', ['write_file']);
+  await writeFile(path('left.txt'), 'external edit');
+  await look(checkpoints, 'checkpoints');
+  await click(`${points}[data-checkpoint-id="${beforePartial}"]`);
+  await canReview();
+  assert.equal(await status('conflict'), 1);
+  assert.equal(await status('ready'), 1);
+  await click('#rollback-review');
+  await click('#dialog-actions .primary');
+  await until(() => status('conflict', '#rollback-result'), 'partial rollback result');
+  assert.match(await text('#rollback-result'), /回滚部分失败/);
+  assert.equal(await status('reverted', '#rollback-result'), 1);
+  assert.equal(await readFile(path('left.txt'), 'utf8'), 'external edit');
+  await assert.rejects(readFile(path('right.txt')), { code: 'ENOENT' });
+  const partialHref = await evaluate('location.pathname + location.search');
+  const rollback = new URL(partialHref, first.origin).searchParams.get('rollback');
+  const operationHref = await href('#rollback-result a[href*="tasks.html"]');
+  const auditHref = await href('#rollback-result a[href*="audit.html"]');
+
+  await first.stop();
+  const next = await offlineServer(t, { database: first.database, workspace: first.workspace, port: first.port });
+  await look(successHref, 'checkpoints', next.origin);
+  assert.match(await text('#rollback-result'), /回滚成功/);
+  assert.equal(await current(), secondWrite);
+  await look(auditHref, 'audit', next.origin);
+  assert.match(await text('#audit-list'), new RegExp(rollback));
+  assert.equal(await href('#audit-list a'), partialHref);
+  await look(operationHref, 'tasks', next.origin);
+  const row = `#operation-list [data-operation-id="${rollback}"]`;
+  await until(() => evaluate(`document.activeElement.dataset.operationId === '${rollback}'`), 'focused rollback operation');
+  assert.match(await text(row), /部分失败/);
+  assert.equal(await href(`${row} a[href*="audit.html"]`), auditHref);
+  assert.equal(await href(`${row} a[href*="checkpoints.html"]`), partialHref);
+  await look(`/html/tasks.html?session=${id}&operation=${beforePartial}#operation`, 'tasks', next.origin);
+  assert.match(await href(`#operation-list [data-operation-id="${beforePartial}"] a[href*="checkpoints.html"]`), new RegExp(beforePartial));
+  await look(`/html/index.html?session=${id}`, 'chat', next.origin);
+  assert.match(await text('#chat-stream'), /first write in same session/);
+  assert.match(await text('#chat-stream'), /second write in same session/);
+  assert.ok(await href(`#operation-history [data-operation-id="${rollback}"]`));
+  assert.deepEqual(exceptions, []);
+  await next.stop();
 });
 
 test('browser: an explicit shared database survives a restart while a new run stays isolated', {
