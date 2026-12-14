@@ -134,8 +134,48 @@ def _json(text: str | None) -> Any:
 # ``[REDACTED]`` body and the original body length.  The live engine keeps the
 # raw arguments for execution; the approval boundary stores the very same
 # projection, so its structured match against the persisted call stays exact.
+#
+# The projection is wrapped in an envelope carrying a backend-written version
+# marker.  That marker -- not the shape or the body markers of the call -- is
+# what tells a later process that the row was redacted at the write boundary.
+# Raw model arguments that merely imitate the projection are still unverified
+# data and are redacted again on every write.
 _SENSITIVE_TOOL_NAMES = frozenset({"write_file"})
 _REDACTED_BODY = "[REDACTED]"
+_PUBLIC_ARGUMENTS_FIELD = "__web_public_arguments__"
+_PUBLIC_ARGUMENTS_VERSION = 1
+
+
+def _sensitive_projection(parsed: dict[str, Any],
+                          private_values: Sequence[str] = ()) -> dict[str, Any]:
+    """Build the conservative public projection of one write call."""
+
+    path = parsed.get("file_path")
+    body = parsed.get("content")
+    return {
+        "file_path": public_text(path, private_values) if isinstance(path, str) else "",
+        "content": _REDACTED_BODY,
+        # A model-supplied length describes the unverified body, so it is never
+        # trusted: the value is recomputed from the body this call actually has.
+        "content_characters": len(body) if isinstance(body, str) else 0,
+    }
+
+
+def _public_projection_value(parsed: Any) -> dict[str, Any] | None:
+    """Return the backend-written projection, or ``None`` for an untrusted row."""
+
+    if (isinstance(parsed, dict)
+            and set(parsed) == {_PUBLIC_ARGUMENTS_FIELD, "value"}
+            and parsed.get(_PUBLIC_ARGUMENTS_FIELD) == _PUBLIC_ARGUMENTS_VERSION
+            and isinstance(parsed.get("value"), dict)):
+        return parsed["value"]
+    return None
+
+
+def stored_public_arguments(arguments: str | None) -> dict[str, Any] | None:
+    """Recognise a durable row already written as a backend public projection."""
+
+    return _public_projection_value(_json(arguments))
 
 
 def _redacted_arguments(arguments: str | None, private_values: Sequence[str] = ()) -> str:
@@ -152,42 +192,48 @@ def public_tool_arguments(tool_name: str | None, arguments: str | None,
                           *, trust_raw: bool = False) -> Any:
     """Project one call's arguments for the public read model.
 
-    A write row written by this process carries an independent, already
-    redacted projection, so the read model is identical before and after a
-    restart.  A legacy row still holds the raw body: only a process-local
-    queue that genuinely owns the value may project it with ``trust_raw``;
-    durable history hides the path rather than expose a value it can no
-    longer verify.
+    A write row written by this process carries an independent, versioned
+    projection, so the read model is identical before and after a restart.  A
+    legacy row still holds the raw body: only a process-local queue that
+    genuinely owns the value may project it with ``trust_raw``; durable history
+    hides the path rather than expose a value it can no longer verify.
     """
 
     parsed = _json(arguments)
     if isinstance(parsed, dict) and tool_name in _SENSITIVE_TOOL_NAMES:
-        path = str(parsed.get("file_path", ""))
+        if trust_raw:
+            # A live process-local queue still owns the raw model arguments; an
+            # envelope-looking object in them is unverified input, not a marker.
+            return _sensitive_projection(parsed, private_values)
+        trusted = _public_projection_value(parsed)
+        if trusted is not None:
+            return trusted
+        # No trusted marker: the stored path may embed a value this process can
+        # no longer recognise, so keep the conservative projection and length.
         body = parsed.get("content")
-        characters = parsed.get("content_characters")
-        safe = (body == _REDACTED_BODY and isinstance(characters, int)
-                and not isinstance(characters, bool))
-        if safe:
-            return {"file_path": path, "content": _REDACTED_BODY,
-                    "content_characters": characters}
-        return {
-            "file_path": (public_text(path, private_values) if trust_raw
-                          else _REDACTED_BODY),
-            "content": _REDACTED_BODY,
-            "content_characters": len(body) if isinstance(body, str) else 0,
-        }
+        return {"file_path": _REDACTED_BODY, "content": _REDACTED_BODY,
+                "content_characters": len(body) if isinstance(body, str) else 0}
     return public_data(parsed, private_values)
 
 
 def safe_tool_arguments(tool_name: str | None, arguments: str | None,
                         private_values: Sequence[str] = ()) -> str:
-    """Return the durable public projection stored in ``tool_calls.arguments``."""
+    """Return the durable public projection stored in ``tool_calls.arguments``.
 
-    projected = public_tool_arguments(tool_name, arguments, private_values,
-                                      trust_raw=True)
-    if projected is None and arguments:
+    The input is always treated as unverified model data: fields that imitate
+    the public projection are ignored, the path is redacted again and the body
+    length is recomputed from the body the call actually carries.
+    """
+
+    parsed = _json(arguments)
+    if isinstance(parsed, dict) and tool_name in _SENSITIVE_TOOL_NAMES:
+        return json.dumps({
+            _PUBLIC_ARGUMENTS_FIELD: _PUBLIC_ARGUMENTS_VERSION,
+            "value": _sensitive_projection(parsed, private_values),
+        }, ensure_ascii=False)
+    if parsed is None and arguments:
         return public_text(str(arguments), private_values)
-    return json.dumps(projected, ensure_ascii=False)
+    return json.dumps(public_data(parsed, private_values), ensure_ascii=False)
 
 
 def _public_response(response: ModelResponse,
@@ -744,17 +790,21 @@ class PersistentTurnRecorder:
 
     def record_response(self, response: ModelResponse, model_call_id: str) -> None:
         self.last_finish_reason = response.finish_reason
-        stored = _public_response(response, self.private_values)
-        if stored.tool_calls:
-            namespaced = replace(stored, tool_calls=[
+        # Project exactly once, at the durable write boundary.  Projecting here
+        # and again in ``record_assistant_turn`` would feed the already-public
+        # envelope back through the unverified-model path.
+        if response.tool_calls:
+            namespaced = replace(response, tool_calls=[
                 replace(call, id=f"{self.run_id}:{call.id}")
-                for call in stored.tool_calls
+                for call in response.tool_calls
             ])
-            self.state.record_assistant_turn(self.session_id, namespaced,
-                                             model_call_id=model_call_id)
+            self.state.record_assistant_turn(
+                self.session_id, namespaced, model_call_id=model_call_id,
+                private_values=self.private_values)
             return
-        self.state.append_message(self.session_id, "assistant", stored.content or "")
-        self.state.finish_model(model_call_id, stored)
+        self.state.append_message(self.session_id, "assistant", response.content or "",
+                                  private_values=self.private_values)
+        self.state.finish_model(model_call_id, response)
 
     def begin_call(self, call_id: str) -> None:
         self.state.dispatch_call(self.session_id, self.run_id, call_id)
@@ -998,4 +1048,5 @@ __all__ = [
     "public_turn",
     "public_usage",
     "safe_tool_arguments",
+    "stored_public_arguments",
 ]

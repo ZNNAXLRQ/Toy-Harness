@@ -42,6 +42,7 @@ from app.web.history import (
     public_tool_call,
     public_turn,
     public_usage,
+    stored_public_arguments,
 )
 from app.web.redaction import WEB_PROMPT, public_data, public_text as _public_text
 from app.web.subagents import DELEGATE_SCHEMA, DELEGATE_TOOL, SubagentService, public_subagent
@@ -611,10 +612,12 @@ def public_approval(approval, private_values=()):
         parsed = None
     persistent = bool(getattr(approval, "persisted", False))
     sensitive = approval.tool_name == "write_file"
-    stored_safe = (sensitive and isinstance(parsed, dict)
-                   and parsed.get("content") == "[REDACTED]"
-                   and isinstance(parsed.get("content_characters"), int)
-                   and not isinstance(parsed.get("content_characters"), bool))
+    # Only the backend-written envelope identifies an already redacted row; the
+    # body marker and length alone can be supplied by the model itself.  A
+    # process-local queue never carries that marker, even if the raw arguments
+    # imitate one.
+    stored_safe = (sensitive and isinstance(parsed, dict) and persistent
+                   and stored_public_arguments(raw) is not None)
     if sensitive and isinstance(parsed, dict):
         arguments = public_tool_arguments(approval.tool_name, raw, private_values,
                                           trust_raw=not persistent)
