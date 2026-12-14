@@ -21,6 +21,15 @@ from app.core.loop import (
 )
 from app.core.provider import FakeProvider, OpenAIProvider, normalize_base_url
 from app.core.subagent import DELEGATABLE_TOOLS, WorkspaceClaims
+from app.state.agents.default_agents_md_loader import DefaultAgentsMdLoader
+from app.state.agents.project_context import (
+    build_project_prefix,
+    build_skill_messages,
+    prefix_digest,
+)
+from app.state.cache.project_context import ProjectContextCache
+from app.state.context.factory import create_context_manager
+from app.state.context.history import wire_messages
 from app.state.persistence.workspaces import WorkspaceError
 from app.tools.registry import create_builtin_registry, validate_arguments
 from app.tools.workspace import Workspace
@@ -1142,7 +1151,8 @@ class Runtime:
 
     def start_run(self, prompt, selected_tools=None, *, session_id=None, on_event=None,
                   permission=DEFAULT_PERMISSION, profile_id=None, attachments=None,
-                  workspace_id=None):
+                  workspace_id=None, context_budget=None, agents_loader=None,
+                  context_cache=None):
         if permission not in PERMISSIONS:
             raise ToolSelectionError("Invalid Web permission")
         profile = self.profile_for(profile_id)
@@ -1202,11 +1212,63 @@ class Runtime:
             session_values = self._remember_private_values(session_id, private_values)
             tools = self.tools_for(selected_tools, permission, workspace=directory)
             tools.private_values = session_values
-            started = self.state.start_turn(session_id, compose_prompt(prompt, snapshot),
+            # One immutable project snapshot per session.  The persisted cache
+            # is what keeps the prefix byte-stable after a process restart even
+            # if AGENTS.md changed in the meantime.  It is only reference text:
+            # the tool set and approval policy were already fixed above.
+            loader = agents_loader or DefaultAgentsMdLoader()
+            cache = context_cache
+            if cache is None:
+                try:
+                    cache = ProjectContextCache(self.state.path)
+                except Exception:
+                    cache = None
+            try:
+                if cache is not None:
+                    project_document, _ = cache.load_or_lock(
+                        session_id, directory, loader)
+                else:
+                    project_document = loader.load(Path(directory))
+            except Exception:
+                project_document = loader.load(Path(directory))
+            prefix = build_project_prefix(WEB_PROMPT, project_document)
+            prefix_hash = prefix_digest(prefix, tools.schemas)
+            if cache is not None:
+                try:
+                    cache.record_prefix(session_id, prefix_hash)
+                except Exception:  # noqa: BLE001 - the locked snapshot still runs
+                    pass
+            try:
+                self.state.update_session(
+                    session_id, agents_md_version=project_document.version,
+                    prefix_hash=prefix_hash)
+            except (StateError, ConflictError, NotFoundError):
+                pass
+            composed_prompt = compose_prompt(prompt, snapshot)
+            started = self.state.start_turn(session_id, composed_prompt,
                                             session_values)
             run_id = started.turn_id
             session_values = self._remember_private_values(
                 session_id, session_values, run_id=run_id)
+            # Every user turn rebuilds the transcript from SQLite, including
+            # complete assistant tool-call / tool-result pairs.  The engine
+            # keeps this as its base and only trims the request view by budget.
+            history_rows, after_seq = [], 0
+            while True:
+                page = self.state.messages(session_id, after_seq=after_seq, limit=1000)
+                history_rows.extend(page)
+                if len(page) < 1000 or not page:
+                    break
+                next_seq = page[-1].seq
+                if next_seq <= after_seq:
+                    break
+                after_seq = next_seq
+            history_messages, _ = wire_messages(
+                history_rows, self.state.list_tool_calls(session_id))
+            skill_messages = build_skill_messages(prompt, project_document)
+            context = create_context_manager(budget=context_budget)
+            summary_sink = lambda text: self.state.append_message(
+                session_id, "summary", text, session_values)
             recorder = self.state.turn_recorder(
                 session_id, run_id, self._provider_name(provider),
                 self._resolved_model(provider, profile), session_values)
@@ -1220,6 +1282,13 @@ class Runtime:
                 on_event=on_event,
                 subagents=self.subagents,
                 recorder=recorder,
+                context=context,
+                context_prefix=prefix,
+                history_messages=history_messages,
+                extra_messages=skill_messages,
+                token_budget=context.budget,
+                summary_sink=summary_sink,
+                prefix_hash=prefix_hash,
             )
             now = int(time.time() * 1000)
             run = WebRun(run_id, session_id, prompt, tools, engine, provider, client,
@@ -1250,7 +1319,7 @@ class Runtime:
             self._discard_client(client)
             raise
         try:
-            outcome = engine.start(compose_prompt(prompt, snapshot))
+            outcome = engine.start(composed_prompt)
         except Exception:
             with run.lock:
                 run.status = "failed"

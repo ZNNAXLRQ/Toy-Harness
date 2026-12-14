@@ -23,12 +23,15 @@ suspend path cannot silently bypass the approval gate.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from threading import RLock
 from typing import Any, Callable
 
+from app.common.api.context_manager import ContextBudgetExceeded, HistoryInfo
 from app.common.model.runtime import ModelResponse, ToolResult
 from app.common.security import redact, redact_value
 from app.core.loop.approval_store import (
@@ -83,6 +86,13 @@ class WebTurnEngine:
         max_iterations: int = 15,
         subagents=None,
         recorder=None,
+        context=None,
+        context_prefix=None,
+        history_messages=None,
+        extra_messages=None,
+        token_budget: int | None = None,
+        summary_sink: Callable[[str], None] | None = None,
+        prefix_hash: str | None = None,
     ) -> None:
         if not isinstance(max_iterations, int) or isinstance(max_iterations, bool) or max_iterations < 1:
             raise ValueError("max_iterations must be a positive integer")
@@ -96,6 +106,22 @@ class WebTurnEngine:
         self.max_iterations = max_iterations
         self.subagents = subagents
         self.recorder = recorder
+        # The stable prefix never changes inside one run.  Project instructions
+        # and the skill catalog live here; selectable skill bodies stay in
+        # user-role messages so they cannot masquerade as system instructions.
+        self.context = context
+        self.context_prefix = list(context_prefix) if context_prefix else [
+            {"role": "system", "content": system_prompt}
+        ]
+        self.prefix = self.context_prefix
+        self.prefix_hash = prefix_hash
+        self.token_budget = token_budget
+        self.summary_sink = summary_sink
+        self.history_messages = list(history_messages or ())
+        self.extra_messages = list(extra_messages or ())
+        self.last_prepared = None
+        self._persisted_summaries: set[str] = set()
+        self._current_user_index: int | None = None
         self.messages: list[dict] = []
         self.trace: list[dict] = []
         self.tokens = 0
@@ -117,10 +143,18 @@ class WebTurnEngine:
     def start(self, prompt: str) -> TurnOutcome:
         if self.status != "idle":
             raise TurnConflict("turn is not idle")
-        self.messages = [
-            {"role": "system", "content": self.system_prompt},
-            {"role": "user", "content": prompt},
-        ]
+        history = [dict(message) for message in self.history_messages]
+        if not history or history[-1].get("role") != "user":
+            # Standalone use or a history that does not yet include the persisted
+            # current prompt.  ``start_turn`` normally wrote it before the engine
+            # was built, so this branch must not duplicate the same user message.
+            history.append({"role": "user", "content": prompt})
+        self._current_user_index = len(history) - 1
+        if self.extra_messages:
+            # Explicit project-skill bodies follow the current user prompt as
+            # reference data, never as a system/prefix instruction.
+            history.extend(dict(message) for message in self.extra_messages)
+        self.messages = history
         self.status = RUNNING
         self.emit("user_query", content=prompt)
         return self._drive()
@@ -205,6 +239,69 @@ class WebTurnEngine:
             except Exception:  # noqa: BLE001 - the turn failure is reported below
                 pass
 
+    # --- context ------------------------------------------------------
+    def _context_sources(self) -> HistoryInfo:
+        """Synthetic source metadata for the current in-memory transcript.
+
+        Durable rows remain the source of truth at the start of a turn.  Inside
+        a turn newly appended messages have no persisted seq yet, so monotonic
+        indexes are used.  Every user message from an earlier turn is marked
+        reviewed (droppable with a summary) while the current user prompt and
+        explicitly selected skill bodies stay protected.
+        """
+
+        sources = []
+        reviewed = set()
+        protected = self._current_user_index
+        for index, message in enumerate(self.messages):
+            content = str(message.get("content") or "")
+            role = "summary" if content.startswith("[历史摘要]") else str(
+                message.get("role") or "user"
+            )
+            seq = index + 1
+            sources.append((seq, role, f"turn-{seq}"))
+            if role == "user" and protected is not None and index < protected:
+                reviewed.add(seq)
+        return HistoryInfo(
+            tuple(sources),
+            {"reviewed_seqs": tuple(sorted(reviewed))},
+            tuple(self.tools.schemas),
+        )
+
+    def _prepare_context(self) -> list[dict]:
+        if self.context is None:
+            return [*self.prefix, *self.messages]
+        history = self._context_sources()
+        prepare_sync = getattr(self.context, "prepare_sync", None)
+        if callable(prepare_sync):
+            prepared = prepare_sync(
+                self.session_id, self.prefix, self.messages,
+                budget=self.token_budget, history=history,
+            )
+        else:
+            coroutine = self.context.prepare(
+                self.session_id, self.prefix, self.messages,
+                budget=self.token_budget, history=history,
+            )
+            try:
+                asyncio.get_running_loop()
+            except RuntimeError:
+                prepared = asyncio.run(coroutine)
+            else:
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    prepared = pool.submit(asyncio.run, coroutine).result()
+        self.last_prepared = prepared
+        if (prepared.summary and self.summary_sink is not None
+                and prepared.summary not in self._persisted_summaries):
+            try:
+                self.summary_sink(prepared.summary)
+            except Exception as error:  # noqa: BLE001 - history is still usable
+                self.emit("context_summary_failed",
+                          error=redact(f"{type(error).__name__}: {error}"))
+            else:
+                self._persisted_summaries.add(prepared.summary)
+        return [*prepared.prefix, *prepared.messages]
+
     # --- model/tool drive ---------------------------------------------
     def _drive(self) -> TurnOutcome:
         try:
@@ -215,11 +312,21 @@ class WebTurnEngine:
                 model_call_id = (self.recorder.begin_model()
                                  if self.recorder is not None else None)
                 try:
-                    response = self.provider.complete(self.messages, self.tools.schemas)
+                    request_messages = self._prepare_context()
+                except ContextBudgetExceeded as error:
+                    self._fail_model(model_call_id)
+                    return self._finish(False, "", redact(str(error)))
+                except Exception:
+                    self._fail_model(model_call_id)
+                    raise
+                try:
+                    response = self.provider.complete(request_messages, self.tools.schemas)
                 except Exception:
                     self._fail_model(model_call_id)
                     raise
                 self.tokens += response.tokens
+                if self.context is not None:
+                    self.context.record_usage(response.tokens)
                 serial_calls = [call.to_message() for call in response.tool_calls]
                 self.emit("model_response", iteration=iteration, content=response.content,
                           finish_reason=response.finish_reason, tool_calls=serial_calls)
