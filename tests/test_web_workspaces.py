@@ -286,6 +286,47 @@ async def test_invalid_directory_keeps_history_but_refuses_new_runs(tmp_path):
     assert (await store.list_workspaces())[0].available is True
 
 
+async def test_relative_launch_root_resolves_implicit_session_to_itself(
+        tmp_path, monkeypatch):
+    launch = tmp_path / "launch"
+    launch.mkdir()
+    root = launch / "workspace"
+    root.mkdir()
+    monkeypatch.chdir(launch)
+    path = launch / "state.db"
+    store = SqliteStore(path, workspace="workspace")
+
+    registered = await store.register_workspace(".")
+    assert registered.path == str(root.resolve())
+    session = await store.create_session(title="implicit")
+    # The implicit fallback is the launch root itself; it must not be joined to
+    # the relative value again and become ``workspace/workspace``.
+    assert session.cwd == str(root.resolve())
+    assert (await store.workspace_for_session(session.id)).id == registered.id
+    assert await store.session_runnable(session.id) is True
+    await store.append_message(session.id, "user", "keep this history")
+
+    reopened = SqliteStore(path, workspace="workspace")
+    assert (await reopened.load_session(session.id)).cwd == str(root.resolve())
+    owner = await reopened.workspace_for_session(session.id)
+    assert (owner.id, owner.available) == (registered.id, True)
+    assert [row.id for row in await reopened.list_workspace_sessions(registered.id)] == [
+        session.id
+    ]
+    assert await reopened.session_runnable(session.id) is True
+
+    root.rmdir()
+
+    with pytest.raises(WorkspaceUnavailable):
+        await reopened.create_session(title="new")
+    assert len(await reopened.list_sessions()) == 1
+    assert [message.content for message in await reopened.list_messages(session.id)] == [
+        "keep this history"
+    ]
+    assert (await reopened.load_session(session.id)).cwd == str(root.resolve())
+    assert await reopened.session_runnable(session.id) is False
+
+
 async def test_missing_implicit_root_refuses_new_sessions_and_keeps_history(tmp_path):
     root = create_workspace_root(tmp_path)
     path = tmp_path / "state.db"

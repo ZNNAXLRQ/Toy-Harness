@@ -269,7 +269,11 @@ class WorkspaceStore(Database):
             return self._require_available(row)
         if self.workspace:
             try:
-                return str(_canonical_directory(self.workspace, self.workspace))
+                # The launch root is the target, so resolve the root's own
+                # directory ('.') instead of its configured value.  A relative
+                # launch root such as ``workspace`` would otherwise be joined to
+                # itself and look like a missing ``workspace/workspace``.
+                return str(_canonical_directory(self.workspace, "."))
             except WorkspaceError as exc:
                 # A configured launch root that disappeared is as unusable as a
                 # stale default workspace: history stays queryable, new sessions
