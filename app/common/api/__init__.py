@@ -31,6 +31,7 @@ from app.common.api.llm_provider import CompletionRequest, LLMProvider, ModelRes
 from app.common.api.rollback_service import (
     CheckpointStore,
     CheckpointView,
+    CompensationView,
     RollbackResult,
     RollbackService,
 )
@@ -85,6 +86,7 @@ __all__ = [
     "ModelToolCall",
     "CheckpointStore",
     "CheckpointView",
+    "CompensationView",
     "RollbackResult",
     "RollbackService",
     "OPEN_TOOL_STATUSES",

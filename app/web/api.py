@@ -29,6 +29,8 @@ from app.web.runtime import (
     AttachmentError,
     ApprovalConflict,
     ApprovalNotFound,
+    CheckpointConflict,
+    CheckpointNotFound,
     ModelProfileError,
     PERMISSIONS,
     ProviderUnavailable,
@@ -100,6 +102,20 @@ class ResumeRequest(BaseModel):
     approval_id: str | None = Field(default=None, min_length=1, max_length=128)
 
 
+class CheckpointRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, str_strip_whitespace=True)
+    description: str | None = Field(default=None, max_length=200)
+
+
+class RollbackRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, str_strip_whitespace=True)
+    actor: str | None = Field(default=None, min_length=1, max_length=128)
+
+
+class RollbackTargetRequest(RollbackRequest):
+    checkpoint_id: str = Field(min_length=1, max_length=128)
+
+
 def reject(status, code):
     return JSONResponse({"error": code}, status_code=status, headers={"Cache-Control": "no-store"})
 
@@ -130,7 +146,8 @@ def create_app(workspace, *, offline=False, fake_provider_factory=None, provider
                 if request.url.query:
                     return reject(422, "invalid_request")
                 types = request.headers.getlist("content-type")
-                optional_body = request.url.path.endswith(("/resume", "/resume/stream"))
+                optional_body = request.url.path.endswith(
+                    ("/resume", "/resume/stream", "/checkpoints", "/rollback"))
                 if not types and optional_body:
                     pass
                 elif len(types) != 1 or types[0].split(";", 1)[0].strip().lower() != "application/json":
@@ -407,6 +424,60 @@ def create_app(workspace, *, offline=False, fake_provider_factory=None, provider
             return reject(404, "not_found")
         audits = runtime.list_audits(session_id, limit=limit)
         return {"session_id": session_id, "audits": audits, "events": audits}
+
+    @app.get("/api/sessions/{session_id}/checkpoints")
+    def session_checkpoints(session_id: str):
+        try:
+            checkpoints = runtime.list_checkpoints(session_id)
+        except CheckpointNotFound:
+            return reject(404, "not_found")
+        return {"session_id": session_id, "checkpoints": checkpoints}
+
+    @app.post("/api/sessions/{session_id}/checkpoints")
+    def create_session_checkpoint(session_id: str, body: CheckpointRequest | None = None):
+        try:
+            checkpoint = runtime.create_checkpoint(
+                session_id, body.description if body else None)
+        except CheckpointNotFound:
+            return reject(404, "not_found")
+        return {"session_id": session_id, "checkpoint": checkpoint}
+
+    @app.get("/api/sessions/{session_id}/checkpoints/{checkpoint_id}/preview")
+    @app.get("/api/sessions/{session_id}/checkpoints/{checkpoint_id}/rollback")
+    def preview_session_checkpoint(session_id: str, checkpoint_id: str):
+        return _rollback_call(
+            lambda: runtime.preview_rollback(session_id, checkpoint_id))
+
+    @app.post("/api/sessions/{session_id}/checkpoints/{checkpoint_id}/rollback")
+    def rollback_session_checkpoint(session_id: str, checkpoint_id: str,
+                                    body: RollbackRequest | None = None):
+        return _rollback_call(
+            lambda: runtime.execute_rollback(
+                session_id, checkpoint_id, actor=body.actor if body and body.actor
+                else "web-user"))
+
+    @app.get("/api/sessions/{session_id}/rollback")
+    def preview_session_rollback(session_id: str, checkpoint_id: str):
+        return _rollback_call(
+            lambda: runtime.preview_rollback(session_id, checkpoint_id))
+
+    @app.post("/api/sessions/{session_id}/rollback")
+    def rollback_session(session_id: str, body: RollbackTargetRequest):
+        return _rollback_call(
+            lambda: runtime.execute_rollback(
+                session_id, body.checkpoint_id, actor=body.actor or "web-user"))
+
+    def _rollback_call(operation):
+        try:
+            return operation()
+        except CheckpointNotFound:
+            return reject(404, "not_found")
+        except CheckpointConflict as error:
+            return reject(409, error.code or "conflict")
+        except RunConflict:
+            return reject(409, "active_turn")
+        except Exception:
+            return reject(500, "internal_error")
 
     @app.get("/api/sessions/{session_id}/subagents")
     def session_subagents(session_id: str):

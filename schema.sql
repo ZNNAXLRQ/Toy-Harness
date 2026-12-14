@@ -141,6 +141,56 @@ CREATE INDEX IF NOT EXISTS idx_checkpoints_session ON checkpoints(session_id, se
 CREATE INDEX IF NOT EXISTS idx_audit_session ON audit_logs(session_id);
 CREATE INDEX IF NOT EXISTS idx_approvals_session ON approvals(session_id, status);
 
+-- Backend-only write compensation ledger.
+--
+-- A row is written *before* a reversible file write runs, so a crash between
+-- the filesystem change and the SQLite observation can be classified instead
+-- of silently disappearing.  ``receipt`` is the tool's compensation credential
+-- and may contain pre-write bytes; it is never projected by a Web API.
+-- ``status``: prepared / applied / reverted / not_applied / unknown / failed.
+CREATE TABLE IF NOT EXISTS compensations (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    turn_id TEXT,
+    run_id TEXT,
+    checkpoint_id TEXT,
+    call_id TEXT NOT NULL,
+    tool_name TEXT NOT NULL,
+    target TEXT,
+    seq INTEGER,
+    pre_version TEXT,
+    receipt TEXT,
+    status TEXT NOT NULL,
+    detail TEXT,
+    created_at INTEGER,
+    updated_at INTEGER,
+    UNIQUE (session_id, call_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_compensations_session ON compensations(session_id, seq);
+CREATE INDEX IF NOT EXISTS idx_compensations_checkpoint ON compensations(checkpoint_id);
+
+-- One row per compensation attempt, including repeated-rollback skips.  The
+-- id is the stable per-item audit id; the whole rollback attempt also writes a
+-- structured ``rollback_performed`` audit row and session event.
+CREATE TABLE IF NOT EXISTS rollback_actions (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    checkpoint_id TEXT NOT NULL,
+    rollback_id TEXT,
+    compensation_id TEXT,
+    call_id TEXT,
+    tool_name TEXT,
+    target TEXT,
+    status TEXT NOT NULL,
+    code TEXT,
+    detail TEXT,
+    created_at INTEGER
+);
+
+CREATE INDEX IF NOT EXISTS idx_rollback_actions_session
+    ON rollback_actions(session_id, checkpoint_id);
+
 -- Each revision keeps the complete reviewed snapshot so a checkpoint can refer
 -- to an immutable version. Sessions created before this table start at version 0.
 CREATE TABLE IF NOT EXISTS requirement_revisions (
