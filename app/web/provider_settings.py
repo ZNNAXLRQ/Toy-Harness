@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import re
@@ -13,6 +14,9 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 from dotenv import dotenv_values
+
+from app.core.provider_adapters.factory import ADAPTERS as ADAPTER_NAMES
+from app.core.provider_adapters.factory import DEFAULT_MODELS as ADAPTER_DEFAULT_MODELS
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 ENV_FILE = PROJECT_ROOT / ".env"
@@ -26,11 +30,83 @@ MAX_VALUE = 2048
 MAX_PROFILES = 12
 MAX_PROFILE_LABEL = 80
 MAX_PROFILE_JSON = 32768
-PROVIDERS = ("openai-compatible", "custom-gateway")
+LEGACY_PROVIDERS = ("openai-compatible", "custom-gateway")
+# Stable ids accepted on the wire.  Legacy ids remain valid so an existing .env
+# or stored profile keeps working, while the core adapter names select the new
+# independent factories.
+PROVIDERS = (*LEGACY_PROVIDERS, *ADAPTER_NAMES)
+PROVIDER_ADAPTERS = {
+    "openai-compatible": "openai",
+    "custom-gateway": "openai",
+    **{adapter: adapter for adapter in ADAPTER_NAMES},
+}
+PROVIDER_LABELS = {
+    "openai-compatible": "OpenAI-compatible",
+    "custom-gateway": "自定义兼容网关",
+    "openai": "OpenAI",
+    "deepseek": "DeepSeek",
+    "claude": "Claude",
+}
+_ADAPTER_MODULES = {"openai": "openai", "deepseek": "openai", "claude": "anthropic"}
 _PROFILE_ID = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
 _LOCK = threading.RLock()
+
+
 class ProviderSettingsError(ValueError):
     pass
+
+
+def _adapter_available(adapter: str) -> bool:
+    module = _ADAPTER_MODULES.get(adapter)
+    if module is None:
+        return False
+    try:
+        return importlib.util.find_spec(module) is not None
+    except (ImportError, ValueError):
+        return False
+
+
+def provider_adapter(provider: str | None) -> str:
+    """Map a legacy provider id or an adapter name to the factory adapter."""
+
+    value = provider or DEFAULT_PROVIDER
+    adapter = PROVIDER_ADAPTERS.get(value)
+    if adapter is None:
+        raise ProviderSettingsError("unsupported_provider")
+    return adapter
+
+
+def default_model(provider: str | None) -> str:
+    """Use the selected adapter's model fallback, not another vendor's."""
+
+    value = provider or DEFAULT_PROVIDER
+    return (ADAPTER_DEFAULT_MODELS.get(value, DEFAULT_MODEL)
+            if value in ADAPTER_NAMES else DEFAULT_MODEL)
+
+
+def available_providers() -> list[dict]:
+    """Report only concrete adapters whose vendor SDK is installed.
+
+    The settings page must not hardcode a vendor the server cannot build.  Old
+    ``openai-compatible`` ids are still accepted on the wire and are advertised
+    separately so an existing configuration remains editable.
+    """
+
+    return [
+        {"id": adapter, "label": PROVIDER_LABELS[adapter], "adapter": adapter}
+        for adapter in ADAPTER_NAMES if _adapter_available(adapter)
+    ]
+
+
+def legacy_providers() -> list[dict]:
+    """Legacy ids kept for reading and editing an existing profile."""
+
+    return [
+        {"id": provider, "label": PROVIDER_LABELS[provider],
+         "adapter": PROVIDER_ADAPTERS[provider], "legacy": True}
+        for provider in LEGACY_PROVIDERS
+        if _adapter_available(PROVIDER_ADAPTERS[provider])
+    ]
 
 
 def _validate_url(value: str) -> str:
@@ -138,16 +214,17 @@ def _settings_from_values(file_values: dict[str, str], *, offline: bool = False)
     public_base_url = _validate_url(base_url) if base_url else ""
     profiles = [default_profile(file_values, offline=offline),
                 *stored_profiles(file_values, offline=offline)]
+    selected = provider or DEFAULT_PROVIDER
     return {
-        "provider": provider or DEFAULT_PROVIDER,
-        "model": model or DEFAULT_MODEL,
+        "provider": selected,
+        "model": model or default_model(selected),
         "base_url": public_base_url,
         "api_key_configured": bool(key),
         "overrides": {"provider": provider_overridden, "model": model_overridden,
                       "base_url": base_overridden, "api_key": key_overridden},
         "env_file": ".env",
-        "available_providers": [{"id": "openai-compatible", "label": "OpenAI-compatible"},
-                                {"id": "custom-gateway", "label": "自定义兼容网关"}],
+        "available_providers": available_providers(),
+        "legacy_providers": legacy_providers(),
         "available_models": sorted({profile["model"] for profile in profiles}),
         "profiles": profiles,
         "default_profile_id": DEFAULT_PROFILE_ID,
@@ -202,10 +279,13 @@ def _decode_profiles(raw: object) -> list[dict]:
 
 
 def _public_profile(profile: dict, base_url: str, *, default: bool) -> dict:
+    provider = profile["provider"]
     return {
         "id": profile["id"],
         "label": profile["label"],
-        "provider": profile["provider"],
+        "provider": provider,
+        "adapter": provider_adapter(provider),
+        "legacy": provider in LEGACY_PROVIDERS,
         "model": profile["model"],
         # The endpoint and credential stay server-side.  A profile can never
         # point a request at another host or carry its own key.
@@ -221,11 +301,14 @@ def default_profile(file_values: dict[str, str], *, offline: bool = False) -> di
     provider, _ = _env_value("PROVIDER", file_values)
     model, _ = _env_value("MODEL", file_values)
     base_url, _ = _env_value("BASE_URL", file_values)
+    provider = provider or DEFAULT_PROVIDER
     return {
         "id": DEFAULT_PROFILE_ID,
         "label": DEFAULT_PROFILE_LABEL,
-        "provider": provider or DEFAULT_PROVIDER,
-        "model": model or DEFAULT_MODEL,
+        "provider": provider,
+        "adapter": provider_adapter(provider),
+        "legacy": provider in LEGACY_PROVIDERS,
+        "model": model or default_model(provider),
         # Offline mode never connects, so a legacy endpoint is neither needed
         # nor echoed; a malformed value must not break the offline page.
         "base_url": "" if offline or not base_url else _validate_url(base_url),
@@ -248,8 +331,8 @@ def read_profiles(path: Path = ENV_FILE, *, offline: bool = False) -> dict:
         "default_profile_id": DEFAULT_PROFILE_ID,
         "offline": bool(offline),
         "base_url_managed": True,
-        "available_providers": [{"id": "openai-compatible", "label": "OpenAI-compatible"},
-                                {"id": "custom-gateway", "label": "自定义兼容网关"}],
+        "available_providers": available_providers(),
+        "legacy_providers": legacy_providers(),
     }
 
 
@@ -270,10 +353,13 @@ def resolve_profile(path: Path = ENV_FILE, profile_id: str | None = None,
                         if item["id"] == profile_id), None)
         if profile is None:
             raise ProviderSettingsError("unknown_model_profile")
+    provider = profile["provider"]
     return {
         "id": profile["id"],
         "label": profile["label"],
-        "provider": profile["provider"],
+        "provider": provider,
+        "adapter": provider_adapter(provider),
+        "legacy": provider in LEGACY_PROVIDERS,
         "model": profile["model"],
         "base_url": profile["base_url"],
     }
@@ -305,7 +391,7 @@ def write_settings(payload: dict, path: Path = ENV_FILE) -> dict:
     if not isinstance(payload, dict):
         raise ProviderSettingsError("invalid_request")
     provider = _value("provider", payload.get("provider"), required=True)
-    if provider not in {"openai-compatible", "custom-gateway"}:
+    if provider not in PROVIDERS:
         raise ProviderSettingsError("unsupported_provider")
     model = _value("model", payload.get("model"), required=True)
     base_url = _validate_url(_value("base_url", payload.get("base_url"), required=True))
@@ -371,6 +457,7 @@ def _profile_payload(payload: dict) -> dict:
     provider = payload.get("provider") or DEFAULT_PROVIDER
     if provider not in PROVIDERS:
         raise ProviderSettingsError("unsupported_provider")
+    provider_adapter(provider)
     return {
         "label": _profile_value("label", payload.get("label"), limit=MAX_PROFILE_LABEL),
         "model": _profile_value("model", payload.get("model"), limit=MAX_VALUE),
