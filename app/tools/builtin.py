@@ -1,11 +1,12 @@
 # 来源：D:/Programs/Python/OOAD/Assignment1/agent.py:read_file/write_file/list_files/_run_process/execute_command/run_python（50–127 行）。
 # 功能：保留 UTF-8 文件读写、递归空目录、argv 执行、真实输出及超时；新增显式工作区和统一结果。
-# 后续：大文件/输出限额、写前备份和补偿、进程树终止及沙箱；审批由 Registry 统一执行。
+# 后续：大文件/输出限额、进程树终止及沙箱；文件写入的补偿凭据由 file_write.FileWrite 提供。
 import os
 import subprocess
 import sys
 
 from app.common.model.runtime import ToolResult
+from app.tools.file_write import FileWrite
 from app.tools.workspace import Workspace
 
 
@@ -14,6 +15,7 @@ class BuiltinTools:
         if not 0 < timeout < float("inf"):
             raise ValueError("Process timeout must be positive and finite")
         self.workspace, self.timeout = workspace, timeout
+        self._file_writer = FileWrite(workspace)
 
     def read_file(self, file_path: str):
         """Read a UTF-8 text file inside the workspace."""
@@ -23,16 +25,8 @@ class BuiltinTools:
             return ToolResult("error", f"Error reading file: {error}")
 
     def write_file(self, file_path: str, content: str):
-        """Create or replace a UTF-8 text file, creating parent directories if needed."""
-        if not isinstance(content, str):
-            return ToolResult("error", "Error writing file: content must be a string")
-        try:
-            path = self.workspace.resolve(file_path)
-            path.parent.mkdir(parents=True, exist_ok=True)
-            return ToolResult("success", {"file_path": path.relative_to(self.workspace.root).as_posix(),
-                                          "characters_written": path.write_text(content, encoding="utf-8")})
-        except (OSError, UnicodeError, TypeError, ValueError) as error:
-            return ToolResult("error", f"Error writing file: {error}")
+        """Create or replace a UTF-8 text file and return a backend-only receipt."""
+        return self._file_writer.write(file_path, content)
 
     def list_files(self, directory: str):
         """Recursively list relative paths, including empty directories; reject links."""

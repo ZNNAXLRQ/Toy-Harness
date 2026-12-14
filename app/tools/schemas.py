@@ -13,7 +13,7 @@ TOOL_SCHEMAS = [
             "directory": {"type": "string", "description": "Workspace directory to inspect recursively"}},
             "required": ["directory"], "additionalProperties": False}}},
     {"type": "function", "function": {
-        "name": "write_file", "description": "Create or replace a complete UTF-8 text file; subject to host approval.",
+        "name": "write_file", "description": "Create or replace a complete UTF-8 text file; subject to host approval and reversible through a backend-only receipt.",
         "parameters": {"type": "object", "properties": {
             "file_path": {"type": "string", "description": "File path inside the workspace"},
             "content": {"type": "string", "description": "Complete replacement text"}},
