@@ -19,7 +19,9 @@ from fastapi.testclient import TestClient
 
 from app.common.model.runtime import ModelResponse, ToolCall, ToolResult
 from app.core.provider import FakeProvider
+from app.tools.extensions import ControlledProcess
 from app.tools.file_write import FileWrite
+from app.tools.workspace import Workspace
 from app.web.api import create_app
 from app.web.runtime import ReadOnlyTools
 from app.web.subagents import DELEGATE_TOOL
@@ -189,28 +191,53 @@ def test_server_http_hosts_keep_ports_when_env_uses_unix_pathsep(tmp_path, monke
         assert managed["http"]["allowed_hosts"] == ["127.0.0.1:8080"]
 
 
+def test_shell_reuses_the_single_verified_path_for_dispatch(tmp_path):
+    approved = tmp_path / "approved.exe"
+    other = tmp_path / "other.exe"
+    approved.touch()
+    other.touch()
+    approved_path = str(approved.resolve())
+    other_path = str(other.resolve())
+    process = ControlledProcess(Workspace(tmp_path), allowed_commands=[approved.name])
+
+    expected = ToolResult("success", {})
+    with (
+        patch("app.tools.extensions._canonical_path", side_effect=[approved_path, other_path]) as resolve,
+        patch.object(process, "_run_bounded", return_value=expected) as launch,
+    ):
+        assert process.execute_command([approved.name, "argument"]) is expected
+        resolve.assert_called_once_with(approved.name, process.workspace.root)
+        launch.assert_called_once_with([approved_path, "argument"])
+
+    with (
+        patch("app.tools.extensions._canonical_path", return_value=other_path) as resolve,
+        patch.object(process, "_run_bounded") as launch,
+    ):
+        result = process.execute_command([approved.name])
+        assert result.status == "error"
+        assert "not allowed" in result.data["stderr"]
+        resolve.assert_called_once_with(approved.name, process.workspace.root)
+        launch.assert_not_called()
+
+
 def test_shell_launches_only_the_canonical_allow_listed_program(tmp_path):
     missing = tmp_path / "cmd.exe"
-    config = {"shell": {
-        "enabled": True,
-        "allowed_commands": [str(missing)],
-        "timeout": 2.0,
-        "max_output_bytes": 4096,
-    }}
+    config = shell_config(timeout=2.0)
+    config["shell"]["allowed_commands"].append(str(missing))
     view = ReadOnlyTools(tmp_path, ["execute_command"], config=config)
     with patch("app.tools.extensions.subprocess.Popen",
-               side_effect=AssertionError("unauthorized program was started")):
-        for index, command in enumerate((
-            ["cmd.exe", "/c", "echo", "catalog-review"],
-            ["echo", "catalog-review"],
+               side_effect=AssertionError("unauthorized program was started")) as launch:
+        for index, (command, message) in enumerate((
+            (["cmd.exe", "/c", "echo", "catalog-review"], "does not exist"),
+            (["echo", "catalog-review"], "not allowed"),
         )):
             call_id = f"missing-program-{index}"
             view.approve_call(call_id)
             result = view.execute(call_id, "execute_command", {"command": command})
             assert result.status == "error"
             assert result.data["returncode"] is None
-            assert ("not allowed" in result.data["stderr"]
-                    or "does not exist" in result.data["stderr"])
+            assert message in result.data["stderr"]
+        launch.assert_not_called()
     assert not missing.exists()
 
     real_popen = subprocess.Popen
@@ -236,12 +263,8 @@ def test_shell_launches_only_the_canonical_allow_listed_program(tmp_path):
 
 def test_shell_approval_never_launches_bare_name_for_missing_program(tmp_path):
     missing = tmp_path / "cmd.exe"
-    config = {"shell": {
-        "enabled": True,
-        "allowed_commands": [str(missing)],
-        "timeout": 2.0,
-        "max_output_bytes": 4096,
-    }}
+    config = shell_config(timeout=2.0)
+    config["shell"]["allowed_commands"].append(str(missing))
     provider = FakeProvider([
         ModelResponse(tool_calls=[tool_call(
             "execute_command",
@@ -268,8 +291,34 @@ def test_shell_approval_never_launches_bare_name_for_missing_program(tmp_path):
         assert not missing.exists()
 
 
+def test_shell_is_unavailable_when_all_allowed_programs_are_missing(tmp_path):
+    missing = tmp_path / "missing.exe"
+    config = shell_config()
+    config["shell"]["allowed_commands"] = [str(missing)]
+    provider = FakeProvider([ModelResponse(content="ok")])
+    with client_for(tmp_path, lambda: provider, config) as client:
+        tools = directory_by_name(client)
+        for name in ("execute_command", "run_python"):
+            assert tools[name]["server_enabled"] is False
+            assert tools[name]["selectable"] is False
+            assert tools[name]["enabled"] is False
+            rejected = client.post("/api/runs", json={"prompt": "run", "tools": [name]})
+            assert rejected.status_code == 422
+            assert rejected.json() == {"error": "invalid_request"}
+        assert provider.requests == []
+        shell = client.get("/api/runtime").json()["capabilities"]["managed_tools"]["shell"]
+        assert shell["configured"] is True
+        assert shell["available"] is False
+
+        published = client.post("/api/runs", json={"prompt": "hello"})
+        assert published.status_code == 200
+        assert {spec["function"]["name"] for spec in provider.requests[0]["tools"]} == {
+            "read_file", "list_files"}
+
+
 def test_run_python_is_selectable_only_when_interpreter_is_authorized(tmp_path):
     other = tmp_path / "other-tool.exe"
+    other.touch()  # Validation fixture only; no process is launched in this configuration.
     config = {"shell": {
         "enabled": True,
         "allowed_commands": [str(other)],

@@ -477,9 +477,10 @@ def create_builtin_registry(workspace, approval=None, timeout=15.0, *, tool_conf
     )
     shell_available = bool(managed and config.shell_available)
     if managed:
+        allowed_commands = config.shell_allowed_commands if shell_available else ()
         process = ControlledProcess(
             scope,
-            allowed_commands=config.shell_allowed_commands if shell_available else (),
+            allowed_commands=allowed_commands,
             timeout=config.shell_timeout,
             max_output_bytes=config.shell_max_output_bytes,
         )
@@ -487,12 +488,10 @@ def create_builtin_registry(workspace, approval=None, timeout=15.0, *, tool_conf
             "execute_command": process.execute_command,
             "run_python": process.run_python,
         }
-        # The allow-list decides per tool: ``execute_command`` can only reach
-        # configured programs, and ``run_python`` always launches the current
-        # interpreter, so it is exposed only when that exact path is allowed.
-        execute_available = bool(process.allowed_commands)
-        run_python_available = bool(
-            execute_available and process.authorizes(sys.executable))
+        # Use the dispatch check for availability too: a configured path must
+        # still exist and be allowed. Python requires the current interpreter.
+        execute_available = any(process.authorizes(path) for path in allowed_commands)
+        run_python_available = process.authorizes(sys.executable)
     else:
         process_functions = {
             "execute_command": builtin.execute_command,

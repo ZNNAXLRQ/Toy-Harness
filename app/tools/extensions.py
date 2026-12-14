@@ -298,21 +298,22 @@ class ControlledProcess(BuiltinTools):
         self.max_output_bytes = max_output_bytes
 
     def authorizes(self, value):
-        """Whether ``value`` resolves to an allow-listed executable path."""
+        """Whether ``value`` resolves to an existing, allow-listed program."""
 
-        if not isinstance(value, str) or not value.strip() or "\x00" in value:
-            return False
-        try:
-            return _command_key(value, self.workspace.root) in self.allowed_commands
-        except (OSError, TypeError, ValueError):
-            return False
+        program, _ = self._authorized_program(value)
+        return program is not None
 
     def _authorized_program(self, value):
         """Return the verified canonical executable path, or an error message."""
 
-        if not self.authorizes(value):
+        if not isinstance(value, str) or not value.strip() or "\x00" in value:
             return None, f"Command is not allowed: {value}"
-        program = _canonical_path(value, self.workspace.root)
+        try:
+            program = _canonical_path(value, self.workspace.root)
+        except (OSError, TypeError, ValueError):
+            return None, f"Command is not allowed: {value}"
+        if os.path.normcase(program) not in self.allowed_commands:
+            return None, f"Command is not allowed: {value}"
         if not os.path.isfile(program):
             return None, f"Command executable does not exist: {value}"
         return program, None
