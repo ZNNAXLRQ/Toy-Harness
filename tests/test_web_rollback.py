@@ -412,13 +412,31 @@ def test_crash_gap_is_classified_without_retrying_the_write(tmp_path):
         assert plan["items"][0]["code"] == "unverified_write"
         assert plan["can_execute"] is False
         result = rollback(client, changed_id, changed_point).json()
-        assert result["counts"] == {"reverted": 0, "failed": 0, "skipped": 1, "ready": 0}
-        assert result["skipped"][0][1] == "unverified_write"
+        assert result["ok"] is False
+        assert result["counts"] == {"reverted": 0, "failed": 1, "skipped": 0, "ready": 0}
+        assert result["results"][0]["status"] == "unknown"
+        assert result["results"][0]["code"] == "unverified_write"
+        assert result["failed"] == [
+            [result["results"][0]["call_id"], "unverified_write"]]
+        assert result["skipped"] == []
         assert changed.read_text(encoding="utf-8") == "someone changed this\n"
+
+        audits = client.get(f"/api/sessions/{changed_id}/audit").json()["audits"]
+        changed_audits = [row for row in audits
+                          if row["action"] == "rollback_performed"
+                          and result["rollback_id"] in row["detail"]]
+        assert len(changed_audits) == 1
+        audit_detail = json.loads(changed_audits[0]["detail"])
+        assert audit_detail["ok"] is False
+        assert audit_detail["counts"]["failed"] == 1
+        assert audit_detail["counts"]["skipped"] == 0
+        assert audit_detail["results"][0]["status"] == "unknown"
+        assert audit_detail["results"][0]["code"] == "unverified_write"
 
         untouched_plan = preview(client, untouched_id, untouched_point).json()
         assert untouched_plan["items"][0]["status"] == "not_applied"
         untouched_result = rollback(client, untouched_id, untouched_point).json()
+        assert untouched_result["ok"] is True
         assert untouched_result["counts"]["skipped"] == 1
         assert untouched_result["skipped"][0][1] == "not_applied"
         assert untouched.read_text(encoding="utf-8") == "untouched\n"
@@ -533,8 +551,10 @@ def test_tool_error_after_file_write_is_unknown_and_not_replayed(tmp_path, monke
         assert plan["items"][0]["code"] == "unverified_write"
         assert plan["can_execute"] is False
         result = rollback(client, session_id, point["id"]).json()
-        assert result["counts"] == {"reverted": 0, "failed": 0, "skipped": 1, "ready": 0}
-        assert result["skipped"][0][1] == "unverified_write"
+        assert result["ok"] is False
+        assert result["counts"] == {"reverted": 0, "failed": 1, "skipped": 0, "ready": 0}
+        assert result["results"][0]["status"] == "unknown"
+        assert result["failed"][0][1] == "unverified_write"
         assert target.read_text(encoding="utf-8") == "changed on disk\n"
 
 
@@ -769,7 +789,7 @@ def test_restart_hides_config_credentials_from_checkpoints_and_rollback(
                     "name": "write_file",
                     "arguments": json.dumps({
                         "file_path": "visible.txt", "content": "visible after\n"})}},
-                {"id": "call-secret", "type": "function", "function": {
+                {"id": f"call-{secret}", "type": "function", "function": {
                     "name": "write_file",
                     "arguments": json.dumps({
                         "file_path": credential_path, "content": "secret file\n"})}},
@@ -814,9 +834,27 @@ def test_restart_hides_config_credentials_from_checkpoints_and_rollback(
         listed = client.get("/api/sessions/cred-session/checkpoints")
         assert listed.status_code == 200
         assert secret not in listed.text
+        live_writes = {row["target"]: row for row in listed.json()["checkpoints"]
+                       if row["kind"] == "write"}
+        assert live_writes["visible.txt"]["call_id"] == "call-visible"
+        sensitive_checkpoint = next(
+            row for target, row in live_writes.items() if target != "visible.txt")
+        sensitive_call_id = sensitive_checkpoint["call_id"]
+        assert isinstance(sensitive_call_id, str) and sensitive_call_id
+        assert secret not in sensitive_call_id
+
         live_preview = preview(client, "cred-session", point["id"])
         assert live_preview.status_code == 200
         assert secret not in live_preview.text
+        live_by_path = {item["file_path"]: item
+                        for item in live_preview.json()["items"]}
+        assert live_by_path["visible.txt"]["call_id"] == "call-visible"
+        live_sensitive = next(item for path, item in live_by_path.items()
+                              if path != "visible.txt")
+        assert live_sensitive["call_id"] == sensitive_call_id
+        live_audits = client.get("/api/sessions/cred-session/audit")
+        assert live_audits.status_code == 200
+        assert secret not in live_audits.text
 
     rotated = configured("rotated-key-after-restart")
     monkeypatch.setattr(web_runtime, "create_client", lambda *args, **kwargs: rotated)
@@ -830,8 +868,12 @@ def test_restart_hides_config_credentials_from_checkpoints_and_rollback(
         assert len(write_rows) == 2
         targets = {row["target"] for row in write_rows}
         assert "visible.txt" in targets
+        restarted_writes = {row["target"]: row for row in write_rows}
+        assert restarted_writes["visible.txt"]["call_id"] == "call-visible"
+        assert sensitive_call_id in {row["call_id"] for row in write_rows}
         assert all(secret not in str(row.get("target") or "")
                    and secret not in str(row.get("description") or "")
+                   and secret not in str(row.get("call_id") or "")
                    for row in write_rows)
 
         body = preview(client, "cred-session", point["id"])
@@ -843,6 +885,10 @@ def test_restart_hides_config_credentials_from_checkpoints_and_rollback(
         assert "visible.txt" in by_path
         assert any("[REDACTED]" in path for path in by_path)
         assert all(secret not in str(path) for path in by_path)
+        assert by_path["visible.txt"]["call_id"] == "call-visible"
+        restarted_sensitive = next(item for path, item in by_path.items()
+                                   if path != "visible.txt")
+        assert restarted_sensitive["call_id"] == sensitive_call_id
 
         executed = rollback(client, "cred-session", point["id"])
         assert executed.status_code == 200, executed.text
@@ -850,7 +896,29 @@ def test_restart_hides_config_credentials_from_checkpoints_and_rollback(
         result = executed.json()
         assert result["ok"] is True
         assert result["counts"]["reverted"] == 2
-        assert "visible.txt" in {item["file_path"] for item in result["results"]}
+        results_by_path = {item["file_path"]: item
+                           for item in result["results"]}
+        assert "visible.txt" in results_by_path
+        assert results_by_path["visible.txt"]["call_id"] == "call-visible"
+        restarted_sensitive_result = next(
+            item for path, item in results_by_path.items()
+            if path != "visible.txt")
+        assert restarted_sensitive_result["call_id"] == sensitive_call_id
+        assert "call-visible" in result["reverted"]
+        assert sensitive_call_id in result["reverted"]
+        assert visible.read_text(encoding="utf-8") == "visible original\n"
+        assert not (root / credential_path).exists()
+
+        repeated = rollback(client, "cred-session", point["id"])
+        assert repeated.status_code == 200, repeated.text
+        assert secret not in repeated.text
+        again = repeated.json()
+        assert again["ok"] is True
+        assert again["counts"] == {"reverted": 0, "failed": 0,
+                                   "skipped": 2, "ready": 0}
+        assert {item[1] for item in again["skipped"]} == {"already_reverted"}
+        assert {item["call_id"] for item in again["results"]} == {
+            "call-visible", sensitive_call_id}
         assert visible.read_text(encoding="utf-8") == "visible original\n"
         assert not (root / credential_path).exists()
 
@@ -858,3 +926,5 @@ def test_restart_hides_config_credentials_from_checkpoints_and_rollback(
         assert audits.status_code == 200
         assert secret not in audits.text
         assert "visible.txt" in audits.text
+        assert "call-visible" in audits.text
+        assert sensitive_call_id in audits.text

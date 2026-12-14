@@ -202,6 +202,30 @@ class RollbackManager:
     def _state(row):
         return _loads(getattr(row, "state_json", None)) or {}
 
+    def _stored_public_call_id(self, row):
+        """The persisted, server-safe call identifier; legacy rows have none."""
+
+        if row is None:
+            return None
+        detail = self._detail(row)
+        value = detail.get("public_call_id")
+        if isinstance(value, str) and value:
+            return value
+        state = self._state(row)
+        value = state.get("public_call_id")
+        if isinstance(value, str) and value:
+            return value
+        return None
+
+    def _public_call_id(self, row):
+        """Never fall back to the raw model call id."""
+
+        value = self._stored_public_call_id(row)
+        if value:
+            return value
+        row_id = getattr(row, "id", None)
+        return row_id if isinstance(row_id, str) and row_id else None
+
     def _public_path(self, row):
         """The persisted, server-redacted path; legacy rows hide it."""
 
@@ -225,10 +249,18 @@ class RollbackManager:
             merged["public_file_path"] = public
         else:
             merged.pop("public_file_path", None)
+        public_call_id = self._stored_public_call_id(row)
+        if public_call_id is not None:
+            merged["public_call_id"] = public_call_id
+        else:
+            merged.pop("public_call_id", None)
         return merged
 
     def checkpoint_view(self, row):
         state = self._state(row)
+        public_call_id = state.get("public_call_id")
+        if not isinstance(public_call_id, str) or not public_call_id:
+            public_call_id = None
         kind = state.get("kind") or "checkpoint"
         if kind == "write":
             target = state.get("public_target")
@@ -250,7 +282,7 @@ class RollbackManager:
             "kind": kind,
             "phase": getattr(row, "next_phase", None),
             "target": target,
-            "call_id": state.get("call_id"),
+            "call_id": public_call_id,
             "tool_name": state.get("tool_name"),
         }
 
@@ -298,9 +330,19 @@ class RollbackManager:
         public_target = self._text(session_id, target, run_id=run_id)
         if not isinstance(public_target, str) or not public_target:
             public_target = "[REDACTED]"
+        compensation_id = uuid4().hex
+        display_call_id = _display_call_id(call_id)
+        if isinstance(display_call_id, str) and display_call_id:
+            redacted_call_id = self._text(session_id, display_call_id, run_id=run_id)
+            public_call_id = (display_call_id
+                              if redacted_call_id == display_call_id
+                              else compensation_id)
+        else:
+            public_call_id = compensation_id
         state = {
             "kind": "write",
             "call_id": call_id,
+            "public_call_id": public_call_id,
             "tool_name": tool_name,
             "target": target,
             "public_target": public_target,
@@ -313,7 +355,7 @@ class RollbackManager:
         try:
             _, compensation = self.storage.start_write(
                 session_id,
-                compensation_id=uuid4().hex,
+                compensation_id=compensation_id,
                 run_id=run_id,
                 call_id=call_id,
                 tool_name=tool_name,
@@ -321,7 +363,8 @@ class RollbackManager:
                 pre_version=before_version,
                 state_json=json.dumps(state, ensure_ascii=False),
                 description=description,
-                detail=json.dumps({"public_file_path": public_target},
+                detail=json.dumps({"public_file_path": public_target,
+                                   "public_call_id": public_call_id},
                                   ensure_ascii=False),
             )
         except Exception as error:  # noqa: BLE001 - never write without a ledger row
@@ -365,6 +408,7 @@ class RollbackManager:
         else:
             status, detail = self._failed_result_status(
                 compensation_id, data.get("code") or "write_not_applied")
+        detail = self._merge_public(row, detail)
         if public_path:
             detail["public_file_path"] = public_path
         try:
@@ -615,43 +659,44 @@ class RollbackManager:
     def _plan_item(self, row) -> RollbackPlanItem:
         detail = self._detail(row)
         file_path = self._public_path(row)
+        call_id = self._public_call_id(row)
         action = detail.get("action")
         code = detail.get("code")
         status = getattr(row, "status", None)
         if status == "reverted":
-            return RollbackPlanItem(row.id, row.call_id, row.tool_name,
+            return RollbackPlanItem(row.id, call_id, row.tool_name,
                                     file_path, action, "skipped", "already_reverted")
         if status == "prepared":
-            return RollbackPlanItem(row.id, row.call_id, row.tool_name,
+            return RollbackPlanItem(row.id, call_id, row.tool_name,
                                     file_path, action, "unknown", "unverified_write")
         if status in {"not_applied", "failed"}:
-            return RollbackPlanItem(row.id, row.call_id, row.tool_name,
+            return RollbackPlanItem(row.id, call_id, row.tool_name,
                                     file_path, action, "not_applied",
                                     code or "write_not_applied")
         if status != "applied":
-            return RollbackPlanItem(row.id, row.call_id, row.tool_name,
+            return RollbackPlanItem(row.id, call_id, row.tool_name,
                                     file_path, action, "unknown",
                                     code or "unverified_write")
         attempt = self._open_attempt(row)
         if attempt is not None:
             attempt_code = (getattr(attempt, "code", None)
                             or "rollback_unverified")
-            return RollbackPlanItem(row.id, row.call_id, row.tool_name,
+            return RollbackPlanItem(row.id, call_id, row.tool_name,
                                     file_path, action, "unknown",
                                     attempt_code, self._receipt(row))
         receipt = self._receipt(row)
         if not receipt:
-            return RollbackPlanItem(row.id, row.call_id, row.tool_name,
+            return RollbackPlanItem(row.id, call_id, row.tool_name,
                                     file_path, action, "unknown", "missing_receipt")
         writer = self._row_writer(row)
         if writer is None:
-            return RollbackPlanItem(row.id, row.call_id, row.tool_name,
+            return RollbackPlanItem(row.id, call_id, row.tool_name,
                                     file_path, action, "unavailable",
                                     "workspace_unavailable", receipt)
         preview = writer.preview_rollback(receipt)
         if preview.status == "success" and isinstance(preview.data, dict):
             return RollbackPlanItem(
-                row.id, row.call_id, row.tool_name,
+                row.id, call_id, row.tool_name,
                 file_path,
                 preview.data.get("action") or action,
                 "ready", None, receipt,
@@ -659,18 +704,18 @@ class RollbackManager:
         preview_code = (preview.data.get("code")
                         if isinstance(preview.data, dict) else "rollback_unavailable")
         if preview_code == "rollback_conflict":
-            return RollbackPlanItem(row.id, row.call_id, row.tool_name,
+            return RollbackPlanItem(row.id, call_id, row.tool_name,
                                     file_path, action, "conflict", preview_code, receipt)
         if preview_code == "invalid_receipt":
-            return RollbackPlanItem(row.id, row.call_id, row.tool_name,
+            return RollbackPlanItem(row.id, call_id, row.tool_name,
                                     file_path, action, "failed", preview_code, receipt)
-        return RollbackPlanItem(row.id, row.call_id, row.tool_name,
+        return RollbackPlanItem(row.id, call_id, row.tool_name,
                                 file_path, action, "unavailable", preview_code, receipt)
 
     def _public_item(self, session_id, item: RollbackPlanItem):
         return {
             "compensation_id": item.compensation_id,
-            "call_id": self._text(session_id, _display_call_id(item.call_id)),
+            "call_id": item.call_id,
             "tool_name": item.tool_name,
             "file_path": item.file_path,
             "action": item.action,
@@ -698,37 +743,38 @@ class RollbackManager:
                 continue
             detail = self._detail(row)
             file_path = self._public_path(row)
+            call_id = self._public_call_id(row)
             action = detail.get("action")
             attempt = self._open_attempt(row)
             if attempt is not None:
                 plan.append(RollbackPlanItem(
-                    row.id, row.call_id, row.tool_name, file_path, action,
+                    row.id, call_id, row.tool_name, file_path, action,
                     "unknown", getattr(attempt, "code", None) or "rollback_unverified",
                     self._receipt(row)))
                 continue
             receipt = self._receipt(row)
             if not receipt:
                 plan.append(RollbackPlanItem(
-                    row.id, row.call_id, row.tool_name, file_path, action,
+                    row.id, call_id, row.tool_name, file_path, action,
                     "unknown", "missing_receipt"))
                 continue
             writer = self._row_writer(row)
             if writer is None:
                 plan.append(RollbackPlanItem(
-                    row.id, row.call_id, row.tool_name, file_path, action,
+                    row.id, call_id, row.tool_name, file_path, action,
                     "unavailable", "workspace_unavailable", receipt))
                 continue
             try:
                 path, before, written = writer._read_receipt(receipt)
             except Exception:  # noqa: BLE001 - unreadable receipt is a conflict
                 plan.append(RollbackPlanItem(
-                    row.id, row.call_id, row.tool_name, file_path,
+                    row.id, call_id, row.tool_name, file_path,
                     action, "conflict", "rollback_conflict", receipt))
                 continue
             key = normcase(str(path))
             if key in unavailable:
                 plan.append(RollbackPlanItem(
-                    row.id, row.call_id, row.tool_name, file_path,
+                    row.id, call_id, row.tool_name, file_path,
                     action, "conflict", "rollback_conflict", receipt))
                 continue
             if key not in expected:
@@ -737,18 +783,18 @@ class RollbackManager:
                 except Exception:  # noqa: BLE001 - target cannot be inspected safely
                     unavailable.add(key)
                     plan.append(RollbackPlanItem(
-                        row.id, row.call_id, row.tool_name, file_path,
+                        row.id, call_id, row.tool_name, file_path,
                         action, "unavailable", "rollback_unavailable", receipt))
                     continue
                 expected[key] = current.fingerprint() if current is not None else None
             if expected[key] != written:
                 plan.append(RollbackPlanItem(
-                    row.id, row.call_id, row.tool_name, file_path,
+                    row.id, call_id, row.tool_name, file_path,
                     action, "conflict", "rollback_conflict", receipt))
                 continue
             expected[key] = before.fingerprint() if before is not None else None
             plan.append(RollbackPlanItem(
-                row.id, row.call_id, row.tool_name, file_path, action,
+                row.id, call_id, row.tool_name, file_path, action,
                 "ready", None, receipt))
         return plan
 
@@ -837,9 +883,18 @@ class RollbackManager:
                         status, code = "failed", "rollback_conflict"
                     elif item.status == "failed":
                         status = "failed"
-                    elif item.status in {"unavailable", "unknown",
-                                         "not_applied", "skipped"}:
+                    elif item.status == "unknown":
+                        # An unconfirmed write stays unknown: it is never
+                        # compensated and never reported as a safe skip.
+                        status = "unknown"
+                    elif item.status == "unavailable":
+                        status = "failed"
+                        code = code or "rollback_unavailable"
+                    elif item.status in {"not_applied", "skipped"}:
                         status = "skipped"
+                    else:
+                        status = "unknown"
+                        code = code or "unverified_write"
                     public.update({"status": status, "code": code})
                     self._safe_record(action_id, session_id, checkpoint, rollback_id,
                                       item, status, code, public)
@@ -919,6 +974,7 @@ class RollbackManager:
             "checkpoint_id": checkpoint.id,
             "seq": checkpoint.seq,
             "counts": summary["counts"],
+            "ok": summary["ok"],
             "results": [
                 {
                     "action_id": item["action_id"],
@@ -938,6 +994,7 @@ class RollbackManager:
             "reverted": summary["counts"]["reverted"],
             "failed": summary["counts"]["failed"],
             "skipped": summary["counts"]["skipped"],
+            "ok": summary["ok"],
         }
         try:
             if self._audit_sink is not None:
