@@ -1526,6 +1526,16 @@ test('browser: shared rounded selects keep labels, change events, keyboard, disa
   assert.equal(await evaluate('document.activeElement === document.querySelector(\'[name="provider"]\')'), true,
     'mouse commit keeps focus on the native select');
 
+  // The provider list is built from server-reported availability, so read the
+  // mounted order instead of assuming the legacy pair; keyboard navigation must
+  // land on whatever really follows the gateway (wrapping at the end).
+  const providerOrder = await evaluate(`[...document.querySelector('[name="provider"]').options]
+    .filter((option) => !option.disabled).map((option) => option.value)`);
+  const gatewayIndex = providerOrder.indexOf('custom-gateway');
+  assert.ok(gatewayIndex >= 0 && providerOrder.length > 1, JSON.stringify(providerOrder));
+  const nextProvider = providerOrder[(gatewayIndex + 1) % providerOrder.length];
+  assert.notEqual(nextProvider, 'custom-gateway', JSON.stringify(providerOrder));
+
   // Closed ArrowDown opens the shared listbox; ArrowDown/Enter commits like the
   // platform select and keeps the control focused.
   await evaluate('document.querySelector(\'[name="provider"]\').focus()');
@@ -1533,7 +1543,7 @@ test('browser: shared rounded selects keep labels, change events, keyboard, disa
   await until(() => expanded('[name="provider"]'), 'ArrowDown opens provider listbox');
   await pressKey('ArrowDown', 'ArrowDown', 40);
   await pressKey('Enter', 'Enter', 13);
-  assert.equal(await evaluate('document.querySelector(\'[name="provider"]\').value'), 'openai-compatible');
+  assert.equal(await evaluate('document.querySelector(\'[name="provider"]\').value'), nextProvider);
   assert.equal(await expanded('[name="provider"]'), false);
   assert.equal(await evaluate('document.activeElement === document.querySelector(\'[name="provider"]\')'), true,
     'keyboard commit keeps focus on the native select');

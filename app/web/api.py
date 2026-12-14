@@ -73,7 +73,8 @@ class ProfileRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, str_strip_whitespace=True)
     label: str = Field(min_length=1, max_length=80)
     model: str = Field(min_length=1, max_length=2048)
-    provider: Literal["openai-compatible", "custom-gateway"] | None = None
+    provider: Literal["openai-compatible", "custom-gateway",
+                      "openai", "deepseek", "claude"] | None = None
 
 
 class DecisionRequest(BaseModel):
