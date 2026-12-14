@@ -11,8 +11,10 @@ Redirects are never followed, environment proxies are ignored, credentials in
 URLs are refused, and both the response body and the timeout are bounded.  The
 timeout is a single monotonic deadline for the whole exchange, starting before
 name resolution, and it is enforced by the synchronous caller as well, so an
-uninterruptible system lookup cannot make a synchronous call overrun.  The tool
-is disabled by default; enabling it requires at least one allowed host.
+uninterruptible system lookup cannot make a synchronous call overrun.  Name
+resolution runs on a fixed pool of daemon threads with a bounded queue, and that
+pool is never joined, so an expired lookup cannot delay interpreter exit either.
+The tool is disabled by default; enabling it requires at least one allowed host.
 
 Tool-directory assembly and approval policy belong to the wiring layer.
 """
@@ -20,6 +22,7 @@ Tool-directory assembly and approval policy belong to the wiring layer.
 import asyncio
 import codecs
 import concurrent.futures
+import queue
 import re
 import threading
 import time
@@ -182,6 +185,96 @@ class HttpTool:
 _LOOP = None
 _LOOP_LOCK = threading.Lock()
 _SLOTS = threading.BoundedSemaphore(HTTP_MAX_CONCURRENT_REQUESTS)
+HTTP_MAX_RESOLVER_THREADS = 8
+HTTP_MAX_PENDING_RESOLVERS = 8
+
+
+class _ResolverExecutor(concurrent.futures.ThreadPoolExecutor):
+    """Bounded daemon-thread executor for blocking system name lookups.
+
+    ``concurrent.futures.thread`` registers every worker queue in a module-level
+    map and joins those workers during interpreter shutdown.  A system lookup
+    cannot be interrupted, so a plain ``ThreadPoolExecutor`` would still make a
+    process that has already given up on the lookup wait for it before exiting.
+    This subclass keeps the ``Executor`` interface that
+    ``loop.set_default_executor`` requires, but owns a fixed set of daemon
+    threads and a bounded queue and never joins them: cancelled lookups are
+    skipped, and a lookup that is still blocking dies with the interpreter.
+    """
+
+    def __init__(
+        self,
+        max_threads=HTTP_MAX_RESOLVER_THREADS,
+        max_pending=HTTP_MAX_PENDING_RESOLVERS,
+    ):
+        super().__init__(max_workers=max_threads, thread_name_prefix="http-resolver")
+        self._resolver_threads = max_threads
+        self._resolver_queue = queue.Queue(maxsize=max_pending)
+        self._resolver_lock = threading.Lock()
+        self._resolver_workers = []
+        self._resolver_closed = False
+
+    def submit(self, fn, /, *args, **kwargs):
+        with self._resolver_lock:
+            if self._resolver_closed:
+                raise RuntimeError("cannot schedule new futures after shutdown")
+            if not self._resolver_workers:
+                for index in range(self._resolver_threads):
+                    worker = threading.Thread(
+                        target=self._resolve_work,
+                        name=f"http-resolver-{index}",
+                        daemon=True,
+                    )
+                    worker.start()
+                    self._resolver_workers.append(worker)
+        future = concurrent.futures.Future()
+        try:
+            self._resolver_queue.put_nowait((future, fn, args, kwargs))
+        except queue.Full:
+            # Bounded admission: reject instead of growing resolver threads.
+            future.set_exception(
+                RuntimeError("too many name lookups are still running")
+            )
+        return future
+
+    def _resolve_work(self):
+        while True:
+            item = self._resolver_queue.get()
+            if item is None:
+                return
+            future, fn, args, kwargs = item
+            if not future.set_running_or_notify_cancel():
+                # A cancelled request must not run its lookup or its follow-up.
+                continue
+            try:
+                result = fn(*args, **kwargs)
+            except BaseException as error:  # noqa: BLE001 - relayed to the caller
+                future.set_exception(error)
+            else:
+                future.set_result(result)
+
+    def shutdown(self, wait=True, *, cancel_futures=False):
+        with self._resolver_lock:
+            if self._resolver_closed:
+                return
+            self._resolver_closed = True
+            workers = len(self._resolver_workers)
+        if cancel_futures:
+            while True:
+                try:
+                    item = self._resolver_queue.get_nowait()
+                except queue.Empty:
+                    break
+                if item is not None:
+                    item[0].cancel()
+        for _ in range(workers):
+            try:
+                self._resolver_queue.put_nowait(None)
+            except queue.Full:
+                break
+        # ``wait`` is deliberately ignored: joining a worker that is stuck in an
+        # uninterruptible lookup would reintroduce the interpreter-exit hang
+        # this pool exists to prevent.  The workers are daemons.
 
 
 def _background_loop():
@@ -204,14 +297,10 @@ def _background_loop():
             return loop
         loop = asyncio.new_event_loop()
         # The loop's default executor only ever runs blocking
-        # ``socket.getaddrinfo`` lookups.  Capping it keeps the resolver threads
-        # behind repeated timeouts bounded instead of growing with every call.
-        loop.set_default_executor(
-            concurrent.futures.ThreadPoolExecutor(
-                max_workers=HTTP_MAX_CONCURRENT_REQUESTS,
-                thread_name_prefix="http-resolver",
-            )
-        )
+        # ``socket.getaddrinfo`` lookups.  A fixed daemon-thread pool with a
+        # bounded queue keeps repeated timeouts from growing threads and, unlike
+        # ``ThreadPoolExecutor``, is not joined at interpreter shutdown.
+        loop.set_default_executor(_ResolverExecutor())
         ready = threading.Event()
 
         def serve():

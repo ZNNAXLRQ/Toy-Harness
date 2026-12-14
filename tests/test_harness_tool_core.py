@@ -9,6 +9,7 @@ import gc
 import os
 import socket
 import ssl
+import subprocess
 import sys
 import threading
 import time
@@ -546,6 +547,61 @@ def test_http_sync_call_stops_at_the_deadline_while_dns_is_blocked(http_server):
     # The late resolver answer must not start a request after the deadline.
     time.sleep(0.3)
     assert http_server.requests == []
+
+
+_DNS_EXIT_SCRIPT = """
+import socket
+import time
+
+from app.tools.http_tool import HttpTool
+
+
+def fake_getaddrinfo(host, port, *args, **kwargs):
+    time.sleep(2.5)
+    raise socket.gaierror("fake resolver failure")
+
+
+socket.getaddrinfo = fake_getaddrinfo
+tool = HttpTool(
+    ("review.invalid",), allowed_schemes=("http",), timeout=0.15, enabled=True
+)
+started = time.monotonic()
+result = tool.http_get("http://review.invalid/")
+print(f"{result.status} {result.data} {time.monotonic() - started:.3f}", flush=True)
+"""
+
+
+def test_expired_dns_lookup_does_not_block_process_exit():
+    process = subprocess.Popen(
+        [sys.executable, "-c", _DNS_EXIT_SCRIPT],
+        cwd=str(Path(__file__).resolve().parents[1]),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        line = process.stdout.readline()
+        returned = time.monotonic()
+        try:
+            process.wait(timeout=1.0)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=5)
+            pytest.fail("the process kept waiting for the expired name lookup")
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=5)
+        stderr = process.stderr.read()
+        process.stdout.close()
+        process.stderr.close()
+
+    after_return = time.monotonic() - returned
+    assert "timed out" in line.lower(), (line, stderr)
+    assert process.returncode == 0, (line, stderr)
+    # The fake lookup blocks for 2.5 seconds, so exiting well before that proves
+    # the expired lookup was not joined during interpreter shutdown.
+    assert after_return < 1.0, (line, stderr)
 
 
 async def test_http_registry_call_in_a_running_loop_stops_at_the_deadline(http_server):
