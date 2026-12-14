@@ -127,6 +127,7 @@ def workspace_view(row):
         "path_key": row.path_key,
         "default": bool(row.is_default),
         "is_default": bool(row.is_default),
+        "root": bool(getattr(row, "root", False)),
         "available": getattr(row, "available", None),
         "unavailable_reason": getattr(row, "unavailable_reason", None),
         "created_at": row.created_at,
@@ -147,14 +148,17 @@ class WorkspaceStore(Database):
     def _decorate(self, row):
         if row is None:
             return None
+        row.root = False
         try:
-            _canonical_directory(self.workspace, row.path)
+            target = _canonical_directory(self.workspace, row.path)
+            launch_root = _canonical_directory(self.workspace, ".")
         except WorkspaceError as exc:
             row.available = False
             row.unavailable_reason = exc.code
         else:
             row.available = True
             row.unavailable_reason = None
+            row.root = workspace_key(target) == workspace_key(launch_root)
         return row
 
     def _require_available(self, row):

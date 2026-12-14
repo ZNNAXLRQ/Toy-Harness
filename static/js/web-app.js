@@ -614,14 +614,31 @@ async function initChat(runtimeInfo) {
   const workspaceSelect = $('workspace-select');
   const workspaceNote = $('workspace-note');
   const workspaceRows = serverWorkspaces;
+  const defaultWorkspace = workspaceRows.find((workspace) => workspace.default) ?? null;
+  const rootWorkspace = workspaceRows.find((workspace) => workspace.root) ?? null;
+  // The empty option always omits workspace_id from the request.  With a
+  // server default that means "use the default"; without one it falls back to
+  // the launch root.  An explicitly selectable launch root uses its real
+  // registered id so choosing it is not mistaken for the server default.
   workspaceSelect.replaceChildren(
-    new Option('启动根目录（未指定工作区）', ''),
-    ...workspaceRows.map((workspace) =>
-      new Option(`${workspace.name}${workspace.default ? '（默认）' : ''} · ${workspace.path}`, workspace.id)));
-  // Only a real server default preselects a registered directory; without one
-  // the launch root stays selected so the request omits workspace_id.
-  const defaultWorkspaceId = workspaceRows.find((workspace) => workspace.default)?.id ?? '';
-  workspaceSelect.value = session?.workspace_id ?? defaultWorkspaceId;
+    new Option(defaultWorkspace
+      ? `使用服务端默认工作区（${defaultWorkspace.name}）`
+      : '启动根目录（未指定工作区）', ''),
+    ...workspaceRows.map((workspace) => {
+      const suffix = workspace.default ? '（默认）' : '';
+      const label = workspace.root
+        ? `启动根目录（${workspace.name}${suffix}） · ${workspace.path}`
+        : `${workspace.name}${suffix} · ${workspace.path}`;
+      return new Option(label, workspace.id);
+    }));
+  // Only a real server default preselects a registered directory for a new
+  // session; an existing server session keeps its own fixed workspace.
+  const defaultWorkspaceId = defaultWorkspace?.id ?? '';
+  const initialWorkspaceId = session?.server
+    ? (session.workspace_id ?? rootWorkspace?.id ?? '')
+    : defaultWorkspaceId;
+  workspaceSelect.value = [...workspaceSelect.options].some((option) => option.value === initialWorkspaceId)
+    ? initialWorkspaceId : '';
   // A created session's directory is fixed by the server; only a new (or
   // tab-local legacy) session may choose its workspace for the first server run.
   workspaceSelect.disabled = Boolean(session?.server) || workspaceRows.length === 0;

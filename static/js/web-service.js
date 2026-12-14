@@ -46,6 +46,7 @@ const subagentRow = (row) => typeof row?.id === 'string' && typeof row?.session_
 
 const workspaceRow = (row) => typeof row?.id === 'string' && typeof row?.name === 'string' &&
   typeof row?.path === 'string' && typeof row?.default === 'boolean' &&
+  (row.root === null || row.root === undefined || typeof row.root === 'boolean') &&
   (row.available === null || row.available === undefined || typeof row.available === 'boolean');
 
 const sessionRow = (row) => typeof row?.id === 'string' &&

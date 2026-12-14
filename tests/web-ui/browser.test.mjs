@@ -928,6 +928,50 @@ test('browser: detail history switches sessions, server titles persist and works
   assert.equal((await api(`/api/sessions/${createdBeta.id}`)).session.cwd.toLowerCase(),
     beta.toLowerCase());
 
+  // While alpha is still the default, the launch root remains explicitly
+  // selectable with its real workspace id, and choosing it must not silently
+  // fall back to the default subdirectory.
+  const launchRoot = workspaces.find((row) => row.path.toLowerCase() === launchWorkspace.toLowerCase());
+  assert.ok(launchRoot, 'the launch root is registered at startup');
+  await navigate('/html/index.html?mode=web#new-session', 'chat');
+  const initialOptions = await evaluate(`[...document.querySelector('#workspace-select').options]
+    .map((option) => ({ value: option.value, label: option.textContent }))`);
+  const autoOption = initialOptions.find((option) => option.value === '');
+  assert.match(autoOption.label, /使用服务端默认工作区/, 'empty value follows the server default');
+  assert.ok(initialOptions.some((option) => option.value === launchRoot.id && /启动根目录/.test(option.label)),
+    'registered launch root is an explicit option with its real id');
+  await evaluate(`(() => {
+    const select = document.querySelector('#workspace-select');
+    select.value = ${json(launchRoot.id)};
+    select.dispatchEvent(new Event('change'));
+  })()`);
+  const beforeExplicitRoot = new Set((await api('/api/sessions')).sessions.map((row) => row.id));
+  await submitPrompt('explicit launch root session');
+  const createdExplicitRoot = (await api('/api/sessions')).sessions
+    .find((row) => !beforeExplicitRoot.has(row.id));
+  assert.ok(createdExplicitRoot, 'the explicit launch-root prompt created a server session');
+  assert.notEqual(createdExplicitRoot.workspace_id, alphaRow.id);
+  assert.equal(createdExplicitRoot.workspace_id, launchRoot.id);
+  assert.equal((await api(`/api/sessions/${createdExplicitRoot.id}`)).session.cwd.toLowerCase(),
+    launchWorkspace.toLowerCase());
+
+  // The empty option itself keeps omitting workspace_id, so it follows the
+  // current server default while alpha is default.
+  await navigate('/html/index.html?mode=web#new-session', 'chat');
+  await evaluate(`(() => {
+    const select = document.querySelector('#workspace-select');
+    select.value = '';
+    select.dispatchEvent(new Event('change'));
+  })()`);
+  const beforeAutoDefault = new Set((await api('/api/sessions')).sessions.map((row) => row.id));
+  await submitPrompt('empty value follows server default');
+  const createdAutoDefault = (await api('/api/sessions')).sessions
+    .find((row) => !beforeAutoDefault.has(row.id));
+  assert.ok(createdAutoDefault, 'the empty-value prompt created a server session');
+  assert.equal(createdAutoDefault.workspace_id, alphaRow.id);
+  assert.equal((await api(`/api/sessions/${createdAutoDefault.id}`)).session.cwd.toLowerCase(),
+    alpha.toLowerCase());
+
   // Clearing the server default changes only new sessions; existing sessions
   // keep the directory fixed at creation.
   await navigate('/html/settings.html?mode=web&session=__none__', 'settings');
