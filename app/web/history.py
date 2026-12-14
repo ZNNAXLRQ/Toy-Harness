@@ -836,17 +836,42 @@ class PersistentApprovalStore:
 class SqliteSubagentRunStore:
     """``SubagentRunStore`` shape over the persisted ``subagent_runs`` table."""
 
-    def __init__(self, state: WebState, private_values_for=None):
+    def __init__(self, state: WebState, private_values_for=None,
+                 private_values_for_turn=None):
         self.state = state
         # The parent run's credential and endpoint are process-private.  They
         # are applied at this write boundary so a restart cannot expose a value
         # that only the owning process knew how to redact.
         self._private_values_for = private_values_for or (lambda session_id: ())
+        self._private_values_for_turn = (private_values_for_turn
+                                         or (lambda run_id: ()))
 
-    def _redact_json(self, session_id, text):
+    @staticmethod
+    def _parent_run_id(context_json):
+        try:
+            parsed = json.loads(context_json) if context_json else {}
+        except (TypeError, ValueError):
+            return None
+        if isinstance(parsed, dict):
+            return parsed.get("parent_run_id")
+        return None
+
+    def _values(self, session_id, parent_run_id=None):
+        """Session values plus the values locked by the owning parent turn."""
+
+        values = list(self._private_values_for(session_id) or ())
+        if parent_run_id:
+            values.extend(self._private_values_for_turn(parent_run_id) or ())
+        merged: list[str] = []
+        for value in values:
+            if isinstance(value, str) and value and value not in merged:
+                merged.append(value)
+        return tuple(merged)
+
+    def _redact_json(self, session_id, text, parent_run_id=None):
         if text is None:
             return None
-        values = tuple(self._private_values_for(session_id) or ())
+        values = self._values(session_id, parent_run_id)
         try:
             parsed = json.loads(text)
         except (TypeError, ValueError):
@@ -868,16 +893,18 @@ class SqliteSubagentRunStore:
 
     def save_run(self, run_id, session_id, *, parent_task_id=None, status="running",
                  context_json=None):
+        parent_run_id = self._parent_run_id(context_json)
         return self._wrap(self.state.save_run(
             run_id, session_id, parent_task_id=parent_task_id, status=status,
-            context_json=self._redact_json(session_id, context_json)))
+            context_json=self._redact_json(session_id, context_json, parent_run_id)))
 
     def update_run(self, run_id, *, status, result_json=None):
         row = self.state.load_run(run_id)
         session_id = row.session_id if row is not None else None
+        parent_run_id = self._parent_run_id(row.context_json) if row is not None else None
         return self._wrap(self.state.update_run(
             run_id, status=status,
-            result_json=self._redact_json(session_id, result_json)))
+            result_json=self._redact_json(session_id, result_json, parent_run_id)))
 
     def load_run(self, run_id):
         row = self.state.load_run(run_id)

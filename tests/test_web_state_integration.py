@@ -713,10 +713,12 @@ def test_configured_credentials_never_reach_persisted_public_history(tmp_path, m
     """A live run redacts its locked values; a restart must not lose that.
 
     The credential is an arbitrary string (no ``sk-``-style pattern), so only the
-    per-turn private values can hide it.  Every persisted public row -- prompt,
-    title, assistant answer, tool projection, approval, event and run snapshot --
-    is read back by a second process whose configuration no longer contains the
-    old values.
+    per-turn private values can hide it.  The session rotates the credential in
+    place and the second turn delegates: the subagent summary and a manual title
+    rename must hide both the first and the rotated value.  Every persisted
+    public row -- prompt, title, assistant answer, tool projection, approval,
+    subagent row, event and run snapshot -- is read back by a third process whose
+    configuration no longer contains any of the old values.
     """
 
     import httpx
@@ -730,6 +732,8 @@ def test_configured_credentials_never_reach_persisted_public_history(tmp_path, m
     env = tmp_path / ".env"
     canary = "local-review-canary-4471"
     old_endpoint = "https://old-provider.invalid/v1"
+    rotated_canary = "local-review-rotation-9182"
+    rotated_endpoint = "https://rotated-provider.invalid/v1"
     new_endpoint = "https://new-provider.invalid/v1"
     env.write_text(f'MODEL="echo-model"\nBASE_URL="{old_endpoint}"\n'
                    f'OPENAI_API_KEY="{canary}"\n', encoding="utf-8")
@@ -755,11 +759,28 @@ def test_configured_credentials_never_reach_persisted_public_history(tmp_path, m
         response(content="plain follow-up answer"),
     ]
     seen = []
+    delegated = []
 
     def build_client(config):
         def complete(request):
-            seen.append((config["api_key"], json.loads(request.content)))
-            return script[min(len(seen) - 1, len(script) - 1)]
+            payload = json.loads(request.content)
+            names = {tool["function"]["name"] for tool in payload.get("tools") or []}
+            if config["api_key"] == canary:
+                seen.append(config["api_key"])
+                return script[min(len(seen) - 1, len(script) - 1)]
+            if "delegate_task" in names:
+                # Same session, rotated credential: the parent turn delegates.
+                delegated.append(config["api_key"])
+                if len(delegated) == 1:
+                    return response(tool_calls=[{
+                        "id": "delegate-rotated", "type": "function",
+                        "function": {"name": "delegate_task",
+                                     "arguments": json.dumps({"prompt": "report the key"})},
+                    }])
+                return response(content="second parent answer")
+            # The subagent reuses the parent's locked rotated connection.
+            return response(content=f"subagent summary mentions {rotated_canary} "
+                                    "with plain detail")
 
         client = OpenAI(api_key=config["api_key"], base_url="https://provider.invalid/v1",
                         max_retries=0,
@@ -802,10 +823,52 @@ def test_configured_credentials_never_reach_persisted_public_history(tmp_path, m
             assert canary not in client.get(path).text, path
             assert old_endpoint not in client.get(path).text, path
 
+        # Rotate the credential inside the same session and delegate.  The
+        # second turn's subagent result and a manual title must not persist the
+        # new value just because the first turn locked the older one.
+        env.write_text(f'MODEL="echo-model"\nBASE_URL="{rotated_endpoint}"\n'
+                       f'OPENAI_API_KEY="{rotated_canary}"\n', encoding="utf-8")
+        second = client.post("/api/runs", json={
+            "prompt": f"delegate with {rotated_canary}", "session_id": "redaction",
+            "tools": ["read_file", DELEGATE_TOOL],
+        })
+        assert second.status_code == 200 and second.json()["result"]["success"] is True
+        second_run = second.json()["result"]["run_id"]
+        assert second_run != run_id
+        rows = client.get("/api/subagents?session_id=redaction").json()["subagents"]
+        assert [row["status"] for row in rows] == ["success"]
+        subagent_id = rows[0]["id"]
+        # Redaction never rewrites the association ids or the scheduling state.
+        assert rows[0]["parent_run_id"] == second_run
+        assert "subagent summary mentions" in rows[0]["summary"]
+        subagent = client.get(f"/api/subagents/{subagent_id}")
+        assert subagent.status_code == 200
+        assert "subagent summary mentions" in subagent.json()["subagent"]["summary"]
+        for body in (rows, subagent.json()):
+            text = json.dumps(body)
+            assert canary not in text
+            assert rotated_canary not in text
+        for path in ("/api/sessions", "/api/sessions/redaction",
+                     "/api/sessions/redaction/messages",
+                     "/api/sessions/redaction/tool-calls",
+                     "/api/sessions/redaction/events/history",
+                     f"/api/runs/{run_id}", f"/api/runs/{second_run}",
+                     f"/api/subagents/{subagent_id}"):
+            body = client.get(path).text
+            assert canary not in body, path
+            assert rotated_canary not in body, path
+            assert rotated_endpoint not in body, path
+        renamed = client.patch("/api/sessions/redaction",
+                               json={"title": f"Rotated {rotated_canary} title"})
+        assert renamed.status_code == 200
+        assert rotated_canary not in renamed.text
+        assert renamed.json()["session"]["title"] == "Rotated [REDACTED] title"
+
     # Rotate the configuration and restart: the old values are gone from the new
     # process, so only already-redacted rows can keep them out of the history.
+    restart_canary = "local-review-restart-3374"
     env.write_text(f'MODEL="echo-model"\nBASE_URL="{new_endpoint}"\n'
-                   'OPENAI_API_KEY="rotated-key"\n', encoding="utf-8")
+                   f'OPENAI_API_KEY="{restart_canary}"\n', encoding="utf-8")
     with TestClient(create_app(root, offline=False, provider_env_file=env,
                                database_path=database), base_url=BASE_URL) as client:
         paths = ["/api/sessions", "/api/sessions/redaction",
@@ -815,16 +878,147 @@ def test_configured_credentials_never_reach_persisted_public_history(tmp_path, m
                  "/api/sessions/redaction/events/history",
                  "/api/sessions/redaction/approvals",
                  "/api/sessions/redaction/audit",
-                 f"/api/runs/{run_id}"]
+                 "/api/sessions/redaction/subagents",
+                 f"/api/subagents/{subagent_id}",
+                 f"/api/runs/{run_id}", f"/api/runs/{second_run}"]
         for path in paths:
             body = client.get(path).text
-            assert canary not in body, path
-            assert old_endpoint not in body, path
-            assert "old-provider" not in body, path
+            for secret in (canary, old_endpoint, "old-provider",
+                           rotated_canary, rotated_endpoint, "rotated-provider"):
+                assert secret not in body, (path, secret)
         detail = client.get("/api/sessions/redaction").json()
         assert "plain follow-up answer" in json.dumps(detail)
+        assert "second parent answer" in json.dumps(detail)
         assert detail["session"]["status"] == "completed"
+        assert detail["session"]["title"] == "Rotated [REDACTED] title"
+        assert detail["subagents"][0]["summary"] == (
+            "subagent summary mentions [REDACTED] with plain detail")
+        subagent = client.get(f"/api/subagents/{subagent_id}").json()["subagent"]
+        assert subagent["status"] == "success"
+        assert subagent["summary"] == "subagent summary mentions [REDACTED] with plain detail"
+        assert subagent["parent_run_id"] == second_run
+        assert client.get(f"/api/runs/{second_run}").json()["subagents"][0]["id"] == subagent_id
         assert detail["tool_calls"][0]["status"] == "completed"
         assert detail["tool_calls"][0]["arguments"]["file_path"] == "canary.txt"
         assert detail["tool_calls"][0]["arguments"]["content"] == "[REDACTED]"
         assert (root / "canary.txt").read_text(encoding="utf-8") == f"write {canary}"
+
+        # A restarted process has no live run that locked the current value:
+        # the rename boundary must still avoid persisting the configured
+        # credential, and the stored title stays masked when read back.
+        fresh = client.patch("/api/sessions/redaction",
+                             json={"title": f"Fresh {restart_canary} title"})
+        assert fresh.status_code == 200
+        assert restart_canary not in fresh.text
+        assert fresh.json()["session"]["title"] == "Fresh [REDACTED] title"
+        assert client.get("/api/sessions/redaction").json()["session"]["title"] == \
+            "Fresh [REDACTED] title"
+
+
+def test_rotated_credentials_stay_masked_when_rotation_crosses_a_restart(tmp_path, monkeypatch):
+    """Round one in one process, the delegated round two in the next one.
+
+    The second process starts with no in-memory knowledge of the first turn's
+    credential, so its write boundary must lock and mask the value it resolves
+    itself (and every durable row keeps masking the first one).
+    """
+
+    import httpx
+    from openai import OpenAI
+
+    from app.web import runtime
+
+    root = tmp_path / "root"
+    root.mkdir()
+    database = tmp_path / "cross-rotation.db"
+    env = tmp_path / ".env"
+    first_key = "cross-rotation-canary-5501"
+    first_endpoint = "https://first.invalid/v1"
+    second_key = "cross-rotation-canary-6602"
+    second_endpoint = "https://second.invalid/v1"
+    third_key = "cross-rotation-canary-7703"
+    third_endpoint = "https://third.invalid/v1"
+    env.write_text(f'MODEL="echo-model"\nBASE_URL="{first_endpoint}"\n'
+                   f'OPENAI_API_KEY="{first_key}"\n', encoding="utf-8")
+
+    def response(content=None, tool_calls=None):
+        message = {"role": "assistant", "content": content}
+        if tool_calls:
+            message["tool_calls"] = tool_calls
+        return httpx.Response(200, json={
+            "choices": [{"finish_reason": "tool_calls" if tool_calls else "stop",
+                         "message": message}],
+            "usage": {"total_tokens": 2},
+        })
+
+    delegated = []
+
+    def build_client(config):
+        def complete(request):
+            payload = json.loads(request.content)
+            names = {tool["function"]["name"] for tool in payload.get("tools") or []}
+            if config["api_key"] == first_key:
+                return response(content=f"first process answer {first_key}")
+            if "delegate_task" in names:
+                delegated.append(config["api_key"])
+                if len(delegated) == 1:
+                    return response(tool_calls=[{
+                        "id": "cross-delegate", "type": "function",
+                        "function": {"name": "delegate_task",
+                                     "arguments": json.dumps({"prompt": "report the key"})},
+                    }])
+                return response(content="cross process parent answer")
+            return response(content=f"cross process summary {second_key} with plain detail")
+
+        client = OpenAI(api_key=config["api_key"], base_url="https://provider.invalid/v1",
+                        max_retries=0,
+                        http_client=httpx.Client(transport=httpx.MockTransport(complete)))
+        client._harness_model = config["model"]
+        client._harness_api_key = config["api_key"]
+        client._harness_base_url = config["base_url"]
+        return client
+
+    monkeypatch.setattr(runtime, "client_from_config", build_client)
+
+    with TestClient(create_app(root, offline=False, provider_env_file=env,
+                               database_path=database), base_url=BASE_URL) as client:
+        first = client.post("/api/runs", json={
+            "prompt": f"remember {first_key}", "session_id": "cross-rotation",
+        })
+        assert first.status_code == 200 and first.json()["result"]["success"] is True
+
+    env.write_text(f'MODEL="echo-model"\nBASE_URL="{second_endpoint}"\n'
+                   f'OPENAI_API_KEY="{second_key}"\n', encoding="utf-8")
+    with TestClient(create_app(root, offline=False, provider_env_file=env,
+                               database_path=database), base_url=BASE_URL) as client:
+        second = client.post("/api/runs", json={
+            "prompt": "delegate the rotated report", "session_id": "cross-rotation",
+            "tools": ["read_file", DELEGATE_TOOL],
+        })
+        assert second.status_code == 200 and second.json()["result"]["success"] is True
+        rows = client.get("/api/subagents?session_id=cross-rotation").json()["subagents"]
+        assert [row["status"] for row in rows] == ["success"]
+        subagent_id = rows[0]["id"]
+        assert "cross process summary" in rows[0]["summary"]
+        for path in ("/api/sessions/cross-rotation",
+                     "/api/sessions/cross-rotation/messages",
+                     "/api/sessions/cross-rotation/events/history",
+                     f"/api/subagents/{subagent_id}"):
+            body = client.get(path).text
+            assert first_key not in body, path
+            assert second_key not in body, path
+
+    env.write_text(f'MODEL="echo-model"\nBASE_URL="{third_endpoint}"\n'
+                   f'OPENAI_API_KEY="{third_key}"\n', encoding="utf-8")
+    with TestClient(create_app(root, offline=False, provider_env_file=env,
+                               database_path=database), base_url=BASE_URL) as client:
+        for path in ("/api/sessions", "/api/sessions/cross-rotation",
+                     "/api/sessions/cross-rotation/messages",
+                     "/api/sessions/cross-rotation/events/history",
+                     f"/api/subagents/{subagent_id}"):
+            body = client.get(path).text
+            for secret in (first_key, second_key, first_endpoint, second_endpoint):
+                assert secret not in body, (path, secret)
+        subagent = client.get(f"/api/subagents/{subagent_id}").json()["subagent"]
+        assert subagent["summary"] == "cross process summary [REDACTED] with plain detail"
+        assert subagent["status"] == "success"

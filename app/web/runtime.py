@@ -25,7 +25,12 @@ from app.state.persistence.workspaces import WorkspaceError
 from app.tools.registry import create_builtin_registry, validate_arguments
 from app.tools.workspace import Workspace
 
-from app.web.provider_settings import ENV_FILE, ProviderSettingsError, resolve_profile
+from app.web.provider_settings import (
+    ENV_FILE,
+    ProviderSettingsError,
+    effective_config,
+    resolve_profile,
+)
 from app.web.history import (
     PersistentApprovalStore,
     SqliteSubagentRunStore,
@@ -279,6 +284,23 @@ class _ConnectionSnapshot:
 def public_text(text, private_values=()):
     """Compatibility seam: the Web redaction helpers live in app.web.redaction."""
     return _public_text(text, private_values)
+
+
+def _merge_private(*groups) -> tuple:
+    """Union private values, deduplicated and in first-seen order.
+
+    A session can rotate its credential or endpoint between turns.  Every value
+    a turn ever locked stays in the session projection: a later turn's write
+    boundary must not lose the older masks, and a row written by the later turn
+    must hide the new value from an older run's read model too.
+    """
+
+    merged: list[str] = []
+    for group in groups:
+        for value in group or ():
+            if isinstance(value, str) and value and value not in merged:
+                merged.append(value)
+    return tuple(merged)
 
 
 
@@ -668,12 +690,20 @@ class Runtime:
         # mirrored into the persistent audit log below.
         self.subagent_approvals = ProcessApprovalStore()
         self.claims = WorkspaceClaims()
+        # Process-private redaction values, keyed by session and by owning turn.
+        # They are never persisted; every durable write is masked at its own
+        # boundary while this knowledge is still available.
+        self._private_lock = RLock()
+        self._session_private: dict[str, tuple[str, ...]] = {}
+        self._turn_private: dict[str, tuple[str, ...]] = {}
         self.subagents = SubagentService(
             self._build_subagent_provider,
             approvals=self.subagent_approvals,
             claims=self.claims,
-            run_store=SqliteSubagentRunStore(self.state,
-                                             private_values_for=self._private_values_for),
+            run_store=SqliteSubagentRunStore(
+                self.state,
+                private_values_for=self._private_values_for,
+                private_values_for_turn=self._private_values_for_turn),
             usage=self.state,
             audit_sink=self._record_subagent_audit,
         )
@@ -797,19 +827,26 @@ class Runtime:
         return public_events(events, registered_names, private_values)
 
     # --- subagent read models -----------------------------------------
+    def _subagent_private_values(self, row):
+        """Redaction values shared by a subagent row's session and owner turn."""
+
+        return _merge_private(self._private_values_for(row.session_id),
+                              self._private_values_for_turn(row.parent_run_id))
+
     def subagent_rows(self, session_id=None, *, parent_run_id=None):
-        return [public_subagent(row, self._private_values_for(row.session_id))
+        return [public_subagent(row, self._subagent_private_values(row))
                 for row in self.subagents.list_rows(session_id, parent_run_id=parent_run_id)]
 
     def subagent_row(self, run_id):
         row = self.subagents.get_row(run_id)
-        return public_subagent(row, self._private_values_for(row.session_id)) if row is not None else None
+        return (public_subagent(row, self._subagent_private_values(row))
+                if row is not None else None)
 
     def cancel_subagent(self, run_id):
         """Request cancellation of one process-local subagent run."""
 
         row = self.subagents.cancel(run_id)
-        return public_subagent(row, self._private_values_for(row.session_id))
+        return public_subagent(row, self._subagent_private_values(row))
 
     def directory_query(self, tools):
         run_id = uuid4().hex
@@ -954,11 +991,44 @@ class Runtime:
         return [self.approval_view(row) for row in rows]
 
     def _private_values_for(self, session_id):
+        """Every private value this process has locked for the session.
+
+        Older turns are kept even after they finished: a later turn may rotate
+        the credential, but the session's title, messages and subagent rows
+        still have to mask the values earlier turns locked.
+        """
+
+        with self._private_lock:
+            values = list(self._session_private.get(session_id, ()))
         with self._runs_lock:
             for run in self._runs.values():
                 if run.session_id == session_id:
-                    return run.private_values
-        return ()
+                    values.append(run.private_values)
+        return _merge_private(values)
+
+    def _private_values_for_turn(self, run_id):
+        """The values locked by one Web turn (empty in a restarted process)."""
+
+        with self._private_lock:
+            values = list(self._turn_private.get(run_id, ()))
+        with self._runs_lock:
+            run = self._runs.get(run_id)
+        if run is not None:
+            values.append(run.private_values)
+        return _merge_private(values)
+
+    def _remember_private_values(self, session_id, values, *, run_id=None):
+        """Merge one turn's locked values into the session projection."""
+
+        with self._private_lock:
+            session_values = _merge_private(
+                self._session_private.get(session_id, ()), values)
+            if session_values:
+                self._session_private[session_id] = session_values
+                if run_id is not None:
+                    self._turn_private[run_id] = _merge_private(
+                        self._turn_private.get(run_id, ()), session_values)
+        return session_values
 
     def list_audits(self, session_id=None, *, limit=100):
         merged = {}
@@ -1091,14 +1161,21 @@ class Runtime:
                     directory = self.state.session_directory(session_id)
                 except Exception:
                     raise RunConflict("session directory is unavailable") from None
+            # The first accepted non-empty prompt created the session.  Every
+            # later turn merges its freshly locked credential/endpoint into the
+            # session projection, so this turn's writes and the earlier runs'
+            # read models mask both the old and the new values.
+            session_values = self._remember_private_values(session_id, private_values)
             tools = self.tools_for(selected_tools, permission, workspace=directory)
-            tools.private_values = private_values
+            tools.private_values = session_values
             started = self.state.start_turn(session_id, compose_prompt(prompt, snapshot),
-                                            private_values)
+                                            session_values)
             run_id = started.turn_id
+            session_values = self._remember_private_values(
+                session_id, session_values, run_id=run_id)
             recorder = self.state.turn_recorder(
                 session_id, run_id, self._provider_name(provider),
-                self._resolved_model(provider, profile), private_values)
+                self._resolved_model(provider, profile), session_values)
             engine = WebTurnEngine(
                 run_id=run_id,
                 session_id=session_id,
@@ -1112,7 +1189,7 @@ class Runtime:
             )
             now = int(time.time() * 1000)
             run = WebRun(run_id, session_id, prompt, tools, engine, provider, client,
-                         private_values, "running", now, now, outcome=None, on_event=on_event,
+                         session_values, "running", now, now, outcome=None, on_event=on_event,
                          permission=permission, profile=profile, attachments=snapshot)
             # The parent client, its approval resume and every subagent it starts
             # share this run's locked connection snapshot; editing the managed
@@ -1389,13 +1466,33 @@ class Runtime:
                 private_values=self._private_values_for(row.id)))
         return result
 
+    def _configured_private_values(self):
+        """The credential/endpoint currently configured for the host.
+
+        A manual title can be submitted by a restarted process that has no live
+        run to learn the rotated credential from.  The settings file is then the
+        only remaining place that still knows it, so the rename boundary masks
+        the current value too.  Nothing is persisted from this snapshot.
+        """
+
+        if self.offline:
+            return ()
+        try:
+            config = effective_config(self.provider_env_file or ENV_FILE)
+        except Exception:  # noqa: BLE001 - missing settings simply mask nothing
+            return ()
+        return tuple(value for value in (config.get("api_key"), config.get("base_url"))
+                     if isinstance(value, str) and value)
+
     def rename_session(self, session_id, title):
         if not isinstance(title, str) or not title.strip() or len(title.strip()) > 200:
             raise ValueError("invalid session title")
         cleaned = title.strip()
         if any(ord(char) < 0x20 or ord(char) == 0x7F for char in cleaned):
             raise ValueError("invalid session title")
-        cleaned = self.public_text(cleaned, self._private_values_for(session_id))
+        values = _merge_private(self._private_values_for(session_id),
+                                self._configured_private_values())
+        cleaned = self.public_text(cleaned, values)
         self.state.update_session(session_id, title=cleaned)
         return self.session_snapshot(session_id)["session"]
 
