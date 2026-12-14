@@ -84,6 +84,88 @@ def test_static_runtime_and_registry_directory(tmp_path):
         }
 
 
+def test_workspace_registry_routes_register_rename_and_default(tmp_path):
+    alpha = tmp_path / "alpha"
+    beta = tmp_path / "beta"
+    alpha.mkdir()
+    beta.mkdir()
+    outside = tmp_path.parent / "outside-workspace"
+    outside.mkdir(exist_ok=True)
+
+    with client_for(tmp_path) as client:
+        launch = client.get("/api/workspaces").json()["workspaces"]
+        assert [row["path"] for row in launch] == [str(tmp_path.resolve())]
+        assert launch[0]["default"] is False
+
+        created = client.post("/api/workspaces",
+                              json={"path": "alpha", "name": "Alpha workspace"})
+        assert created.status_code == 200
+        alpha_row = created.json()["workspace"]
+        assert alpha_row["path"] == str(alpha.resolve())
+        assert alpha_row["name"] == "Alpha workspace"
+        assert alpha_row["default"] is False
+        assert alpha_row["available"] is True
+        # Registering the same canonical directory is idempotent.
+        again = client.post("/api/workspaces", json={"path": "alpha"})
+        assert again.status_code == 200
+        assert again.json()["workspace"]["id"] == alpha_row["id"]
+        assert again.json()["workspace"]["name"] == "Alpha workspace"
+        beta_row = client.post("/api/workspaces",
+                               json={"path": "beta", "name": "Beta"}).json()["workspace"]
+
+        renamed = client.patch(f"/api/workspaces/{alpha_row['id']}",
+                               json={"name": "  Alpha renamed  "})
+        assert renamed.status_code == 200
+        assert renamed.json()["workspace"]["name"] == "Alpha renamed"
+        assert client.patch(f"/api/workspaces/{alpha_row['id']}",
+                            json={"name": "   "}).status_code == 422
+        assert client.patch("/api/workspaces/missing",
+                            json={"name": "n" }).status_code == 404
+
+        assert client.post("/api/workspaces", json={"path": "../outside"}).status_code == 422
+        assert client.post("/api/workspaces", json={"path": str(outside)}).status_code == 422
+        assert client.post("/api/workspaces", json={"path": "missing"}).status_code == 422
+
+        selected = client.post(f"/api/workspaces/{alpha_row['id']}/default", json={})
+        assert selected.status_code == 200
+        assert selected.json()["workspace"]["default"] is True
+        listing = {row["id"]: row for row in
+                   client.get("/api/workspaces").json()["workspaces"]}
+        assert listing[alpha_row["id"]]["default"] is True
+        assert listing[beta_row["id"]]["default"] is False
+
+        # The default is real: a new session without an explicit workspace id
+        # is created in the registered default directory.
+        run = client.post("/api/runs", json={
+            "prompt": "default workspace run", "session_id": "default-run",
+            "tools": []}).json()
+        assert run["result"]["success"] is True
+        detail = client.get("/api/sessions/default-run").json()
+        assert detail["session"]["cwd"] == str(alpha.resolve())
+        assert detail["session"]["workspace_id"] == alpha_row["id"]
+        # An explicit workspace still wins over the default.
+        explicit = client.post("/api/runs", json={
+            "prompt": "beta workspace run", "session_id": "beta-run",
+            "workspace_id": beta_row["id"], "tools": []}).json()
+        assert explicit["result"]["success"] is True
+        assert client.get("/api/sessions/beta-run").json()["session"]["cwd"] == str(
+            beta.resolve())
+        grouped = {row["id"]: [item["id"] for item in row["sessions"]]
+                   for row in client.get("/api/workspaces").json()["workspaces"]}
+        assert grouped[alpha_row["id"]] == ["default-run"]
+        assert grouped[beta_row["id"]] == ["beta-run"]
+
+        cleared = client.delete(f"/api/workspaces/{alpha_row['id']}/default")
+        assert cleared.status_code == 200
+        assert cleared.json()["cleared"] is True
+        assert cleared.json()["default_workspace"] is None
+        assert client.delete("/api/workspaces/missing/default").status_code == 404
+        # Idempotent for an existing non-default row.
+        assert client.delete(f"/api/workspaces/{alpha_row['id']}/default").json()[
+            "cleared"] is False
+        assert client.get("/api/sessions").json()["sessions"][0]["workspace_id"]
+
+
 def test_session_queries_use_the_real_history_contract(tmp_path):
     with client_for(tmp_path) as client:
         listed = client.get("/api/sessions")

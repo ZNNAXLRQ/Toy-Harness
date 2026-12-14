@@ -417,11 +417,13 @@ test('browser: real Web lifecycle, search navigation, current-session settings a
 }, async (t) => {
   assert.equal(typeof WebSocket, 'function', 'Browser acceptance requires Node.js 22+');
   const executable = browserExecutable();
-  const { origin } = await offlineServer(t);
+  const { origin, workspace: launchWorkspace } = await offlineServer(t);
   const { tab, exceptions, requests } = await browser(t, executable);
   const run = await tab();
   const evaluate = (expression) => evaluateIn(run, expression);
   const text = (selector) => evaluate(`document.querySelector(${JSON.stringify(selector)})?.textContent ?? ''`);
+  const api = async (path) => (await fetch(`${origin}${path}`)).json();
+  const json = (value) => JSON.stringify(value);
   const ready = (page) => until(() => evaluate(`document.querySelector('#page[data-page="${page}"]:not([hidden])[aria-busy="false"]') !== null`), page);
   const navigate = async (path, page) => { await run('Page.navigate', { url: `${origin}${path}` }); await ready(page); };
   const settled = () => until(() => evaluate('!document.querySelector("#send").disabled'), 'run settled');
@@ -482,6 +484,7 @@ test('browser: real Web lifecycle, search navigation, current-session settings a
   const history = await evaluate('JSON.parse(sessionStorage.getItem("toy-harness.web.sessions.v3"))');
   assert.equal(history.web.length, 1);
   assert.equal(history.web[0].id, sessionId);
+  assert.equal(await evaluate('document.querySelector(\"#session-history a\").dataset.sessionSource'), 'server');
   assert.equal(history.web[0].turns[0].prompt, 'first real message');
   // DSH-style first-prompt naming: the browser derives a short title from the
   // first non-empty user message without a model request.
@@ -642,16 +645,17 @@ test('browser: real Web lifecycle, search navigation, current-session settings a
   assert.ok(requests.some(({ url }) => url === `${origin}/api/runtime`));
 });
 
-test('browser: detail history switches sessions, first-prompt titles persist and workspace preferences stay browser-only', {
+test('browser: detail history switches sessions, server titles persist and workspaces stay effective', {
   timeout: 240_000,
 }, async (t) => {
   assert.equal(typeof WebSocket, 'function', 'Browser acceptance requires Node.js 22+');
-  const { origin } = await offlineServer(t);
+  const { origin, workspace: launchWorkspace } = await offlineServer(t);
   const { tab, exceptions } = await browser(t, browserExecutable());
   const run = await tab();
   const evaluate = (expression) => evaluateIn(run, expression);
   const text = (selector) => evaluate(`document.querySelector(${JSON.stringify(selector)})?.textContent ?? ''`);
   const json = (value) => JSON.stringify(value);
+  const api = async (path) => (await fetch(`${origin}${path}`)).json();
   const ready = (page) => until(() => evaluate(`document.querySelector('#page[data-page="${page}"]:not([hidden])[aria-busy="false"]') !== null`), page);
   const navigate = async (path, page) => { await run('Page.navigate', { url: `${origin}${path}` }); await ready(page); };
   const settled = () => until(() => evaluate('!document.querySelector("#send").disabled'), 'run settled');
@@ -684,6 +688,23 @@ test('browser: detail history switches sessions, first-prompt titles persist and
   data = await store();
   assert.equal(data.web.find((session) => session.id === secondId).title, 'Triage flaky tests');
   assert.equal(data.web.find((session) => session.id === secondId).title_source, 'auto');
+
+  // A second tab has its own (empty) tab storage.  The server list still shows
+  // both sessions and a deep link restores the durable transcript.
+  const secondRun = await tab();
+  const evaluateSecond = (expression) => evaluateIn(secondRun, expression);
+  const secondText = (selector) => evaluateSecond(`document.querySelector(${JSON.stringify(selector)})?.textContent ?? ''`);
+  await secondRun('Page.navigate', { url: `${origin}/html/index.html?mode=web&session=${encodeURIComponent(firstId)}` });
+  await until(() => evaluateSecond('document.querySelector(\'#page[data-page="chat"]:not([hidden])[aria-busy="false"]\') !== null'), 'second tab chat');
+  assert.equal(await evaluateSecond('sessionStorage.getItem("toy-harness.web.sessions.v3")'), null,
+    'another tab starts without the first tab\'s local transcript');
+  await until(() => evaluateSecond('document.querySelectorAll("#session-history a[data-session-source=\\"server\\"]").length === 2'),
+    'second tab lists server sessions');
+  assert.match(await secondText('#chat-stream'), /Plan release checklist/);
+  assert.match(await secondText('#chat-stream'), /and add a follow-up task/);
+  await evaluateSecond(`document.querySelector('#session-history a[data-session-id="${secondId}"]').click()`);
+  await until(() => evaluateSecond(`new URL(location.href).searchParams.get('session') === ${json(secondId)}`), 'second tab session switch');
+  await until(() => secondText('#chat-stream').then((value) => value.includes('Triage flaky tests')), 'second tab restored session');
 
   // Without a session parameter the detail page keeps its empty state while the
   // left history column remains the switcher.
@@ -818,59 +839,177 @@ test('browser: detail history switches sessions, first-prompt titles persist and
   assert.equal(legacy.title_source, 'auto');
   assert.equal(legacy.turns.length, 3);
 
-  // Browser workspace preferences: default plus per-session override, displayed
-  // with the override -> default priority and never claimed to be effective.
-  const defaultPath = 'D:\\projects\\default';
-  const overridePath = 'D:\\projects\\override';
-  await navigate(`/html/sessions.html?mode=web&session=${encodeURIComponent(firstId)}`, 'sessions');
-  assert.equal(await evaluate('document.querySelector("#workspace-session").disabled'), false);
-  await evaluate(`(() => {
-    document.querySelector('#workspace-default').value = ${json(defaultPath)};
-    document.querySelector('#workspace-session').value = ${json(overridePath)};
-    document.querySelector('#workspace-form').requestSubmit();
-  })()`);
-  await until(() => text('#workspace-precedence').then((value) => value.includes(overridePath)), 'workspace preference saved');
-  assert.match(await text('#workspace-precedence'), /当前会话覆盖 → 默认工作区/);
-  assert.match(await text('#workspace-precedence'), /否：浏览器偏好不会提交到运行请求/);
-  assert.match(await text('#workspace-runtime'), /--workspace/);
-  assert.match(await text('#workspace-runtime'), /不会提交到运行或继续请求/);
-  assert.deepEqual(await evaluate('JSON.parse(localStorage.getItem("toy-harness.web.workspace.v1"))'),
-    { default: defaultPath, sessions: { [firstId]: overridePath } });
-  assert.equal(await evaluate('sessionStorage.getItem("toy-harness.web.workspace.v1")'), null);
-
-  await evaluate('document.querySelector("#workspace-clear-session").click()');
-  await until(() => text('#workspace-precedence').then((value) => value.includes(defaultPath) &&
-    !value.includes(overridePath)), 'session override cleared');
-  assert.equal(await evaluate('document.querySelector("#workspace-session").value'), '');
-  assert.match(await text('#workspace-precedence'), /偏好来源默认工作区/);
-  await run('Page.reload');
-  await ready('sessions');
-  assert.equal(await evaluate('document.querySelector("#workspace-default").value'), defaultPath);
-  assert.match(await text('#workspace-precedence'), /偏好来源默认工作区/);
-  await evaluate('document.querySelector("#workspace-clear-default").click()');
-  await until(() => text('#workspace-precedence').then((value) => value.includes('未设置')), 'default workspace cleared');
-  assert.equal(await evaluate('document.querySelector("#workspace-clear-default").disabled'), true);
-
-  // The settings page offers the same browser-only controls beside runtime facts.
+  // Server workspace registry: registering, renaming and choosing the default
+  // all go through SQLite, and the default really decides a new session's dir.
+  const alpha = join(launchWorkspace, 'alpha');
+  const beta = join(launchWorkspace, 'beta');
+  await mkdir(alpha, { recursive: true });
+  await mkdir(beta, { recursive: true });
   await navigate(`/html/settings.html?mode=web&session=${encodeURIComponent(firstId)}`, 'settings');
   await evaluate('document.querySelector("#runtime-tab").click()');
   await until(() => evaluate('document.querySelector("#runtime-panel").checkVisibility()'), 'runtime tab');
-  const settingsPath = 'D:\\projects\\settings';
-  await evaluate(`(() => {
-    document.querySelector('#workspace-default').value = ${json(settingsPath)};
-    document.querySelector('#workspace-form').requestSubmit();
+  assert.match(await text('#workspace-runtime'), /服务端/);
+  assert.match(await text('#workspace-precedence'), /默认工作区/);
+  const registerWorkspace = async (path, name) => evaluate(`(() => {
+    document.querySelector('#workspace-path').value = ${json(path)};
+    document.querySelector('#workspace-name').value = ${json(name)};
+    document.querySelector('#workspace-register-form').requestSubmit();
   })()`);
-  await until(() => evaluate(`JSON.parse(localStorage.getItem("toy-harness.web.workspace.v1")).default === ${json(settingsPath)}`),
-    'settings workspace preference saved');
-  assert.match(await text('#workspace-precedence'), /偏好来源默认工作区/);
-  assert.match(await text('#workspace-runtime'), /--workspace/);
-  assert.match(await text('#workspace-precedence'), /否：浏览器偏好不会提交到运行请求/);
+  await registerWorkspace('alpha', 'Alpha workspace');
+  await until(() => text('#workspace-list').then((value) => value.includes('Alpha workspace')), 'alpha registered');
+  await registerWorkspace('beta', 'Beta workspace');
+  await until(() => text('#workspace-list').then((value) => value.includes('Beta workspace')), 'beta registered');
+  let workspaces = (await api('/api/workspaces')).workspaces;
+  const alphaRow = workspaces.find((row) => row.path.toLowerCase() === alpha.toLowerCase());
+  const betaRow = workspaces.find((row) => row.path.toLowerCase() === beta.toLowerCase());
+  assert.ok(alphaRow && betaRow, 'both workspaces are in the server registry');
 
-  // A saved preference does not rename an existing session.
+  await evaluate(`(() => {
+    const select = document.querySelector('#workspace-select');
+    select.value = ${json(alphaRow.id)};
+    select.dispatchEvent(new Event('change'));
+    document.querySelector('#workspace-rename').value = 'Alpha renamed';
+    document.querySelector('#workspace-rename-form').requestSubmit();
+  })()`);
+  await until(() => text('#workspace-list').then((value) => value.includes('Alpha renamed')), 'workspace renamed');
+  assert.match(await text('#workspace-list'), /Alpha renamed/);
+  assert.match(await text('#session-history'), /Alpha renamed/, 'sidebar reflects the server workspace name');
+
+  await evaluate(`(() => {
+    const select = document.querySelector('#workspace-select');
+    select.value = ${json(alphaRow.id)};
+    select.dispatchEvent(new Event('change'));
+    document.querySelector('#workspace-set-default').click();
+  })()`);
+  await until(async () => (await api('/api/workspaces')).workspaces
+    .find((row) => row.id === alphaRow.id)?.default === true, 'server default workspace');
+  await until(() => evaluate(`document.querySelector('[data-workspace-id="${alphaRow.id}"]').textContent.includes('默认')`),
+    'default badge');
+
+  // A new session preselects the server default, and the accepted first prompt
+  // is created in that directory unless the composer explicitly switches.
+  const submitPrompt = async (prompt) => {
+    await evaluate(`document.querySelector('#message').value = ${json(prompt)};
+      document.querySelector('#composer').requestSubmit()`);
+    await until(() => text('#chat-stream').then((value) => value.includes(prompt)), 'prompt rendered');
+    await settled();
+  };
+  await navigate('/html/index.html?mode=web#new-session', 'chat');
+  await until(() => evaluate(`document.querySelector('#workspace-select').value === ${json(alphaRow.id)}`),
+    'default workspace preselected');
+  assert.equal(await evaluate('document.querySelector("#workspace-select").disabled'), false);
+  const beforeDefault = new Set((await api('/api/sessions')).sessions.map((row) => row.id));
+  await submitPrompt('default workspace session');
+  const createdDefault = (await api('/api/sessions')).sessions
+    .find((row) => !beforeDefault.has(row.id));
+  assert.ok(createdDefault, 'the default-workspace prompt created a server session');
+  assert.equal(createdDefault.workspace_id, alphaRow.id);
+  const createdDefaultDetail = await api(`/api/sessions/${createdDefault.id}`);
+  assert.equal(createdDefaultDetail.session.cwd.toLowerCase(), alpha.toLowerCase());
+  assert.equal(await evaluate('document.querySelector("#workspace-select").disabled'), true,
+    'a created session keeps its fixed directory');
+  assert.match(await text('#session-history'), /Alpha renamed/);
+  assert.match(await text('#session-history'), /default workspace/);
+
+  // Explicitly switching the composer workspace is also real: the next session
+  // is created in beta even while alpha remains the server default.
+  await navigate('/html/index.html?mode=web#new-session', 'chat');
+  await evaluate(`(() => {
+    const select = document.querySelector('#workspace-select');
+    select.value = ${json(betaRow.id)};
+    select.dispatchEvent(new Event('change'));
+  })()`);
+  const beforeBeta = new Set((await api('/api/sessions')).sessions.map((row) => row.id));
+  await submitPrompt('beta workspace session');
+  const createdBeta = (await api('/api/sessions')).sessions
+    .find((row) => !beforeBeta.has(row.id));
+  assert.ok(createdBeta);
+  assert.equal(createdBeta.workspace_id, betaRow.id);
+  assert.equal((await api(`/api/sessions/${createdBeta.id}`)).session.cwd.toLowerCase(),
+    beta.toLowerCase());
+
+  // While alpha is still the default, the launch root remains explicitly
+  // selectable with its real workspace id, and choosing it must not silently
+  // fall back to the default subdirectory.
+  const launchRoot = workspaces.find((row) => row.path.toLowerCase() === launchWorkspace.toLowerCase());
+  assert.ok(launchRoot, 'the launch root is registered at startup');
+  await navigate('/html/index.html?mode=web#new-session', 'chat');
+  const initialOptions = await evaluate(`[...document.querySelector('#workspace-select').options]
+    .map((option) => ({ value: option.value, label: option.textContent }))`);
+  const autoOption = initialOptions.find((option) => option.value === '');
+  assert.match(autoOption.label, /使用服务端默认工作区/, 'empty value follows the server default');
+  assert.ok(initialOptions.some((option) => option.value === launchRoot.id && /启动根目录/.test(option.label)),
+    'registered launch root is an explicit option with its real id');
+  await evaluate(`(() => {
+    const select = document.querySelector('#workspace-select');
+    select.value = ${json(launchRoot.id)};
+    select.dispatchEvent(new Event('change'));
+  })()`);
+  const beforeExplicitRoot = new Set((await api('/api/sessions')).sessions.map((row) => row.id));
+  await submitPrompt('explicit launch root session');
+  const createdExplicitRoot = (await api('/api/sessions')).sessions
+    .find((row) => !beforeExplicitRoot.has(row.id));
+  assert.ok(createdExplicitRoot, 'the explicit launch-root prompt created a server session');
+  assert.notEqual(createdExplicitRoot.workspace_id, alphaRow.id);
+  assert.equal(createdExplicitRoot.workspace_id, launchRoot.id);
+  assert.equal((await api(`/api/sessions/${createdExplicitRoot.id}`)).session.cwd.toLowerCase(),
+    launchWorkspace.toLowerCase());
+
+  // The empty option itself keeps omitting workspace_id, so it follows the
+  // current server default while alpha is default.
+  await navigate('/html/index.html?mode=web#new-session', 'chat');
+  await evaluate(`(() => {
+    const select = document.querySelector('#workspace-select');
+    select.value = '';
+    select.dispatchEvent(new Event('change'));
+  })()`);
+  const beforeAutoDefault = new Set((await api('/api/sessions')).sessions.map((row) => row.id));
+  await submitPrompt('empty value follows server default');
+  const createdAutoDefault = (await api('/api/sessions')).sessions
+    .find((row) => !beforeAutoDefault.has(row.id));
+  assert.ok(createdAutoDefault, 'the empty-value prompt created a server session');
+  assert.equal(createdAutoDefault.workspace_id, alphaRow.id);
+  assert.equal((await api(`/api/sessions/${createdAutoDefault.id}`)).session.cwd.toLowerCase(),
+    alpha.toLowerCase());
+
+  // Clearing the server default changes only new sessions; existing sessions
+  // keep the directory fixed at creation.
+  await navigate('/html/settings.html?mode=web&session=__none__', 'settings');
+  await evaluate('document.querySelector("#runtime-tab").click()');
+  await until(() => evaluate('document.querySelector("#runtime-panel").checkVisibility()'), 'runtime tab');
+  await evaluate('document.querySelector("#workspace-clear-default").click()');
+  await until(async () => (await api('/api/workspaces')).workspaces
+    .every((row) => row.default === false), 'default workspace cleared');
+  await until(() => evaluate('document.querySelector("#workspace-clear-default").disabled'), 'clear default disabled');
+  assert.equal((await api(`/api/sessions/${firstId}`)).session.cwd.toLowerCase(),
+    launchWorkspace.toLowerCase(), 'an existing session keeps its directory');
+
+  // Without a server default a new session keeps the launch root option selected
+  // and omits workspace_id, so the server falls back to the real launch root.
+  await navigate('/html/index.html?mode=web#new-session', 'chat');
+  assert.equal(await evaluate('document.querySelector("#workspace-select").value'), '',
+    'no server default leaves the launch root option selected');
+  assert.equal(await evaluate('document.querySelector("#workspace-select").disabled'), false);
+  const beforeRoot = new Set((await api('/api/sessions')).sessions.map((row) => row.id));
+  await submitPrompt('session after clearing workspace default');
+  const createdRoot = (await api('/api/sessions')).sessions
+    .find((row) => !beforeRoot.has(row.id));
+  assert.ok(createdRoot, 'the launch-root prompt created a server session');
+  const launchRootRow = workspaces.find((row) =>
+    row.path.toLowerCase() === launchWorkspace.toLowerCase());
+  assert.equal(createdRoot.workspace_id,
+    launchRootRow?.id ?? null, 'the new session belongs to the launch root, not a registered default');
+  assert.equal((await api(`/api/sessions/${createdRoot.id}`)).session.cwd.toLowerCase(),
+    launchWorkspace.toLowerCase());
+
   await navigate(`/html/index.html?mode=web&session=${encodeURIComponent(firstId)}`, 'chat');
-  await send('message after saving preferences');
-  data = await store();
-  assert.equal(data.web.find((session) => session.id === firstId).title, 'Manual release plan');
+  assert.match(await text('#chat-session'), /Manual release plan/);
+  const firstWorkspaceId = (await api(`/api/sessions/${firstId}`)).session.workspace_id ?? '';
+  assert.equal(await evaluate('document.querySelector("#workspace-select").value'),
+    firstWorkspaceId, 'an existing session shows its own fixed workspace');
+  assert.equal(await evaluate('document.querySelector("#workspace-select").disabled'), true);
+  const stored = await evaluate('JSON.parse(sessionStorage.getItem("toy-harness.web.sessions.v3"))');
+  assert.equal(stored.web.find((session) => session.id === firstId).title, 'Manual release plan');
 
   // The detail page still fits a narrow viewport with the history column, the
   // title-row chat link and the workspace card all reachable.
@@ -880,7 +1019,7 @@ test('browser: detail history switches sessions, first-prompt titles persist and
     fits: document.documentElement.scrollWidth <= innerWidth,
     history: document.querySelector('#session-history').checkVisibility(),
     chatLink: document.querySelector('#session-chat-link').checkVisibility(),
-    workspace: document.querySelector('#workspace-form').checkVisibility(),
+    workspace: document.querySelector('#workspace-runtime').checkVisibility(),
     offenders: [...document.querySelectorAll('#page *')].filter((node) => {
       const rect = node.getBoundingClientRect();
       return rect.width > 0 && rect.right > innerWidth + 0.5;
@@ -1131,16 +1270,25 @@ test('browser: an explicit shared database survives a restart while a new run st
   const second = await offlineServer(t, { database, workspace: first.workspace,
     port: first.port });
   assert.deepEqual(await sessionIds(second.origin), [sessionId]);
+  // The tab still has its old local transcript; clearing it proves the restored
+  // conversation comes from SQLite, not from browser storage.
+  await evaluate('sessionStorage.clear()');
   try {
-    await navigate(second.origin,
-      `/html/index.html?mode=web&session=${encodeURIComponent(sessionId)}`, 'chat');
+    await navigate(second.origin, '/html/index.html?mode=web', 'chat');
   } catch (error) {
     const reason = await evaluate('document.querySelector("#error")?.textContent ?? ""')
       .catch(() => '');
     throw new Error(`${error.message} :: ${reason}`);
   }
+  await until(() => evaluate('document.querySelectorAll("#session-history a[data-session-source=server]").length === 1'),
+    'restarted server session is listed');
   await until(() => text('#chat-stream').then((value) => value.includes('Offline demonstration finished')),
     'restarted history is readable');
+  assert.match(await text('#chat-stream'), /restart history prompt/);
+  assert.equal(await evaluate('sessionStorage.getItem("toy-harness.web.sessions.v3")'), null,
+    'reading server history does not write a tab transcript');
+  assert.equal(await evaluate('document.querySelector("#session-history a[aria-current=page]")?.dataset.sessionId'),
+    sessionId, 'the newest server session is opened without a tab-local record');
 
   // A run that did not share that file never sees the restarted history.
   const third = await offlineServer(t);

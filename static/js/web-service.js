@@ -19,6 +19,9 @@ const errors = new Map([
   ['approval_required', '本轮需要人工审批后才能继续。'],
   ['not_found', '找不到请求的运行或审批记录。'],
   ['conflict', '该操作已被处理，或当前轮次不允许继续。'],
+  ['invalid_workspace', '工作区目录无效：必须是启动根目录内已存在的目录。'],
+  ['workspace_unavailable', '工作区目录不可用（可能已被移动或删除）。'],
+  ['workspace_error', '工作区操作失败。'],
 ]);
 
 const object = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -40,6 +43,15 @@ const query = (values) => {
 
 const subagentRow = (row) => typeof row?.id === 'string' && typeof row?.session_id === 'string' &&
   typeof row?.status === 'string' && Array.isArray(row.allowed_tools);
+
+const workspaceRow = (row) => typeof row?.id === 'string' && typeof row?.name === 'string' &&
+  typeof row?.path === 'string' && typeof row?.default === 'boolean' &&
+  (row.root === null || row.root === undefined || typeof row.root === 'boolean') &&
+  (row.available === null || row.available === undefined || typeof row.available === 'boolean');
+
+const sessionRow = (row) => typeof row?.id === 'string' &&
+  (row.title === null || row.title === undefined || typeof row.title === 'string') &&
+  (row.workspace_id === null || row.workspace_id === undefined || typeof row.workspace_id === 'string');
 
 export function createWebService(fetcher = globalThis.fetch.bind(globalThis)) {
   async function request(path, { prompt, tools, method, body } = {}) {
@@ -120,9 +132,47 @@ export function createWebService(fetcher = globalThis.fetch.bind(globalThis)) {
           typeof tool.schema?.function?.name === 'string' && object(tool.schema.function.parameters))) throw invalid();
       return data.tools;
     },
-    async listSessions() {
-      const { data } = await request('/api/sessions');
+    async listSessions({ workspace_id = undefined, limit = undefined } = {}) {
+      const { data } = await request(`/api/sessions${query({ workspace_id, limit })}`);
+      if (!Array.isArray(data?.sessions) || !data.sessions.every(sessionRow)) throw invalid();
       return data.sessions;
+    },
+    async listWorkspaces() {
+      const { data } = await request('/api/workspaces');
+      if (!Array.isArray(data?.workspaces) || !data.workspaces.every(workspaceRow)) throw invalid();
+      return data.workspaces;
+    },
+    async registerWorkspace({ path, name = undefined }) {
+      const { data } = await request('/api/workspaces', {
+        method: 'POST', body: { path, ...(name ? { name } : {}) },
+      });
+      if (!workspaceRow(data?.workspace)) throw invalid();
+      return data.workspace;
+    },
+    async renameWorkspace(workspaceId, name) {
+      const { data } = await request(`/api/workspaces/${encodeURIComponent(workspaceId)}`,
+        { method: 'PATCH', body: { name } });
+      if (!workspaceRow(data?.workspace)) throw invalid();
+      return data.workspace;
+    },
+    async setDefaultWorkspace(workspaceId) {
+      const { data } = await request(
+        `/api/workspaces/${encodeURIComponent(workspaceId)}/default`,
+        { method: 'POST', body: {} });
+      if (!workspaceRow(data?.workspace) || data.workspace.default !== true) throw invalid();
+      return data.workspace;
+    },
+    async clearDefaultWorkspace(workspaceId) {
+      const { data } = await request(
+        `/api/workspaces/${encodeURIComponent(workspaceId)}/default`, { method: 'DELETE' });
+      if (typeof data?.cleared !== 'boolean') throw invalid();
+      return data;
+    },
+    async renameSession(sessionId, title) {
+      const { data } = await request(`/api/sessions/${encodeURIComponent(sessionId)}`,
+        { method: 'PATCH', body: { title } });
+      if (typeof data?.session?.id !== 'string' || typeof data.session.title !== 'string') throw invalid();
+      return data.session;
     },
     async searchSessions({ query = '', scope = 'workspace', session_id = null } = {}) {
       const params = new URLSearchParams({ query, scope });
@@ -139,6 +189,7 @@ export function createWebService(fetcher = globalThis.fetch.bind(globalThis)) {
         ...(options.sessionId === undefined ? {} : { session_id: options.sessionId }),
         ...(options.profileId === undefined ? {} : { profile_id: options.profileId }),
         ...(options.permission === undefined ? {} : { permission: options.permission }),
+        ...(options.workspaceId === undefined ? {} : { workspace_id: options.workspaceId }),
         ...(options.attachments === undefined ? {} : { attachments: options.attachments }) };
       const { data, error } = await request('/api/runs', { method: 'POST', body });
       const { result, events } = data;
@@ -155,6 +206,7 @@ export function createWebService(fetcher = globalThis.fetch.bind(globalThis)) {
           ...(options.sessionId === undefined ? {} : { session_id: options.sessionId }),
           ...(options.profileId === undefined ? {} : { profile_id: options.profileId }),
           ...(options.permission === undefined ? {} : { permission: options.permission }),
+          ...(options.workspaceId === undefined ? {} : { workspace_id: options.workspaceId }),
           ...(options.attachments === undefined ? {} : { attachments: options.attachments }) }),
       }); } catch { throw new Error('无法连接同源 Web 服务；请确认服务仍在运行。'); }
       if (!response.ok) {

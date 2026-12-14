@@ -167,6 +167,7 @@ test('Web adapter reads the process-local subagent run and its detail', async ()
       session_resume: false, approval_queue: true, approval_resume: true, audit: true, subagents: true },
   }));
   assert.equal(await runtime.getRuntime(), 'offline');
+});
 
 test('Web adapter sends the stable profile id, permission and explicit attachments', async () => {
   const seen = [];
@@ -217,4 +218,62 @@ test('Web adapter reads, edits and deletes server-managed model profiles', async
   assert.deepEqual(requests.map((row) => row.method), ['GET', 'POST', 'PUT', 'DELETE']);
 });
 
+test('Web adapter registers, renames and defaults server workspaces', async () => {
+  const workspace = (id, name, extra = {}) => ({
+    id, name, title: name, path: `/root/${name}`, default: false,
+    available: true, unavailable_reason: null, sessions: [], ...extra,
+  });
+  const calls = [];
+  const service = createWebService(async (path, options) => {
+    const method = options.method ?? 'GET';
+    const body = options.body ? JSON.parse(options.body) : undefined;
+    calls.push({ path, method, body });
+    if (path === '/api/workspaces' && method === 'GET') {
+      return Response.json({ workspaces: [workspace('ws-1', 'Alpha')] });
+    }
+    if (path === '/api/workspaces' && method === 'POST') {
+      return Response.json({ workspace: workspace('ws-2', 'Beta', { path: body.path }) });
+    }
+    if (method === 'DELETE') return Response.json({ cleared: true, default_workspace: null });
+    return Response.json({ workspace: workspace('ws-1', body?.name ?? 'Alpha',
+      { default: path.endsWith('/default') }) });
+  });
+  const rows = await service.listWorkspaces();
+  assert.equal(rows[0].id, 'ws-1');
+  const created = await service.registerWorkspace({ path: 'beta', name: 'Beta' });
+  assert.equal(created.id, 'ws-2');
+  const renamed = await service.renameWorkspace('ws-1', 'Alpha renamed');
+  assert.equal(renamed.name, 'Alpha renamed');
+  const selected = await service.setDefaultWorkspace('ws-1');
+  assert.equal(selected.default, true);
+  const cleared = await service.clearDefaultWorkspace('ws-1');
+  assert.equal(cleared.cleared, true);
+  assert.deepEqual(calls.map(({ method }) => method), ['GET', 'POST', 'PATCH', 'POST', 'DELETE']);
+  assert.deepEqual(calls[1].body, { path: 'beta', name: 'Beta' });
+  assert.equal(calls[2].path, '/api/workspaces/ws-1');
+  assert.deepEqual(calls[2].body, { name: 'Alpha renamed' });
+  assert.equal(calls[3].path, '/api/workspaces/ws-1/default');
+  assert.deepEqual(calls[3].body, {});
+});
+
+test('Web adapter picks a workspace on the first run and renames the server session', async () => {
+  const seen = [];
+  const service = createWebService(async (path, options) => {
+    const method = options.method ?? 'GET';
+    seen.push({ path, method, body: options.body ? JSON.parse(options.body) : undefined });
+    if (path === '/api/runs/stream') {
+      return new Response('data: {"type":"result","result":{"run_id":"run-1","success":true,"response":"ok"},"events":[]}\n\n');
+    }
+    if (method === 'PATCH') {
+      return Response.json({ session: { id: 's-1', title: 'Manual name' } });
+    }
+    return Response.json({ result: { run_id: 'run-1', success: true, response: 'ok' }, events: [] });
+  });
+  await service.runStream('go', {}, undefined, { sessionId: 's-1', workspaceId: 'ws-1' });
+  assert.deepEqual(seen[0].body, { prompt: 'go', session_id: 's-1', workspace_id: 'ws-1' });
+  const renamed = await service.renameSession('s-1', 'Manual name');
+  assert.equal(seen[1].path, '/api/sessions/s-1');
+  assert.equal(seen[1].method, 'PATCH');
+  assert.deepEqual(seen[1].body, { title: 'Manual name' });
+  assert.equal(renamed.title, 'Manual name');
 });

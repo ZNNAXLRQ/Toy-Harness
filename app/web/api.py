@@ -9,6 +9,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.common.exception import NotFoundError
+from app.state.persistence.workspaces import WorkspaceError
 from app.web.provider_settings import (
     ProviderSettingsError,
     add_profile,
@@ -67,6 +68,17 @@ class RunRequest(BaseModel):
 class RenameRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, str_strip_whitespace=True)
     title: str = Field(min_length=1, max_length=200)
+
+
+class WorkspaceRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, str_strip_whitespace=True)
+    path: str = Field(min_length=1, max_length=4096)
+    name: str | None = Field(default=None, min_length=1, max_length=120)
+
+
+class WorkspaceRenameRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, str_strip_whitespace=True)
+    name: str = Field(min_length=1, max_length=120)
 
 
 class ProfileRequest(BaseModel):
@@ -265,6 +277,51 @@ def create_app(workspace, *, offline=False, fake_provider_factory=None, provider
     @app.get("/api/workspaces")
     def workspaces():
         return {"workspaces": runtime.list_workspaces()}
+
+    def workspace_error(error):
+        """Map one registry rejection to its stable public status and code."""
+
+        return reject(getattr(error, "http_status", 409),
+                      getattr(error, "code", "workspace_error"))
+
+    @app.post("/api/workspaces")
+    def register_workspace(body: WorkspaceRequest):
+        try:
+            row = runtime.register_workspace(body.path, body.name)
+        except NotFoundError:
+            return reject(404, "not_found")
+        except WorkspaceError as error:
+            return workspace_error(error)
+        return {"workspace": row}
+
+    @app.patch("/api/workspaces/{workspace_id}")
+    def rename_workspace(workspace_id: str, body: WorkspaceRenameRequest):
+        try:
+            row = runtime.rename_workspace(workspace_id, body.name)
+        except NotFoundError:
+            return reject(404, "not_found")
+        except WorkspaceError as error:
+            return workspace_error(error)
+        return {"workspace": row}
+
+    @app.post("/api/workspaces/{workspace_id}/default")
+    def set_default_workspace(workspace_id: str):
+        try:
+            row = runtime.set_default_workspace(workspace_id)
+        except NotFoundError:
+            return reject(404, "not_found")
+        except WorkspaceError as error:
+            return workspace_error(error)
+        return {"workspace": row}
+
+    @app.delete("/api/workspaces/{workspace_id}/default")
+    def clear_default_workspace(workspace_id: str):
+        try:
+            return runtime.clear_default_workspace(workspace_id)
+        except NotFoundError:
+            return reject(404, "not_found")
+        except WorkspaceError as error:
+            return workspace_error(error)
 
     @app.get("/api/sessions/{session_id}")
     def session(session_id: str):

@@ -48,23 +48,26 @@
           <section class="card panel" aria-labelledby="current-session-title"><h2 id="current-session-title">当前会话</h2><dl id="current-session-summary" class="kv"></dl><form id="current-session-form" class="actions"><label class="field grow" for="current-session-name">会话名称<input id="current-session-name" name="name" maxlength="80" required></label><button type="submit" class="primary">保存名称</button><span id="current-session-status" class="meta" role="status"></span></form></section>
           <section class="card panel" id="runtime-panel" role="tabpanel" aria-labelledby="runtime-tab" tabindex="0" hidden><h2>运行环境</h2><dl id="runtime-config" class="kv"></dl>
             <div class="workspace-prefs" id="workspace-settings" aria-labelledby="workspace-title">
-              <div class="section-head"><div><h3 id="workspace-title">工作区偏好</h3><p class="meta">保存浏览器默认值与当前会话覆盖，并按「当前会话覆盖 → 默认工作区」显示优先顺序。</p></div><span class="badge">仅浏览器偏好</span></div>
-              <dl id="workspace-runtime" class="kv">
-                <dt>实际运行目录</dt><dd>由 Web 启动参数（--workspace）决定；当前接口不提供路径或切换能力。</dd>
-                <dt>浏览器偏好</dt><dd>仅保存在本机浏览器，不会提交到运行或继续请求。</dd>
-              </dl>
-              <form id="workspace-form" class="actions">
-                <label class="field grow" for="workspace-default">默认工作区（浏览器偏好）<input id="workspace-default" name="default" maxlength="260" placeholder="例如 D:\projects\demo"></label>
-                <label class="field grow" for="workspace-session">当前会话覆盖<input id="workspace-session" name="session" maxlength="260" placeholder="留空表示回退到默认工作区"></label>
-                <button type="submit" class="primary">保存工作区偏好</button>
+              <div class="section-head"><div><h3 id="workspace-title">工作区登记与默认值</h3><p class="meta">登记启动根目录内的目录、改名并设置默认工作区；默认值由服务端 SQLite 保存，真实决定新会话目录。</p></div><span class="badge">服务端</span></div>
+              <dl id="workspace-runtime" class="kv"></dl>
+              <form id="workspace-register-form" class="actions">
+                <label class="field grow" for="workspace-path">目录（启动根目录内）<input id="workspace-path" name="path" maxlength="4096" placeholder="例如 workspace/alpha 或 alpha" required autocomplete="off"></label>
+                <label class="field grow" for="workspace-name">显示名称（可选）<input id="workspace-name" name="name" maxlength="120" placeholder="留空使用目录名" autocomplete="off"></label>
+                <button type="submit" class="primary">登记工作区</button>
                 <span id="workspace-status" class="meta" role="status"></span>
               </form>
+              <form id="workspace-rename-form" class="actions">
+                <label class="field grow" for="workspace-select">已登记工作区<select id="workspace-select" disabled><option>加载中…</option></select></label>
+                <label class="field grow" for="workspace-rename">新名称<input id="workspace-rename" name="rename" maxlength="120" required autocomplete="off"></label>
+                <button type="submit" class="primary">保存工作区名称</button>
+              </form>
               <div class="actions">
-                <button type="button" id="workspace-clear-default">清除默认工作区</button>
-                <button type="button" id="workspace-clear-session" disabled>清除会话覆盖</button>
+                <button type="button" id="workspace-set-default">设为默认工作区</button>
+                <button type="button" id="workspace-clear-default" disabled>清除默认工作区</button>
               </div>
-              <dl id="workspace-precedence" class="kv"></dl>
-              <p class="notice">当前 Web 服务只读取启动时的目录；保存的偏好不会生效，也不会改变实际运行目录。</p>
+              <ul id="workspace-list" class="workspace-list" aria-live="polite"></ul>
+              <p id="workspace-precedence" class="meta"></p>
+              <p class="notice">已创建会话的实际目录由服务端固定；修改默认值只影响之后创建的新会话，不会移动旧会话或隐藏历史。</p>
             </div>
           </section>
         </div>

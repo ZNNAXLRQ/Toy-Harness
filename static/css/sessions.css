@@ -153,6 +153,7 @@ dialog[data-variant="approval"] .dialog-actions { margin-top: 36px; }
 .workspace-prefs > .section-head { margin-bottom: 0; }
 .workspace-prefs .field.grow { flex: 1 1 220px; }
 #workspace-precedence { margin-bottom: 0; }
+#workspace-runtime dd code { overflow-wrap: anywhere; }
 #workspace-card > .notice { margin-top: 10px; }
 #page > .stack { flex: 1; align-content: start; }
 @media (max-width: 650px) {
