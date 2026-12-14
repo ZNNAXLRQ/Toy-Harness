@@ -14,6 +14,7 @@ from app.common.api.state_store import (
     TurnStatus,
 )
 from app.common.exception import ApprovalError, ConflictError, NotFoundError, StateError
+from app.common.security import redact_values
 
 from .database import operation
 from .history import (
@@ -65,25 +66,32 @@ def transition(current, target):
 class SqliteStore(HistoryStore, WorkspaceStore):
     @operation(write=True)
     def create_session(self, db, *, title=None, agents_md_version=None,
-                       cwd=None, workspace_id=None):
+                       cwd=None, workspace_id=None, session_id=None):
         """Create a session with its directory fixed at creation time.
 
         ``workspace_id`` selects a registered workspace, ``cwd`` selects a
         legal directory under the launch root, and otherwise the current
         default workspace (or the launch root) is used.  Later default changes
         only affect new sessions.
+
+        ``session_id`` lets the Web entry point keep a browser-chosen stable
+        id; the row is still created exactly once and the directory is fixed
+        here, never supplied by the request afterwards.
         """
 
         directory = self.new_session_directory(db, cwd=cwd, workspace_id=workspace_id)
-        row = insert(
-            db,
-            "sessions",
-            cwd=directory,
-            title=title,
-            agents_md_version=agents_md_version,
-            status="idle",
-            updated_at=now(),
-        )
+        if session_id is not None and (not isinstance(session_id, str) or not session_id):
+            raise StateError("session id must be a non-empty string")
+        fields = {
+            "cwd": directory,
+            "title": title,
+            "agents_md_version": agents_md_version,
+            "status": "idle",
+            "updated_at": now(),
+        }
+        if session_id is not None:
+            fields["id"] = session_id
+        row = insert(db, "sessions", **fields)
 
         emit(
             db,
@@ -273,7 +281,7 @@ class SqliteStore(HistoryStore, WorkspaceStore):
                 {
                     "status": result.status,
                     "result": result.data,
-                    "receipt": result.receipt,
+                    "receipt": getattr(result, "receipt", None),
                 },
                 ensure_ascii=False,
             )
@@ -283,7 +291,7 @@ class SqliteStore(HistoryStore, WorkspaceStore):
         message = append(db, call.session_id, "tool", content, call_id)
         db.execute(
             "UPDATE tool_calls SET status=?, reversible=? WHERE id=?",
-            (status, bool(result.receipt), call_id),
+            (status, bool(getattr(result, "receipt", None)), call_id),
         )
         code = "tool_error" if result.status == "error" else None
         db.execute(
@@ -382,11 +390,13 @@ class SqliteStore(HistoryStore, WorkspaceStore):
             actor=actor,
             action="approval_decided",
             detail=json.dumps(
-                {
-                    "approval_id": approval_id,
-                    "call_id": approval.call_id,
-                    "decision": decision,
-                }
+                redact_values(
+                    {
+                        "approval_id": approval_id,
+                        "call_id": approval.call_id,
+                        "decision": decision,
+                    }
+                )
             ),
         )
         end_step(db, approval.step_id, decision)
@@ -397,6 +407,63 @@ class SqliteStore(HistoryStore, WorkspaceStore):
             approval_id=approval.id,
             tool_call_id=approval.call_id,
             step_id=approval.step_id,
+        )
+        return get(db, "approvals", approval_id)
+
+    @operation(write=True)
+    def close_approval(self, db, approval_id, *, status, actor="system", reason=None):
+        """End a still-pending approval without a human decision.
+
+        Background work (a cancelled or timed-out subagent) may own a pending
+        row.  Converting it to a terminal closure keeps a late decision from
+        dispatching anything.  The conversion and its audit entry are written in
+        one transaction, matching :meth:`decide_approval`.
+        """
+
+        from app.core.loop.approval_store import CLOSURES
+
+        if status not in CLOSURES:
+            raise StateError("unsupported approval close status")
+        approval = require(db, "approvals", approval_id)
+        if approval.status == status:
+            return approval
+        if approval.status != "pending":
+            raise ApprovalError("approval already decided")
+        db.execute(
+            "UPDATE approvals SET status=?,decided_by=?,decided_at=? WHERE id=?",
+            (status, actor, now(), approval_id),
+        )
+        if approval.step_id:
+            end_step(db, approval.step_id, status)
+        insert(
+            db,
+            "audit_logs",
+            session_id=approval.session_id,
+            turn_id=approval.turn_id,
+            step_id=approval.step_id,
+            actor=actor,
+            action=f"approval_{status}",
+            detail=json.dumps(
+                redact_values(
+                    {
+                        "approval_id": approval_id,
+                        "call_id": approval.call_id,
+                        "tool_name": approval.tool_name,
+                        "decision": status,
+                        "reason": reason,
+                    }
+                )
+            ),
+        )
+        emit(
+            db,
+            approval.session_id,
+            f"approval_{status}",
+            approval_id=approval.id,
+            tool_call_id=approval.call_id,
+            step_id=approval.step_id,
+            turn_id=approval.turn_id,
+            payload={"reason": reason} if reason else {},
         )
         return get(db, "approvals", approval_id)
 
@@ -414,6 +481,16 @@ class SqliteStore(HistoryStore, WorkspaceStore):
             """SELECT a.* FROM approvals a JOIN sessions s ON s.id=a.session_id
             WHERE a.status='pending' AND s.status NOT IN ('failed','abandoned')
             AND (? IS NULL OR s.id=?) ORDER BY a.rowid""",
+            (session_id, session_id),
+        ).fetchall()
+
+    @operation()
+    def list_approvals(self, db, session_id=None):
+        """Every approval row for a session, decided or not (history read model)."""
+
+        return db.execute(
+            """SELECT * FROM approvals WHERE (? IS NULL OR session_id=?)
+            ORDER BY created_at,rowid""",
             (session_id, session_id),
         ).fetchall()
 
@@ -607,14 +684,15 @@ class SqliteStore(HistoryStore, WorkspaceStore):
             "UPDATE subagent_runs SET status=?,result_json=coalesce(?,result_json) WHERE id=?",
             (status, result_json, run_id),
         )
-        if status != "running":
+        if status not in {"running", "waiting_approval"}:
             for model in db.execute(
                 "SELECT * FROM model_calls WHERE subagent_run_id=? AND status='running'",
                 (run_id,),
             ).fetchall():
                 self._finish_model(db, model, None, "interrupted")
             db.execute(
-                "UPDATE subagent_runs SET finished_at=? WHERE id=?", (now(), run_id)
+                "UPDATE subagent_runs SET finished_at=? WHERE id=? AND finished_at IS NULL",
+                (now(), run_id),
             )
         run = get(db, "subagent_runs", run_id)
         emit(
@@ -635,6 +713,12 @@ class SqliteStore(HistoryStore, WorkspaceStore):
         return db.execute(
             "SELECT * FROM subagent_runs WHERE session_id=? ORDER BY created_at,rowid",
             (session_id,),
+        ).fetchall()
+
+    @operation()
+    def list_all_runs(self, db):
+        return db.execute(
+            "SELECT * FROM subagent_runs ORDER BY created_at,rowid"
         ).fetchall()
 
     @operation(write=True)

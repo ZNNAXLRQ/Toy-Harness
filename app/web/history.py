@@ -1,0 +1,774 @@
+"""SQLite-backed Web state: a synchronous bridge, read models and restart recovery.
+
+The Web entry point is synchronous (FastAPI runs blocking routes in worker
+threads, and the SSE producer is a plain thread), while the SQLite state store
+port is ``async``.  This module owns one dedicated asyncio loop and submits
+every store call to it, so the API and the turn engine can keep their present
+contracts without mixing event loops.
+
+It also owns the decisions that are specific to a *Web process*:
+
+- the database is assembled at startup and the launch root is registered as a
+  workspace, but a session is only created when the first non-empty prompt is
+  accepted;
+- a session's fixed ``sessions.cwd`` (never a request value) drives the parent
+  turn and every subagent it delegates to;
+- unfinished turns found at startup are settled through the storage contract
+  (``load_open_turn`` -> ``unknown``/``failed`` for in-flight side effects) and
+  are then marked non-resumable instead of being replayed;
+- the history read model reuses the persisted event/message cursors and passes
+  every public string through the Web redaction helpers.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import os
+import tempfile
+from dataclasses import replace
+from pathlib import Path
+from threading import Lock, Thread
+from typing import Any, Sequence
+
+from app.common.api.state_store import ApprovalDecision, ToolCallStatus
+from app.common.exception import ApprovalError, ConflictError, NotFoundError, StateError
+from app.common.model.runtime import ModelResponse, ToolResult
+from app.core.loop.approval_store import (
+    APPROVED,
+    CANCELLED,
+    CLOSURES,
+    DENIED,
+    EXPIRED,
+    PENDING,
+    ApprovalConflict,
+    ApprovalNotFound,
+    ProcessApproval,
+    ProcessAudit,
+)
+from app.core.subagent import ProcessSubagentRun
+from app.state.persistence.store import SqliteStore
+from app.state.persistence.workspaces import WorkspaceError
+from app.web.redaction import public_data, public_text
+
+OPEN_TURN_STATUSES = frozenset({"running", "waiting_approval", "paused", "queued"})
+TERMINAL_SESSION_STATUSES = frozenset({"failed", "abandoned"})
+DEFAULT_PAGE = 100
+MAX_PAGE = 1000
+
+
+# --- one loop for every Web state in this process ----------------------
+_loop_lock = Lock()
+_loop: asyncio.AbstractEventLoop | None = None
+_loop_thread: Thread | None = None
+
+
+def _shared_loop() -> asyncio.AbstractEventLoop:
+    global _loop, _loop_thread
+    with _loop_lock:
+        if _loop is None or _loop.is_closed():
+            loop = asyncio.new_event_loop()
+
+            def serve() -> None:
+                asyncio.set_event_loop(loop)
+                loop.run_forever()
+
+            thread = Thread(target=serve, name="web-sqlite-state", daemon=True)
+            thread.start()
+            _loop, _loop_thread = loop, thread
+        return _loop
+
+
+def default_database_path(workspace) -> Path:
+    """Stable default database for one workspace.
+
+    ``app.web.__main__`` always passes a configured, stable path.  Embedders and
+    tests that call ``create_app`` directly get a private file keyed by the
+    canonical workspace path, so restarting the app for the same workspace
+    reads its committed history, while two different workspaces never share
+    sessions.  The file lives outside the workspace so tools cannot list or read
+    the state database as workspace content.
+    """
+
+    key = hashlib.sha256(
+        os.path.normcase(os.path.abspath(str(workspace))).encode("utf-8")
+    ).hexdigest()[:24]
+    directory = Path(tempfile.gettempdir()) / "toy-harness-web-state"
+    return directory / f"{key}.db"
+
+
+def original_call_id(call_id: str | None, turn_id: str | None) -> str | None:
+    """Undo the per-turn namespace used for persisted tool call ids.
+
+    The store contract keeps tool call ids unique across the database; a model
+    is free to reuse ``call-1`` in the next turn.  Persisted ids therefore carry
+    the owning turn id as a prefix.  The Web API keeps exposing the id the model
+    and the live SSE events use.
+    """
+
+    if isinstance(call_id, str) and isinstance(turn_id, str) and turn_id:
+        prefix = f"{turn_id}:"
+        if call_id.startswith(prefix):
+            return call_id[len(prefix):]
+    return call_id
+
+
+def _page(limit: int, default: int = DEFAULT_PAGE) -> int:
+    if limit is None:
+        return default
+    if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= MAX_PAGE:
+        raise StateError("limit must be between 1 and 1000")
+    return limit
+
+
+def _json(text: str | None) -> Any:
+    try:
+        return json.loads(text) if text else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _public_tool_arguments(tool_name: str | None, arguments: str | None,
+                           private_values: Sequence[str] = ()) -> Any:
+    parsed = _json(arguments)
+    if isinstance(parsed, dict) and tool_name == "write_file":
+        # The read model carries the target path, never the file body.
+        return {
+            "file_path": public_text(str(parsed.get("file_path", "")), private_values),
+            "content": "[REDACTED]",
+            "content_characters": len(parsed.get("content", ""))
+            if isinstance(parsed.get("content"), str) else 0,
+        }
+    return public_data(parsed, private_values)
+
+
+def public_session(row, *, workspace_id: str | None = None, resumable: bool = False,
+                   active: bool = False, private_values: Sequence[str] = ()) -> dict[str, Any]:
+    return {
+        "id": row.id,
+        "title": public_text(row.title, private_values) if row.title else None,
+        "status": row.status,
+        "cwd": public_text(row.cwd, private_values) if row.cwd else None,
+        "workspace_id": workspace_id,
+        "created_at": row.created_at,
+        "updated_at": row.updated_at,
+        "resumable": bool(resumable),
+        "active": bool(active),
+    }
+
+
+def public_turn(row, private_values: Sequence[str] = ()) -> dict[str, Any]:
+    return {
+        "id": row.id,
+        "session_id": row.session_id,
+        "turn_no": row.turn_no,
+        "status": row.status,
+        "started_at": row.started_at,
+        "finished_at": row.finished_at,
+        "finish_reason": public_text(row.finish_reason, private_values)
+        if row.finish_reason else None,
+        "total_tokens": row.total_tokens or 0,
+        "call_count": row.call_count or 0,
+        "unknown_calls": row.unknown_calls or 0,
+        "duration_ms": row.duration_ms,
+    }
+
+
+def public_message(row, private_values: Sequence[str] = ()) -> dict[str, Any]:
+    content = row.content or ""
+    if row.role == "tool":
+        parsed = _json(content)
+        if isinstance(parsed, dict):
+            parsed.pop("receipt", None)
+            content = json.dumps(parsed, ensure_ascii=False)
+    return {
+        "id": row.id,
+        "session_id": row.session_id,
+        "turn_id": row.turn_id,
+        "seq": row.seq,
+        "role": row.role,
+        "content": public_text(content, private_values),
+        "tool_call_id": original_call_id(row.tool_call_id, row.turn_id),
+        "created_at": row.created_at,
+    }
+
+
+def public_tool_call(row, private_values: Sequence[str] = ()) -> dict[str, Any]:
+    return {
+        "id": original_call_id(row.id, getattr(row, "turn_id", None)),
+        "stored_id": row.id,
+        "session_id": row.session_id,
+        "turn_id": getattr(row, "turn_id", None),
+        "tool_name": row.tool_name,
+        "arguments": _public_tool_arguments(row.tool_name, row.arguments, private_values),
+        "status": row.status,
+        "reversible": getattr(row, "reversible", None),
+        "approval_id": getattr(row, "approval_id", None),
+        "approval_status": getattr(row, "approval_status", None),
+        "error_code": getattr(row, "error_code", None),
+        "created_at": row.created_at,
+        "finished_at": getattr(row, "finished_at", None),
+        "duration_ms": getattr(row, "duration_ms", None),
+    }
+
+
+def public_event(row, private_values: Sequence[str] = ()) -> dict[str, Any]:
+    payload = _json(row.payload_json) or {}
+    item: dict[str, Any] = {
+        "seq": row.event_seq,
+        "run_id": row.turn_id,
+        "timestamp": row.created_at,
+        "kind": row.event_type,
+    }
+    if isinstance(payload, dict):
+        item.update(public_data(payload, private_values))
+    for name in ("tool_call_id", "approval_id", "subagent_run_id", "model_call_id",
+                 "message_seq", "step_id", "turn_id"):
+        value = getattr(row, name, None)
+        if value is not None:
+            item[name] = value
+    if "tool_call_id" in item:
+        item["tool_call_id"] = original_call_id(item["tool_call_id"], row.turn_id)
+    return item
+
+
+def public_usage(row) -> dict[str, Any]:
+    if row is None:
+        return {"session_id": None, "call_count": 0, "known_calls": 0,
+                "unknown_calls": 0, "input_tokens": 0, "output_tokens": 0,
+                "total_tokens": 0, "cached_input_tokens": 0,
+                "cache_write_tokens": 0, "reasoning_tokens": 0}
+    fields = ("session_id", "call_count", "known_calls", "unknown_calls", "input_tokens",
+              "output_tokens", "total_tokens", "cached_input_tokens",
+              "cache_write_tokens", "reasoning_tokens")
+    return {field: getattr(row, field, None) if field == "session_id"
+            else (getattr(row, field, None) or 0) for field in fields}
+
+
+class DispatchConflict(ConflictError):
+    """The persisted call is no longer dispatchable (already consumed/terminal)."""
+
+
+class WebState:
+    """Synchronous facade over one ``SqliteStore`` for the Web process."""
+
+    def __init__(self, database_path, workspace):
+        self.workspace = str(workspace)
+        self.path = Path(database_path) if database_path else default_database_path(self.workspace)
+        self.store = SqliteStore(self.path, workspace=self.workspace)
+        self.workspace_id = None
+        try:
+            self.workspace_id = self.call("register_workspace", self.workspace).id
+        except (WorkspaceError, OSError, ValueError):
+            # History stays browseable even when the launch root disappeared;
+            # session_directory() then refuses new execution explicitly.
+            self.workspace_id = None
+        self.recover()
+
+    # --- bridge --------------------------------------------------------
+    def call(self, name, *args, **kwargs):
+        future = asyncio.run_coroutine_threadsafe(
+            getattr(self.store, name)(*args, **kwargs), _shared_loop()
+        )
+        return future.result()
+
+    # --- startup recovery ---------------------------------------------
+    def recover(self) -> None:
+        """Settle turns that cannot be continued by the new process.
+
+        ``load_open_turn`` is the storage contract's only recovery write: a
+        dispatched call without an observation becomes ``unknown`` and the
+        session becomes ``failed``.  Everything else that is still open is
+        settled as failed too, because the in-memory engine that owned its
+        message history is gone; replaying an approved side effect here would
+        be exactly the automatic re-dispatch the contract forbids.
+        """
+
+        for row in self.call("list_sessions", 100_000) or ():
+            if row.status in TERMINAL_SESSION_STATUSES:
+                continue
+            last = self.call("latest_turn", row.id)
+            if last is not None and last.status not in OPEN_TURN_STATUSES:
+                continue
+            open_state = None
+            try:
+                open_state = self.call("load_open_turn", row.id)
+            except StateError:
+                # An inconsistent open projection is still an unfinished turn;
+                # it is settled below and never resumed.
+                open_state = True
+            if last is None and open_state is None:
+                # No turn and no projected open boundary: nothing to settle.
+                continue
+            try:
+                self.call("expire_pending_approvals", row.id, actor="system:restart")
+            except (ConflictError, StateError, NotFoundError):
+                pass
+            fresh = self.call("load_session", row.id)
+            if fresh is not None and fresh.status not in TERMINAL_SESSION_STATUSES:
+                try:
+                    self.call("update_session", row.id, status="failed",
+                              finish_reason="process_restart")
+                except (ConflictError, StateError, NotFoundError):
+                    pass
+
+        for run in self.call("list_all_runs") or ():
+            if run.status != "running":
+                continue
+            try:
+                self.call("update_run", run.id, status="failed", result_json=json.dumps(
+                    {"summary": "Subagent interrupted by a process restart.",
+                     "tokens": 0, "steps": 0}, ensure_ascii=False))
+            except (ConflictError, StateError, NotFoundError):
+                pass
+
+    # --- sessions ------------------------------------------------------
+    def create_session(self, *, session_id=None, title=None, workspace_id=None):
+        return self.call("create_session", session_id=session_id, title=title,
+                         workspace_id=workspace_id)
+
+    def load_session(self, session_id):
+        return self.call("load_session", session_id)
+
+    def update_session(self, session_id, **fields):
+        return self.call("update_session", session_id, **fields)
+
+    def session_directory(self, session_id):
+        return self.call("session_directory", session_id)
+
+    def session_runnable(self, session_id):
+        return self.call("session_runnable", session_id)
+
+    def session_workspace_id(self, session_id):
+        try:
+            row = self.call("workspace_for_session", session_id)
+        except (WorkspaceError, NotFoundError, StateError):
+            return None
+        return row.id if row is not None else None
+
+    def list_workspaces(self):
+        return self.call("list_workspaces")
+
+    def get_workspace(self, workspace_id):
+        return self.call("get_workspace", workspace_id)
+
+    def list_session_rows(self, *, workspace_id=None, limit=50):
+        limit = _page(limit, default=50)
+        if workspace_id is not None:
+            self.call("get_workspace", workspace_id)
+            return self.call("list_workspace_sessions", workspace_id, limit=limit)
+        return self.call("list_sessions", limit)
+
+    # --- turn / model / tool persistence -------------------------------
+    def start_turn(self, session_id, content):
+        return self.call("start_turn", session_id, content)
+
+    def append_message(self, session_id, role, content):
+        return self.call("append_message", session_id, role, content)
+
+    def begin_model(self, session_id, provider, model, *, run_id=None):
+        return self.call("begin_model", session_id, provider, model, run_id=run_id)
+
+    def finish_model(self, call_id, response=None, error=None):
+        return self.call("finish_model", call_id, response, error)
+
+    def record_assistant_turn(self, session_id, response, *, model_call_id=None):
+        return self.call("record_assistant_turn", session_id, response,
+                         model_call_id=model_call_id)
+
+    def complete_turn(self, session_id, reason=None):
+        return self.call("complete_turn", session_id, reason)
+
+    def fail_turn(self, session_id, reason=None):
+        return self.call("update_session", session_id, status="failed",
+                         finish_reason=reason or "turn_failed")
+
+    def list_tool_calls(self, session_id):
+        return self.call("list_tool_calls", session_id)
+
+    def dispatch_call(self, session_id, run_id, call_id):
+        stored = f"{run_id}:{call_id}"
+        row = next((item for item in self.list_tool_calls(session_id) if item.id == stored), None)
+        if row is None:
+            raise DispatchConflict("tool call is not persisted")
+        try:
+            if row.status == "pending":
+                claimed = self.call(
+                    "claim_tool_call", stored,
+                    from_status=ToolCallStatus.PENDING,
+                    to_status=ToolCallStatus.DISPATCHED,
+                )
+            elif row.status == "awaiting_approval":
+                self.call(
+                    "claim_tool_call", stored,
+                    from_status=ToolCallStatus.AWAITING_APPROVAL,
+                    to_status=ToolCallStatus.APPROVED,
+                )
+                claimed = self.call(
+                    "claim_tool_call", stored,
+                    from_status=ToolCallStatus.APPROVED,
+                    to_status=ToolCallStatus.DISPATCHED,
+                )
+            elif row.status == "approved":
+                claimed = self.call(
+                    "claim_tool_call", stored,
+                    from_status=ToolCallStatus.APPROVED,
+                    to_status=ToolCallStatus.DISPATCHED,
+                )
+            else:
+                raise DispatchConflict("tool call is not dispatchable")
+        except (ConflictError, StateError) as error:
+            raise DispatchConflict(str(error)) from None
+        if not claimed:
+            raise DispatchConflict("another executor already dispatched this call")
+        return stored
+
+    def finish_call(self, session_id, run_id, call_id, result):
+        stored = f"{run_id}:{call_id}"
+        try:
+            return self.call("finish_tool_call", stored, result)
+        except StateError:
+            if result.status == "denied":
+                # ``denied`` is only legal for a call that was never dispatched.
+                # A dispatched call that still reported denial is recorded as a
+                # failed dispatch, never as a second authorization boundary.
+                try:
+                    return self.call("finish_tool_call", stored, ToolResult(
+                        "error", result.data))
+                except (ConflictError, StateError):
+                    return None
+            return None
+        except ConflictError:
+            # A terminal outcome is already recorded (for example a cleanup ran
+            # twice); never fabricate a second observation for the side effect.
+            return None
+
+    def close_turn(self, session_id, run_id, success, reason=None):
+        """Finish one Web turn and settle calls that were never dispatched."""
+
+        try:
+            if success:
+                return self.complete_turn(session_id, reason)
+            for row in self.list_tool_calls(session_id):
+                if row.turn_id != run_id or row.status not in {"pending", "awaiting_approval"}:
+                    continue
+                try:
+                    self.call("finish_tool_call", row.id, ToolResult(
+                        "denied", "Turn ended before this operation was dispatched.", False))
+                except (ConflictError, StateError, NotFoundError):
+                    pass
+            return self.fail_turn(session_id, reason or "turn_failed")
+        except (ConflictError, StateError, NotFoundError):
+            # The session may already have been settled by the approval denial
+            # path or by startup recovery; never reopen it.
+            return None
+
+    def turn_recorder(self, session_id, run_id, provider, model, private_values=()):
+        return PersistentTurnRecorder(self, session_id, run_id, provider, model,
+                                      private_values)
+
+    # --- approvals / audit ---------------------------------------------
+    def record_approval_request(self, session_id, call_id, tool_name, arguments, description):
+        return self.call("record_approval_request", session_id, call_id, tool_name,
+                         arguments, description)
+
+    def decide_approval(self, approval_id, decision, actor):
+        return self.call("decide_approval", approval_id, ApprovalDecision(decision),
+                         actor=actor)
+
+    def close_approval(self, approval_id, status, *, actor="system", reason=None):
+        return self.call("close_approval", approval_id, status=status, actor=actor,
+                         reason=reason)
+
+    def get_approval(self, approval_id):
+        return self.call("get_approval", approval_id)
+
+    def list_approvals(self, session_id=None, *, pending_only=False):
+        if pending_only:
+            return self.call("list_pending_approvals", session_id)
+        return self.call("list_approvals", session_id)
+
+    def record_audit(self, *, action, actor, session_id=None, detail=None):
+        text = None
+        if isinstance(detail, dict):
+            text = json.dumps(detail, ensure_ascii=False)
+        elif detail is not None:
+            text = str(detail)
+        return self.call("record_audit", action=action, actor=actor,
+                         session_id=session_id, detail=text)
+
+    def list_audits(self, session_id=None, *, limit=100):
+        return self.call("query_audits", session_id=session_id, limit=limit)
+
+    # --- history read model --------------------------------------------
+    def messages(self, session_id, *, after_seq=0, limit=MAX_PAGE):
+        return self.call("list_messages", session_id, after_seq=after_seq,
+                         limit=_page(limit))
+
+    def tool_history(self, session_id):
+        return self.call("list_tool_history", session_id)
+
+    def events(self, session_id, *, after_event_seq=0, limit=DEFAULT_PAGE):
+        return self.call("list_events", session_id, after_event_seq, _page(limit))
+
+    def turns(self, session_id, *, after_turn_no=0, limit=DEFAULT_PAGE):
+        return self.call("list_turns", session_id, after_turn_no=after_turn_no,
+                         limit=_page(limit))
+
+    def usage(self, session_id):
+        return self.call("get_session_usage", session_id)
+
+    def model_calls(self, session_id, *, turn_id=None):
+        return self.call("list_model_calls", session_id, turn_id=turn_id)
+
+    def find_turn(self, turn_id):
+        return self.call("find_turn", turn_id)
+
+    def tool_calls_for_turn(self, session_id, turn_id):
+        return [row for row in self.list_tool_calls(session_id) if row.turn_id == turn_id]
+
+    # --- subagent run persistence --------------------------------------
+    def save_run(self, run_id, session_id, *, parent_task_id=None, status="running",
+                 context_json=None):
+        return self.call("save_run", run_id, session_id, parent_task_id=parent_task_id,
+                         status=status, context_json=context_json)
+
+    def update_run(self, run_id, *, status, result_json=None):
+        return self.call("update_run", run_id, status=status, result_json=result_json)
+
+    def load_run(self, run_id):
+        return self.call("load_run", run_id)
+
+    def list_runs(self, session_id=None):
+        if session_id is None:
+            return self.call("list_all_runs")
+        return self.call("list_runs", session_id)
+
+    # --- detail projections --------------------------------------------
+    def public_session_row(self, row, *, resumable=False, active=False, private_values=()):
+        return public_session(row, workspace_id=self.session_workspace_id(row.id),
+                              resumable=resumable, active=active,
+                              private_values=private_values)
+
+    def session_detail(self, session_id, *, resumable=False, active=False,
+                       private_values=()):
+        row = self.load_session(session_id)
+        if row is None:
+            return None
+        return {
+            "session": self.public_session_row(row, resumable=resumable,
+                                               active=active,
+                                               private_values=private_values),
+            "workspace_id": self.session_workspace_id(session_id),
+            "resumable": bool(resumable),
+            "active": bool(active),
+            "turns": [public_turn(item, private_values) for item in self.turns(session_id)],
+            "messages": [public_message(item, private_values)
+                         for item in self.messages(session_id)],
+            "tool_calls": [public_tool_call(item, private_values)
+                           for item in self.tool_history(session_id)],
+            "events": [public_event(item, private_values)
+                       for item in self.events(session_id, limit=MAX_PAGE)],
+            "usage": public_usage(self.usage(session_id)),
+        }
+
+
+class PersistentTurnRecorder:
+    """Persist one Web turn's model calls, messages, tool events and usage."""
+
+    def __init__(self, state: WebState, session_id: str, run_id: str,
+                 provider: str | None, model: str | None,
+                 private_values: Sequence[str] = ()):
+        self.state = state
+        self.session_id = session_id
+        self.run_id = run_id
+        self.provider = provider
+        self.model = model
+        self.private_values = tuple(private_values)
+        self.last_finish_reason = None
+        self._finished = False
+
+    def begin_model(self):
+        return self.state.begin_model(self.session_id, self.provider, self.model)
+
+    def fail_model(self, model_call_id: str) -> None:
+        try:
+            self.state.finish_model(model_call_id, None, "failed")
+        except (ConflictError, StateError, NotFoundError):
+            pass
+
+    def record_response(self, response: ModelResponse, model_call_id: str) -> None:
+        self.last_finish_reason = response.finish_reason
+        if response.tool_calls:
+            stored = replace(response, tool_calls=[
+                replace(call, id=f"{self.run_id}:{call.id}")
+                for call in response.tool_calls
+            ])
+            self.state.record_assistant_turn(self.session_id, stored,
+                                             model_call_id=model_call_id)
+            return
+        self.state.append_message(self.session_id, "assistant", response.content or "")
+        self.state.finish_model(model_call_id, response)
+
+    def begin_call(self, call_id: str) -> None:
+        self.state.dispatch_call(self.session_id, self.run_id, call_id)
+
+    def finish_call(self, call_id: str, result: ToolResult) -> None:
+        self.state.finish_call(self.session_id, self.run_id, call_id, result)
+
+    def deny_call(self, call_id: str, message: str) -> None:
+        self.state.finish_call(self.session_id, self.run_id, call_id,
+                               ToolResult("denied", message, False))
+
+    def finish(self, success: bool, error: str | None = None) -> None:
+        if self._finished:
+            return
+        self._finished = True
+        reason = self.last_finish_reason if success else (error or "turn_failed")
+        self.state.close_turn(self.session_id, self.run_id, success, reason)
+
+
+class PersistentApprovalStore:
+    """Parent Web approval queue backed by SQLite, with process-level resume ids."""
+
+    def __init__(self, state: WebState):
+        self.state = state
+        self._run_ids: dict[str, str] = {}
+
+    def _to_process(self, row) -> ProcessApproval:
+        return ProcessApproval(
+            id=row.id,
+            session_id=row.session_id,
+            run_id=self._run_ids.get(row.id, ""),
+            call_id=original_call_id(row.call_id, row.turn_id) or row.call_id,
+            tool_name=row.tool_name,
+            arguments=row.arguments,
+            description=row.description,
+            status=row.status,
+            decided_by=row.decided_by,
+            created_at=row.created_at,
+            decided_at=row.decided_at,
+        )
+
+    def request(self, *, session_id, run_id, call_id, tool_name, arguments,
+                description) -> ProcessApproval:
+        row = self.state.record_approval_request(
+            session_id, f"{run_id}:{call_id}", tool_name, arguments, description)
+        self._run_ids[row.id] = run_id
+        return self._to_process(row)
+
+    def decide(self, approval_id, decision, *, actor):
+        try:
+            row = self.state.decide_approval(approval_id, decision, actor)
+        except (ApprovalError, ConflictError, StateError):
+            raise ApprovalConflict(approval_id) from None
+        except NotFoundError:
+            raise ApprovalNotFound(approval_id) from None
+        return self._to_process(row)
+
+    def close(self, approval_id, *, status, actor="system", reason=None):
+        if status not in CLOSURES:
+            raise ValueError("Unsupported approval close status")
+        row = self.state.get_approval(approval_id)
+        if row is None:
+            raise ApprovalNotFound(approval_id)
+        if row.status == status:
+            return self._to_process(row)
+        if row.status != PENDING:
+            raise ApprovalConflict(approval_id)
+        try:
+            row = self.state.close_approval(approval_id, status, actor=actor, reason=reason)
+        except (ApprovalError, ConflictError, StateError):
+            raise ApprovalConflict(approval_id) from None
+        except NotFoundError:
+            raise ApprovalNotFound(approval_id) from None
+        return self._to_process(row)
+
+    def get(self, approval_id):
+        row = self.state.get_approval(approval_id)
+        return self._to_process(row) if row is not None else None
+
+    def find_for_call(self, call_id):
+        return None
+
+    def list_all(self, session_id=None):
+        return [self._to_process(row) for row in self.state.list_approvals(session_id)]
+
+    def list_pending(self, session_id=None):
+        return [self._to_process(row) for row in self.state.list_approvals(
+            session_id, pending_only=True)]
+
+    def session_exists(self, session_id):
+        return self.state.load_session(session_id) is not None
+
+    def record_audit(self, *, action, actor, session_id=None, detail=None):
+        row = self.state.record_audit(action=action, actor=actor,
+                                      session_id=session_id, detail=detail)
+        return ProcessAudit(id=row.id, session_id=row.session_id, actor=row.actor,
+                            action=row.action, detail=row.detail,
+                            created_at=row.created_at)
+
+    def list_audits(self, session_id=None, *, limit=100):
+        return [ProcessAudit(id=row.id, session_id=row.session_id, actor=row.actor,
+                             action=row.action, detail=row.detail,
+                             created_at=row.created_at)
+                for row in self.state.list_audits(session_id, limit=limit)]
+
+
+class SqliteSubagentRunStore:
+    """``SubagentRunStore`` shape over the persisted ``subagent_runs`` table."""
+
+    def __init__(self, state: WebState):
+        self.state = state
+
+    @staticmethod
+    def _wrap(row):
+        return ProcessSubagentRun(
+            id=row.id,
+            session_id=row.session_id,
+            parent_task_id=row.parent_task_id,
+            status=row.status,
+            context_json=row.context_json,
+            result_json=row.result_json,
+            created_at=row.created_at,
+            updated_at=getattr(row, "finished_at", None) or row.created_at,
+        )
+
+    def save_run(self, run_id, session_id, *, parent_task_id=None, status="running",
+                 context_json=None):
+        return self._wrap(self.state.save_run(
+            run_id, session_id, parent_task_id=parent_task_id, status=status,
+            context_json=context_json))
+
+    def update_run(self, run_id, *, status, result_json=None):
+        return self._wrap(self.state.update_run(run_id, status=status,
+                                                result_json=result_json))
+
+    def load_run(self, run_id):
+        row = self.state.load_run(run_id)
+        return self._wrap(row) if row is not None else None
+
+    def list_runs(self, session_id=None):
+        return [self._wrap(row) for row in self.state.list_runs(session_id)]
+
+    def list_for_parent(self, parent_run_id):
+        return [row for row in self.list_runs() if row.parent_run_id == parent_run_id]
+
+
+__all__ = [
+    "DispatchConflict",
+    "OPEN_TURN_STATUSES",
+    "PersistentApprovalStore",
+    "PersistentTurnRecorder",
+    "SqliteSubagentRunStore",
+    "WebState",
+    "default_database_path",
+    "original_call_id",
+    "public_event",
+    "public_message",
+    "public_session",
+    "public_tool_call",
+    "public_turn",
+    "public_usage",
+]

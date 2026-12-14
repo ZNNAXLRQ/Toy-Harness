@@ -3,6 +3,7 @@ from pathlib import Path
 
 import uvicorn
 
+from app.core.config.settings import load_settings
 from app.web.api import create_app
 
 
@@ -13,12 +14,22 @@ def main(argv=None):
     parser.add_argument("--offline", action="store_true", help="Use the scripted FakeProvider")
     parser.add_argument("--provider-env-file", default=None,
                         help="Managed model settings file to read and write (defaults to the project .env)")
+    parser.add_argument("--database", default=None,
+                        help="SQLite state file (defaults to database.path in the configuration)")
     args = parser.parse_args(argv)
     if not 1 <= args.port <= 65535:
         parser.error("--port must be between 1 and 65535")
     provider_env_file = Path(args.provider_env_file).expanduser() if args.provider_env_file else None
+    if args.database:
+        database_path = Path(args.database).expanduser()
+    else:
+        try:
+            database_path = load_settings().database_path()
+        except Exception:
+            parser.error("could not resolve database.path from the configuration")
     try:
-        app = create_app(args.workspace, offline=args.offline, provider_env_file=provider_env_file)
+        app = create_app(args.workspace, offline=args.offline, provider_env_file=provider_env_file,
+                         database_path=database_path)
     except (OSError, ValueError):
         parser.error("--workspace must be an existing, accessible workspace directory")
     uvicorn.run(app, host="127.0.0.1", port=args.port, proxy_headers=False, access_log=False)

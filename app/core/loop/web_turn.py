@@ -82,6 +82,7 @@ class WebTurnEngine:
         on_event: Callable[[dict], None] | None = None,
         max_iterations: int = 15,
         subagents=None,
+        recorder=None,
     ) -> None:
         if not isinstance(max_iterations, int) or isinstance(max_iterations, bool) or max_iterations < 1:
             raise ValueError("max_iterations must be a positive integer")
@@ -94,6 +95,7 @@ class WebTurnEngine:
         self.on_event = on_event
         self.max_iterations = max_iterations
         self.subagents = subagents
+        self.recorder = recorder
         self.messages: list[dict] = []
         self.trace: list[dict] = []
         self.tokens = 0
@@ -159,12 +161,17 @@ class WebTurnEngine:
                   actor=approval.decided_by or "web-user")
         try:
             call = pending.response.tool_calls[pending.index]
+            try:
+                self._begin_call(call.id)
+            except Exception:
+                return self._finish(False, "", "Tool approval denied")
             self.emit("tool_start", iteration=self.iteration, call_id=call.id,
                       name=call.name, raw_arguments=call.arguments)
             started = time.monotonic()
             self.tool_calls += 1
             self.tools.approve_call(call.id)
             result = self.tools.execute(call.id, call.name, pending.arguments)
+            self._finish_call(call.id, result)
             self._record_result(call, pending.arguments, result, started)
             if result.status == "denied":
                 self._deny_pending_calls(pending.response, pending.index, pending.arguments)
@@ -174,6 +181,30 @@ class WebTurnEngine:
         except Exception as error:
             return self._finish(False, "", redact(f"{type(error).__name__}: {error}"))
 
+    # --- persistence hooks --------------------------------------------
+    def _begin_call(self, call_id: str) -> None:
+        if self.recorder is not None:
+            self.recorder.begin_call(call_id)
+
+    def _finish_call(self, call_id: str, result: ToolResult) -> None:
+        if self.recorder is not None:
+            self.recorder.finish_call(call_id, result)
+
+    def _deny_call(self, call_id: str, message: str) -> None:
+        if self.recorder is not None:
+            self.recorder.deny_call(call_id, message)
+
+    def _record_response(self, response: ModelResponse, model_call_id: str | None) -> None:
+        if self.recorder is not None and model_call_id is not None:
+            self.recorder.record_response(response, model_call_id)
+
+    def _fail_model(self, model_call_id: str | None) -> None:
+        if self.recorder is not None and model_call_id is not None:
+            try:
+                self.recorder.fail_model(model_call_id)
+            except Exception:  # noqa: BLE001 - the turn failure is reported below
+                pass
+
     # --- model/tool drive ---------------------------------------------
     def _drive(self) -> TurnOutcome:
         try:
@@ -181,14 +212,22 @@ class WebTurnEngine:
                 self.iteration = iteration
                 self._merge_subagent_results()
                 observed = self._merged_results
-                response = self.provider.complete(self.messages, self.tools.schemas)
+                model_call_id = (self.recorder.begin_model()
+                                 if self.recorder is not None else None)
+                try:
+                    response = self.provider.complete(self.messages, self.tools.schemas)
+                except Exception:
+                    self._fail_model(model_call_id)
+                    raise
                 self.tokens += response.tokens
                 serial_calls = [call.to_message() for call in response.tool_calls]
                 self.emit("model_response", iteration=iteration, content=response.content,
                           finish_reason=response.finish_reason, tool_calls=serial_calls)
                 if response.finish_reason in {"length", "content_filter"}:
+                    self._record_response(response, model_call_id)
                     return self._finish(False, response.content or "", "Incomplete model response")
                 if not response.tool_calls:
+                    self._record_response(response, model_call_id)
                     self.messages.append({"role": "assistant", "content": response.content or ""})
                     # A background run may finish while the parent model is
                     # composing its answer.  Join once (bounded, waiting-approval
@@ -206,6 +245,7 @@ class WebTurnEngine:
                 if any(not identifier or identifier in self.used_ids for identifier in ids) or len(set(ids)) != len(ids):
                     raise ValueError("Tool call IDs must be non-empty and unique within a run")
                 self.used_ids.update(ids)
+                self._record_response(response, model_call_id)
                 assistant = {"role": "assistant", "content": response.content, "tool_calls": serial_calls}
                 if response.reasoning_content is not None:
                     assistant["reasoning_content"] = response.reasoning_content
@@ -232,6 +272,12 @@ class WebTurnEngine:
                 started = time.monotonic()
                 self.tool_calls += 1
                 result = ToolResult("error", f"Tool error ({type(error).__name__}): {error}")
+                try:
+                    self._begin_call(call.id)
+                except Exception:
+                    pass
+                else:
+                    self._finish_call(call.id, result)
                 self._record_result(call, None, result, started)
                 continue
             decide = getattr(self.tools, "approval_decision", None)
@@ -252,6 +298,8 @@ class WebTurnEngine:
                     "the operation was refused.",
                     False,
                 )
+                self._deny_call(call.id, "Tool target is not available or outside the "
+                                         "server-authorized workspace.")
                 self._record_result(call, arguments, result, started)
                 self._skip_remaining(response, index)
                 return self._finish(False, "Operation refused; the turn was stopped without using another tool.",
@@ -263,7 +311,14 @@ class WebTurnEngine:
                               name=call.name, raw_arguments=call.arguments)
                     started = time.monotonic()
                     self.tool_calls += 1
-                    self._record_result(call, arguments, ToolResult("error", problem), started)
+                    result = ToolResult("error", problem)
+                    try:
+                        self._begin_call(call.id)
+                    except Exception:
+                        pass
+                    else:
+                        self._finish_call(call.id, result)
+                    self._record_result(call, arguments, result, started)
                     continue
                 if decision == "approval":
                     approval = self.approvals.request(
@@ -293,11 +348,13 @@ class WebTurnEngine:
                 approve = getattr(self.tools, "approve_call", None)
                 if callable(approve):
                     approve(call.id)
+            self._begin_call(call.id)
             self.emit("tool_start", iteration=self.iteration, call_id=call.id,
                       name=call.name, raw_arguments=call.arguments)
             started = time.monotonic()
             self.tool_calls += 1
             result = self.tools.execute(call.id, call.name, arguments)
+            self._finish_call(call.id, result)
             self._record_result(call, arguments, result, started)
             if result.status == "denied":
                 self._skip_remaining(response, index)
@@ -316,6 +373,7 @@ class WebTurnEngine:
     def _skip_remaining(self, response: ModelResponse, index: int) -> None:
         for call in response.tool_calls[index + 1:]:
             result = ToolResult("denied", "Skipped because an earlier operation was refused.", False)
+            self._deny_call(call.id, "Skipped because an earlier operation was refused.")
             self.emit("tool_skipped", call_id=call.id, name=call.name, status=result.status)
             self.messages.append({"role": "tool", "content": result.to_content(), "tool_call_id": call.id})
 
@@ -324,6 +382,7 @@ class WebTurnEngine:
 
         for call in response.tool_calls[index:]:
             result = ToolResult("denied", "Operation denied by the approver.", False)
+            self._deny_call(call.id, "Operation denied by the approver.")
             self.emit("tool_skipped", call_id=call.id, name=call.name, status=result.status)
             self.messages.append({"role": "tool", "content": result.to_content(), "tool_call_id": call.id})
 
@@ -393,10 +452,18 @@ class WebTurnEngine:
         self.status = COMPLETED if success else FAILED
         self.pending = None
         self._join_subagents()
+        if self.recorder is not None:
+            try:
+                self.recorder.finish(success, error)
+            except Exception as sink_error:  # noqa: BLE001 - history cannot mask the turn result
+                success = False
+                error = redact(f"State persistence failed: {type(sink_error).__name__}: {sink_error}")
+                self.status = FAILED
         try:
             self.emit("agent_end", success=success, content=content, error=error)
         except Exception as sink_error:
             success = False
+            self.status = FAILED
             error = redact(f"Event delivery failed: {type(sink_error).__name__}: {sink_error}")
         return TurnOutcome(
             status=self.status,

@@ -215,6 +215,28 @@ class HistoryStore:
         checkpoint(db, session_id, message_seq(db, session_id), "paused")
 
     @operation(write=True)
+    def complete_turn(self, db, session_id, reason=None):
+        """Finish the active turn and the session as one unit.
+
+        ``record_assistant_turn`` completes a turn that requested no tools.  The
+        Web engine may still spend one more iteration on a merged background
+        result, so it appends that answer with ``append_message`` and calls this
+        method only when the turn is really over.
+        """
+
+        active_session(db, session_id)
+        turn = active_turn(db, session_id)
+        if turn is not None:
+            set_turn(db, session_id, "completed", reason)
+        db.execute(
+            "UPDATE sessions SET status='completed', updated_at=? WHERE id=?",
+            (now(), session_id),
+        )
+        if turn is None:
+            emit(db, session_id, "turn_completed", payload={"reason": reason} if reason else {})
+        return require(db, "sessions", session_id)
+
+    @operation(write=True)
     def resume_history(self, db, session_id):
         turn = active_turn(db, session_id)
         if not turn:
@@ -344,6 +366,24 @@ class HistoryStore:
         return db.execute(
             "SELECT * FROM v_turn_history WHERE id=? AND session_id=?",
             (turn_id, session_id),
+        ).fetchone()
+
+    @operation()
+    def find_turn(self, db, turn_id):
+        """Look up one turn without knowing its session (Web run history)."""
+
+        return db.execute(
+            "SELECT * FROM v_turn_history WHERE id=?", (turn_id,)
+        ).fetchone()
+
+    @operation()
+    def latest_turn(self, db, session_id):
+        """Newest turn in one session (startup recovery must not page history)."""
+
+        return db.execute(
+            """SELECT * FROM v_turn_history WHERE session_id=?
+            ORDER BY turn_no DESC LIMIT 1""",
+            (session_id,),
         ).fetchone()
 
     @operation()

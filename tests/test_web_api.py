@@ -84,22 +84,21 @@ def test_static_runtime_and_registry_directory(tmp_path):
         }
 
 
-@pytest.mark.parametrize("path", [
-    "/api/sessions",
-    "/api/sessions/search?query=hello&scope=workspace",
-    "/api/sessions/session-1",
-    "/api/sessions/session-1/messages",
-    "/api/sessions/session-1/tool-calls",
-    "/api/sessions/session-1/approvals?pending=1",
-])
-def test_session_queries_have_stable_not_connected_contract(tmp_path, path):
+def test_session_queries_use_the_real_history_contract(tmp_path):
     with client_for(tmp_path) as client:
-        response = client.get(path)
-    assert response.status_code == 501
-    assert response.headers["cache-control"] == "no-store"
-    body = response.json()
-    assert body["error"] == "not_connected"
-    assert body["capability"].startswith("session")
+        listed = client.get("/api/sessions")
+        assert listed.status_code == 200 and listed.json() == {"sessions": []}
+        assert listed.headers["cache-control"] == "no-store"
+        assert client.get("/api/sessions/search?query=hello&scope=workspace").json() == {
+            "results": []}
+        for path in ("/api/sessions/session-1", "/api/sessions/session-1/messages",
+                     "/api/sessions/session-1/tool-calls",
+                     "/api/sessions/session-1/approvals?pending=1",
+                     "/api/sessions/session-1/events/history"):
+            response = client.get(path)
+            assert response.status_code == 404
+            assert response.headers["cache-control"] == "no-store"
+            assert response.json() == {"error": "not_found"}
 
 
 def test_read_tool_through_actual_agent_and_safe_event_projection(tmp_path, monkeypatch):
@@ -1124,7 +1123,7 @@ def test_subagent_stream_emits_started_finished_and_parent_summary(tmp_path):
         assert "streamed subagent summary" in json.dumps(result["events"])
 
 
-def test_subagent_runs_are_session_scoped_and_process_local(tmp_path):
+def test_subagent_runs_are_session_scoped_and_persist_across_restart(tmp_path):
     parent_factory = lambda: delegation_provider(final="done")
     subagent_factory = lambda: FakeProvider([ModelResponse(content="subagent done")])
     app = create_app(tmp_path, offline=True, fake_provider_factory=parent_factory,
@@ -1149,12 +1148,15 @@ def test_subagent_runs_are_session_scoped_and_process_local(tmp_path):
         assert {row["id"] for row in refreshed.get("/api/subagents").json()["subagents"]} == {one_id, two_id}
         assert refreshed.get(f"/api/subagents/{one_id}").json()["subagent"]["session_id"] == "session-a"
 
-    # A new app is a new process state: no persistence and no cross-process recovery.
+    # A new app for the same workspace is a process restart: durable results
+    # remain readable, and history access never dispatches a run again.
     with TestClient(create_app(tmp_path, offline=True, fake_provider_factory=parent_factory,
                                fake_subagent_factory=subagent_factory),
                     base_url="http://127.0.0.1:8080") as restarted:
-        assert restarted.get("/api/subagents").json()["subagents"] == []
-        assert restarted.get(f"/api/subagents/{one_id}").status_code == 404
+        assert {row["id"] for row in restarted.get("/api/subagents").json()["subagents"]} == {
+            one_id, two_id}
+        assert restarted.get(f"/api/subagents/{one_id}").json()["subagent"]["session_id"] == "session-a"
+        assert restarted.get("/api/sessions/session-other/subagents").json()["subagents"] == []
 
 
 def test_two_independent_subagents_overlap_and_the_parent_turn_continues(tmp_path):
@@ -1570,8 +1572,8 @@ def test_subagent_approval_timeout_expires_the_pending_record(tmp_path, monkeypa
         assert row["status"] == "waiting_approval" and approval_id
 
         finished = wait_until(
-            lambda: (lambda item: item if item["status"] != "waiting_approval" else None)(
-                client.get(f"/api/subagents/{run_id}").json()["subagent"]),
+            lambda: (lambda item: item if item["status"] in {"success", "failed", "cancelled"}
+                     else None)(client.get(f"/api/subagents/{run_id}").json()["subagent"]),
             message="expired subagent run",
         )
         assert finished["status"] == "failed"

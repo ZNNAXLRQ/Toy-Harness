@@ -10,6 +10,7 @@ from threading import RLock
 from uuid import uuid4
 
 from app.common.api.runtime import LLMProvider
+from app.common.exception import ConflictError, NotFoundError, StateError
 from app.common.model.runtime import ModelResponse, ToolCall, ToolResult
 from app.core.loop import (
     ApprovalConflict,
@@ -20,10 +21,22 @@ from app.core.loop import (
 )
 from app.core.provider import FakeProvider, OpenAIProvider, normalize_base_url
 from app.core.subagent import DELEGATABLE_TOOLS, WorkspaceClaims
+from app.state.persistence.workspaces import WorkspaceError
 from app.tools.registry import create_builtin_registry, validate_arguments
 from app.tools.workspace import Workspace
 
 from app.web.provider_settings import ENV_FILE, ProviderSettingsError, resolve_profile
+from app.web.history import (
+    PersistentApprovalStore,
+    SqliteSubagentRunStore,
+    WebState,
+    public_event,
+    public_message,
+    public_session,
+    public_tool_call,
+    public_turn,
+    public_usage,
+)
 from app.web.redaction import WEB_PROMPT, public_data, public_text as _public_text
 from app.web.subagents import DELEGATE_SCHEMA, DELEGATE_TOOL, SubagentService, public_subagent
 
@@ -633,7 +646,8 @@ class WebRun:
 
 class Runtime:
     def __init__(self, workspace, offline=False, fake_provider_factory: Callable[[], LLMProvider] | None = None,
-                 provider_env_file=None, fake_subagent_factory: Callable[[], LLMProvider] | None = None):
+                 provider_env_file=None, fake_subagent_factory: Callable[[], LLMProvider] | None = None,
+                 database_path=None):
         if fake_provider_factory is not None and not offline:
             raise ValueError("A fake provider factory requires offline mode")
         if fake_subagent_factory is not None and not offline:
@@ -645,10 +659,23 @@ class Runtime:
         self.provider_env_file = provider_env_file
         self._uses_default_offline_provider = fake_provider_factory is None
         self.WEB_PROMPT = WEB_PROMPT
-        self.approvals = ProcessApprovalStore()
+        # Assemble the real database at startup.  Only the first accepted
+        # non-empty prompt creates a session; startup recovery settles turns
+        # that the previous process left unfinished.
+        self.state = WebState(database_path, workspace)
+        self.approvals = PersistentApprovalStore(self.state)
+        # Background subagents own a process-local queue; their decisions are
+        # mirrored into the persistent audit log below.
+        self.subagent_approvals = ProcessApprovalStore()
         self.claims = WorkspaceClaims()
-        self.subagents = SubagentService(self._build_subagent_provider, approvals=self.approvals,
-                                         claims=self.claims)
+        self.subagents = SubagentService(
+            self._build_subagent_provider,
+            approvals=self.subagent_approvals,
+            claims=self.claims,
+            run_store=SqliteSubagentRunStore(self.state),
+            usage=self.state,
+            audit_sink=self._record_subagent_audit,
+        )
         self.tools = ReadOnlyTools(workspace, subagents=self.subagents, claims=self.claims)
         self._runs: dict[str, WebRun] = {}
         self._active: dict[str, str] = {}
@@ -756,8 +783,8 @@ class Runtime:
                  "delegatable": schema["function"]["name"] in DELEGATABLE_TOOLS}
                 for schema in tools.all_schemas]
 
-    def tools_for(self, selected, permission=DEFAULT_PERMISSION):
-        return ReadOnlyTools(self.workspace, selected, subagents=self.subagents,
+    def tools_for(self, selected, permission=DEFAULT_PERMISSION, *, workspace=None):
+        return ReadOnlyTools(workspace or self.workspace, selected, subagents=self.subagents,
                              claims=self.claims, permission=permission)
 
     @staticmethod
@@ -896,7 +923,8 @@ class Runtime:
         return 502
 
     def run(self, prompt, selected_tools=None, *, session_id=None,
-            permission=DEFAULT_PERMISSION, profile_id=None, attachments=None):
+            permission=DEFAULT_PERMISSION, profile_id=None, attachments=None,
+            workspace_id=None):
         """Compatibility entry point used by the synchronous JSON route."""
 
         tools = self.tools_for(selected_tools, permission)
@@ -905,7 +933,7 @@ class Runtime:
             return 200, {"result": result, "events": events}
         run = self.start_run(prompt, selected_tools, session_id=session_id,
                              permission=permission, profile_id=profile_id,
-                             attachments=attachments)
+                             attachments=attachments, workspace_id=workspace_id)
         return self.http_status(run), self.run_envelope(run)
 
     def approval_view(self, approval):
@@ -917,7 +945,11 @@ class Runtime:
         return view
 
     def list_approvals(self, session_id=None, *, pending_only=False):
-        rows = self.approvals.list_pending(session_id) if pending_only else self.approvals.list_all(session_id)
+        rows = []
+        for store in (self.approvals, self.subagent_approvals):
+            rows.extend(store.list_pending(session_id) if pending_only
+                        else store.list_all(session_id))
+        rows.sort(key=lambda row: (row.created_at, row.id))
         return [self.approval_view(row) for row in rows]
 
     def _private_values_for(self, session_id):
@@ -928,25 +960,141 @@ class Runtime:
         return ()
 
     def list_audits(self, session_id=None, *, limit=100):
-        return [public_audit(row) for row in self.approvals.list_audits(session_id, limit=limit)]
+        merged = {}
+        for store in (self.approvals, self.subagent_approvals):
+            for row in store.list_audits(session_id, limit=limit):
+                merged.setdefault(self._audit_key(row), row)
+        rows = sorted(merged.values(), key=lambda row: (row.created_at, row.id))
+        return [public_audit(row) for row in rows[-limit:]]
+
+    @staticmethod
+    def _audit_key(row):
+        """The process queue and the durable log describe the same decision.
+
+        Both carry the approval id; the process copy additionally stores the
+        subagent run id and reason.  Keying on the immutable decision identity
+        keeps a mirrored entry from appearing twice.
+        """
+
+        approval_id = None
+        try:
+            detail = json.loads(row.detail) if row.detail else {}
+        except (TypeError, ValueError):
+            detail = {}
+        if isinstance(detail, dict):
+            approval_id = detail.get("approval_id")
+        return (row.session_id, row.action, row.actor, approval_id, row.detail
+                if approval_id is None else None)
 
     # --- run lifecycle -------------------------------------------------
+    @staticmethod
+    def session_title(prompt: str) -> str | None:
+        """Deterministic first-prompt title, mirroring the browser's naming rule."""
+
+        text = str(prompt or "")
+        text = re.sub(r"(?:\x1b\]|\x9d)(?:(?!\x07|\x1b\\)[\s\S])*(?:\x07|\x1b\\|$)", "", text)
+        text = re.sub(r"(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]", "", text)
+        text = re.sub(r"\x1b[@-_]", "", text)
+        text = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]", "", text)
+        text = re.sub(r"[\u200b\u200e\u200f\u202a-\u202e\u2060-\u2064\u2066-\u206f\ufeff]",
+                      "", text)
+        line = next((part.strip() for part in text.splitlines() if part.strip()), "")
+        line = re.sub(r"^(?:#{1,6}\s+|>+\s*|[-*+]\s+|\d+[.)]\s+)+", "", line)
+        title = re.sub(r"\s+", " ", line).strip()
+        if not title:
+            return None
+        characters = list(title)
+        if len(characters) <= 24:
+            return title
+        clipped = "".join(characters[:24])
+        boundary = clipped.rfind(" ")
+        head = (clipped[:boundary] if boundary >= 12 else clipped).rstrip()
+        return (head or clipped.rstrip()) + "…"
+
+    def _record_subagent_audit(self, *, action, actor, session_id, detail=None):
+        try:
+            self.state.record_audit(action=action, actor=actor, session_id=session_id,
+                                    detail=detail)
+        except Exception:  # noqa: BLE001 - auditing is best effort for a process-local queue
+            pass
+
+    @staticmethod
+    def _provider_name(provider) -> str:
+        return getattr(provider, "provider", None) or type(provider).__name__
+
+    @staticmethod
+    def _resolved_model(provider, profile) -> str | None:
+        return (profile or {}).get("model") or getattr(provider, "model", None)
+
+    @staticmethod
+    def _discard_client(client):
+        if client is not None:
+            try:
+                client.close()
+            except Exception:
+                pass
+
     def start_run(self, prompt, selected_tools=None, *, session_id=None, on_event=None,
-                  permission=DEFAULT_PERMISSION, profile_id=None, attachments=None):
+                  permission=DEFAULT_PERMISSION, profile_id=None, attachments=None,
+                  workspace_id=None):
         if permission not in PERMISSIONS:
             raise ToolSelectionError("Invalid Web permission")
         profile = self.profile_for(profile_id)
         snapshot = validate_attachments(attachments)
-        tools = self.tools_for(selected_tools, permission)
-        run_id = uuid4().hex
-        session_id = session_id or run_id
         with self._runs_lock:
-            active_id = self._active.get(session_id)
+            active_id = self._active.get(session_id) if session_id else None
             if active_id is not None:
                 active = self._runs.get(active_id)
                 if active is not None and active.status in {"running", "waiting_approval"}:
                     raise RunConflict("session already has an active turn")
-            provider, private_values, client, connection = self._build_provider(tools, profile)
+        # Validate the existing session and its fixed directory (or the chosen
+        # registered workspace) before opening any provider connection.
+        directory = None
+        existing = self.state.load_session(session_id) if session_id else None
+        if existing is not None:
+            if existing.status in {"failed", "abandoned"}:
+                raise RunConflict("session is not runnable")
+            try:
+                directory = self.state.session_directory(existing.id)
+            except Exception:
+                raise RunConflict("session directory is unavailable") from None
+        elif workspace_id is not None:
+            try:
+                workspace = self.state.get_workspace(workspace_id)
+            except (NotFoundError, WorkspaceError):
+                raise RunConflict("workspace is not available") from None
+            if workspace is None or getattr(workspace, "available", True) is False:
+                raise RunConflict("workspace is not available")
+        # Build the provider before creating a session: a request that cannot
+        # reach the model is not "accepted" and must not leave an empty session.
+        provisional = self.tools_for(selected_tools, permission)
+        provider, private_values, client, connection = self._build_provider(provisional, profile)
+        try:
+            row = existing
+            if row is None:
+                try:
+                    row = self.state.create_session(
+                        session_id=session_id, title=self.session_title(prompt),
+                        workspace_id=workspace_id)
+                except StateError:
+                    if not session_id:
+                        raise
+                    row = self.state.load_session(session_id)
+                    if row is None:
+                        raise
+            session_id = row.id
+            if directory is None:
+                try:
+                    directory = self.state.session_directory(session_id)
+                except Exception:
+                    raise RunConflict("session directory is unavailable") from None
+            tools = self.tools_for(selected_tools, permission, workspace=directory)
+            tools.private_values = private_values
+            started = self.state.start_turn(session_id, compose_prompt(prompt, snapshot))
+            run_id = started.turn_id
+            recorder = self.state.turn_recorder(
+                session_id, run_id, self._provider_name(provider),
+                self._resolved_model(provider, profile), private_values)
             engine = WebTurnEngine(
                 run_id=run_id,
                 session_id=session_id,
@@ -956,6 +1104,7 @@ class Runtime:
                 system_prompt=WEB_PROMPT,
                 on_event=on_event,
                 subagents=self.subagents,
+                recorder=recorder,
             )
             now = int(time.time() * 1000)
             run = WebRun(run_id, session_id, prompt, tools, engine, provider, client,
@@ -973,8 +1122,18 @@ class Runtime:
                 on_event=lambda kind, payload: engine.emit(kind, **payload),
                 provider_factory=lambda: self._build_subagent_provider(profile, connection),
             )
-            self._runs[run_id] = run
-            self._active[session_id] = run_id
+            with self._runs_lock:
+                self._runs[run_id] = run
+                self._active[session_id] = run_id
+        except ConflictError as error:
+            self._discard_client(client)
+            raise RunConflict(str(error)) from None
+        except (NotFoundError, WorkspaceError) as error:
+            self._discard_client(client)
+            raise RunConflict(str(error)) from None
+        except Exception:
+            self._discard_client(client)
+            raise
         try:
             outcome = engine.start(compose_prompt(prompt, snapshot))
         except Exception:
@@ -984,6 +1143,7 @@ class Runtime:
                 with self._runs_lock:
                     if self._active.get(session_id) == run.id:
                         self._active.pop(session_id, None)
+            self.state.close_turn(session_id, run.id, False, "turn_failed")
             raise
         with run.lock:
             run.outcome = outcome
@@ -991,6 +1151,9 @@ class Runtime:
             run.updated_at = int(time.time() * 1000)
             if outcome.status not in {"waiting_approval"}:
                 run.close_provider()
+                with self._runs_lock:
+                    if self._active.get(session_id) == run.id:
+                        self._active.pop(session_id, None)
         return run
 
     def resume_run(self, run_id, approval_id=None, *, on_event=None):
@@ -1026,13 +1189,32 @@ class Runtime:
                         self._active.pop(run.session_id, None)
             return run
 
+    def _approval_by_id(self, approval_id):
+        for store in (self.approvals, self.subagent_approvals):
+            row = store.get(approval_id)
+            if row is not None:
+                return store, row
+        return None, None
+
+    def find_approval(self, approval_id):
+        return self._approval_by_id(approval_id)[1]
+
     def decide_approval(self, approval_id, decision, *, actor="web-user", session_id=None):
-        approval = self.approvals.get(approval_id)
+        store, approval = self._approval_by_id(approval_id)
         if approval is None:
             raise ApprovalNotFound(approval_id)
         if session_id is not None and approval.session_id != session_id:
             raise ApprovalConflict("approval belongs to another session")
-        return self.approvals.decide(approval_id, decision, actor=actor or "web-user")
+        decided = store.decide(approval_id, decision, actor=actor or "web-user")
+        if store is self.subagent_approvals:
+            # The subagent queue is process-local; mirror its decision into the
+            # immutable persistent audit trail so a restart keeps the record.
+            self._record_subagent_audit(
+                action="approval_decided", actor=actor or "web-user",
+                session_id=decided.session_id,
+                detail={"approval_id": decided.id, "call_id": decided.call_id,
+                        "tool_name": decided.tool_name, "decision": decision})
+        return decided
 
     def find_run(self, run_id):
         with self._runs_lock:
@@ -1049,7 +1231,7 @@ class Runtime:
 
     def resume_session(self, session_id, approval_id=None, *, on_event=None):
         if approval_id is not None:
-            approval = self.approvals.get(approval_id)
+            _, approval = self._approval_by_id(approval_id)
             if approval is not None and approval.session_id != session_id:
                 raise ApprovalConflict("approval belongs to another session")
         run = self.waiting_run_for_session(session_id)
@@ -1060,6 +1242,8 @@ class Runtime:
         return self.resume_run(run.id, approval_id, on_event=on_event)
 
     def session_exists(self, session_id):
+        if self.state.load_session(session_id) is not None:
+            return True
         with self._runs_lock:
             return any(run.session_id == session_id for run in self._runs.values())
 
@@ -1069,48 +1253,217 @@ class Runtime:
                           key=lambda run: run.created_at)
 
     def run_snapshot(self, run_id):
-        run = self.find_run(run_id)
-        snapshot = {
-            "run": {
-                "run_id": run.id,
-                "session_id": run.session_id,
-                "status": run.status,
-                "run_status": run.status,
-                "created_at": run.created_at,
-                "updated_at": run.updated_at,
-                "permission": run.permission,
-                "model": self.model_view(run),
-            },
-            "result": self.public_result(run),
-            "events": public_events(run.engine.trace_events(), run.tools.registered_names,
-                                    run.private_values),
-            "subagents": self.subagent_rows(run.session_id, parent_run_id=run.id),
-            "approvals": self.list_approvals(run.session_id),
-            "audits": self.list_audits(run.session_id),
-        }
-        pending = self.pending_approval_for_run(run)
-        if pending is not None:
-            snapshot["pending_approval"] = pending
-        return snapshot
+        with self._runs_lock:
+            run = self._runs.get(run_id)
+        if run is not None:
+            snapshot = {
+                "run": {
+                    "run_id": run.id,
+                    "session_id": run.session_id,
+                    "status": run.status,
+                    "run_status": run.status,
+                    "created_at": run.created_at,
+                    "updated_at": run.updated_at,
+                    "permission": run.permission,
+                    "model": self.model_view(run),
+                    "resumable": run.status == "waiting_approval",
+                },
+                "result": self.public_result(run),
+                "events": public_events(run.engine.trace_events(), run.tools.registered_names,
+                                        run.private_values),
+                "subagents": self.subagent_rows(run.session_id, parent_run_id=run.id),
+                "approvals": self.list_approvals(run.session_id),
+                "audits": self.list_audits(run.session_id),
+            }
+            pending = self.pending_approval_for_run(run)
+            if pending is not None:
+                snapshot["pending_approval"] = pending
+            return snapshot
+        persisted = self.persisted_run_snapshot(run_id)
+        if persisted is None:
+            raise RunNotFound(run_id)
+        return persisted
 
-    def session_snapshot(self, session_id):
-        if not self.session_exists(session_id):
+    def persisted_run_snapshot(self, run_id):
+        """Rebuild one run from durable history after the process restarted."""
+
+        turn = self.state.find_turn(run_id)
+        if turn is None:
             return None
-        runs = self.session_runs(session_id)
-        latest = runs[-1] if runs else None
+        session_id = turn.session_id
+        private_values = self._private_values_for(session_id)
+        messages = [row for row in self.state.messages(session_id) if row.turn_id == run_id]
+        assistant = [public_message(row, private_values) for row in messages
+                     if row.role == "assistant"]
+        tool_calls = self.state.tool_calls_for_turn(session_id, run_id)
+        success = turn.status == "completed"
+        if success:
+            error = None
+        elif turn.status == "waiting_approval":
+            error = "approval_required"
+        elif turn.status == "failed" and any(row.status == "denied" for row in tool_calls):
+            error = "tool_denied"
+        else:
+            error = "run_failed"
+        result = {
+            "run_id": run_id,
+            "success": success,
+            "response": assistant[-1]["content"] if success and assistant else "",
+            "tokens": turn.total_tokens or 0,
+            "tool_calls": len(tool_calls),
+            "iterations": len(assistant),
+            "error": error,
+        }
+        events = [public_event(row, private_values)
+                  for row in self.state.events(session_id, limit=1000)
+                  if row.turn_id == run_id]
+        calls = self.state.model_calls(session_id, turn_id=run_id)
+        last_call = calls[-1] if calls else None
         return {
-            "session": {
-                "id": session_id,
-                "status": latest.status if latest else "idle",
-                "created_at": runs[0].created_at if runs else None,
-                "updated_at": latest.updated_at if latest else None,
+            "run": {
+                "run_id": run_id,
+                "session_id": session_id,
+                "status": turn.status,
+                "run_status": turn.status,
+                "created_at": turn.started_at,
+                "updated_at": turn.finished_at or turn.started_at,
+                "permission": DEFAULT_PERMISSION,
+                "model": {"profile_id": None, "label": None,
+                          "model": getattr(last_call, "model", None),
+                          "provider": getattr(last_call, "provider", None)},
+                # The new process has no engine/message state to continue; the
+                # durable row must never advertise itself as resumable.
+                "resumable": False,
             },
-            "runs": [
-                {"run_id": run.id, "status": run.status, "created_at": run.created_at,
-                 "updated_at": run.updated_at, "result": self.public_result(run)}
-                for run in runs
-            ],
+            "result": result,
+            "events": events,
+            "subagents": self.subagent_rows(session_id, parent_run_id=run_id),
             "approvals": self.list_approvals(session_id),
             "audits": self.list_audits(session_id),
-            "subagents": self.subagent_rows(session_id),
         }
+
+    def run_session_id(self, run_id):
+        with self._runs_lock:
+            run = self._runs.get(run_id)
+        if run is not None:
+            return run.session_id
+        turn = self.state.find_turn(run_id)
+        if turn is None:
+            raise RunNotFound(run_id)
+        return turn.session_id
+
+    def session_snapshot(self, session_id):
+        live = self.session_runs(session_id)
+        resumable = any(run.status == "waiting_approval" for run in live)
+        active = any(run.status in {"running", "waiting_approval"} for run in live)
+        detail = self.state.session_detail(
+            session_id, resumable=resumable, active=active,
+            private_values=self._private_values_for(session_id))
+        if detail is None:
+            return None
+        detail["runs"] = [
+            {"run_id": turn["id"], "status": turn["status"],
+             "created_at": turn["started_at"], "updated_at": turn["finished_at"],
+             "total_tokens": turn["total_tokens"]}
+            for turn in detail["turns"]
+        ]
+        detail["approvals"] = self.list_approvals(session_id)
+        detail["audits"] = self.list_audits(session_id)
+        detail["subagents"] = self.subagent_rows(session_id)
+        return detail
+
+    # --- session/history read API --------------------------------------
+    def list_sessions(self, *, workspace_id=None, limit=50):
+        rows = self.state.list_session_rows(workspace_id=workspace_id, limit=limit)
+        result = []
+        for row in rows:
+            live = self.session_runs(row.id)
+            result.append(public_session(
+                row, workspace_id=self.state.session_workspace_id(row.id),
+                resumable=any(run.status == "waiting_approval" for run in live),
+                active=any(run.status in {"running", "waiting_approval"} for run in live),
+                private_values=self._private_values_for(row.id)))
+        return result
+
+    def rename_session(self, session_id, title):
+        if not isinstance(title, str) or not title.strip() or len(title.strip()) > 200:
+            raise ValueError("invalid session title")
+        cleaned = title.strip()
+        if any(ord(char) < 0x20 or ord(char) == 0x7F for char in cleaned):
+            raise ValueError("invalid session title")
+        self.state.update_session(session_id, title=cleaned)
+        return self.session_snapshot(session_id)["session"]
+
+    def session_messages(self, session_id, *, after_seq=0, limit=100):
+        return [public_message(row, self._private_values_for(session_id))
+                for row in self.state.messages(session_id, after_seq=after_seq,
+                                               limit=limit)]
+
+    def session_tool_calls(self, session_id):
+        return [public_tool_call(row, self._private_values_for(session_id))
+                for row in self.state.tool_history(session_id)]
+
+    def session_events(self, session_id, *, after_event_seq=0, limit=100):
+        rows = self.state.events(session_id, after_event_seq=after_event_seq,
+                                 limit=min(limit + 1, 1000))
+        more = len(rows) > limit
+        rows = rows[:limit]
+        return ([public_event(row, self._private_values_for(session_id)) for row in rows],
+                more)
+
+    def session_turns(self, session_id, *, after_turn_no=0, limit=100):
+        return [public_turn(row, self._private_values_for(session_id))
+                for row in self.state.turns(session_id, after_turn_no=after_turn_no,
+                                            limit=limit)]
+
+    def session_usage(self, session_id):
+        return public_usage(self.state.usage(session_id))
+
+    def list_workspaces(self):
+        result = []
+        for row in self.state.list_workspaces():
+            result.append({
+                "id": row.id,
+                "name": row.name,
+                "title": row.name,
+                "path": public_text(row.path),
+                "default": bool(row.is_default),
+                "available": getattr(row, "available", None),
+                "unavailable_reason": getattr(row, "unavailable_reason", None),
+                "sessions": self.list_sessions(workspace_id=row.id, limit=50),
+            })
+        return result
+
+    def search_sessions(self, query, scope="workspace", session_id=None,
+                        *, workspace_id=None, limit=50):
+        term = str(query or "").strip().lower()
+        if not term:
+            return []
+        rows = self.state.list_session_rows(workspace_id=workspace_id, limit=1000)
+        if scope == "session":
+            rows = [row for row in rows if session_id and row.id == session_id]
+        results = []
+        for row in rows:
+            private_values = self._private_values_for(row.id)
+            title = public_text(row.title or "", private_values)
+            if term in title.lower() or term in row.id.lower():
+                results.append({
+                    "type": "session", "session_id": row.id, "session_title": title,
+                    "status": row.status, "id": row.id, "created_at": row.updated_at,
+                    "label": title or row.id, "anchor": None,
+                })
+            for message in self.state.messages(row.id, after_seq=0, limit=1000):
+                content = public_text(message.content or "", private_values)
+                if term not in content.lower():
+                    continue
+                label = " ".join(content.split())
+                if len(label) > 120:
+                    label = label[:119] + "…"
+                results.append({
+                    "type": "message", "session_id": row.id, "session_title": title,
+                    "status": message.role, "id": message.id,
+                    "created_at": message.created_at, "label": label,
+                    "anchor": message.seq,
+                })
+        results.sort(key=lambda item: item["created_at"] or 0, reverse=True)
+        return results[:limit]
