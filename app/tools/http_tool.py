@@ -99,7 +99,10 @@ class HttpTool:
             return ToolResult("error", f"Invalid HTTP request: {error}")
 
         try:
-            return asyncio.run(self._http_get(target, request_headers, _verify_for(target)))
+            return _run_coroutine(
+                lambda: self._http_get(target, request_headers, _verify_for(target)),
+                join_timeout=self.timeout + 5.0,
+            )
         except (httpx.HTTPError, OSError, ValueError) as error:
             return ToolResult("error", f"HTTP request failed: {error}")
 
@@ -156,6 +159,40 @@ class HttpTool:
             return ToolResult(
                 "error", f"HTTP request timed out after {self.timeout:g} seconds."
             )
+
+
+def _run_coroutine(factory, *, join_timeout=None):
+    """Run one coroutine factory to completion from synchronous code.
+
+    ``asyncio.run`` cannot be used when the calling thread already drives an
+    event loop (for example a synchronous extension call made from async code),
+    so that case runs the coroutine on a private worker loop and hands the
+    outcome back to the blocked caller.  The coroutine itself owns the total
+    timeout, leaving the join only as a last-resort guard against a stuck
+    teardown.
+    """
+
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(factory())
+
+    outcome = {}
+
+    def worker():
+        try:
+            outcome["result"] = asyncio.run(factory())
+        except BaseException as error:  # forwarded to the blocked caller below
+            outcome["error"] = error
+
+    thread = threading.Thread(target=worker, name="http-get-sync", daemon=True)
+    thread.start()
+    thread.join(join_timeout)
+    if thread.is_alive():
+        raise TimeoutError("HTTP request did not stop within its timeout budget")
+    if "error" in outcome:
+        raise outcome["error"]
+    return outcome["result"]
 
 
 def _timeout(value):
@@ -357,7 +394,9 @@ def _shared_tls_context():
         with _TLS_CONTEXT_LOCK:
             context = _TLS_CONTEXT
             if context is None:
-                context = httpx.create_ssl_context()
+                # ``trust_env=False`` keeps environment CA overrides out of the
+                # cached context, matching the per-request ``trust_env=False``.
+                context = httpx.create_ssl_context(trust_env=False)
                 _TLS_CONTEXT = context
     return context
 

@@ -4,9 +4,14 @@ All network traffic goes to a loopback fake server owned by the test process.
 Process checks use only ``sys.executable -c`` snippets with no side effects.
 """
 
+import asyncio
+import gc
+import os
+import ssl
 import sys
 import threading
 import time
+import warnings
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
@@ -14,6 +19,7 @@ from unittest.mock import patch
 import pytest
 
 from app.common.model.runtime import ToolResult
+from app.tools import http_tool as http_tool_module
 from app.tools.extensions import (
     ControlledProcess,
     ExtensionError,
@@ -438,6 +444,52 @@ def test_http_timeout_and_bounded_response(http_server):
     redirect = tool.http_get(f"http://127.0.0.1:{port}/redirect")
     assert redirect.status == "error"
     assert "redirect" in redirect.data["error"].lower()
+
+
+def test_https_tls_context_ignores_environment_ca_configuration(tmp_path):
+    missing_file = tmp_path / "missing-ca.pem"
+    missing_dir = tmp_path / "missing-ca-dir"
+    with (
+        patch.object(http_tool_module, "_TLS_CONTEXT", None),
+        patch.dict(
+            os.environ,
+            {"SSL_CERT_FILE": str(missing_file), "SSL_CERT_DIR": str(missing_dir)},
+        ),
+    ):
+        first = http_tool_module._shared_tls_context()
+        second = http_tool_module._shared_tls_context()
+        reused = http_tool_module._verify_for("https://example.invalid/")
+        other = http_tool_module._verify_for("https://other.invalid/")
+
+    assert first is second is reused is other
+    assert isinstance(first, ssl.SSLContext)
+    assert first.verify_mode == ssl.CERT_REQUIRED
+    assert first.check_hostname is True
+    assert not missing_file.exists()
+
+
+async def test_http_registry_execute_works_inside_a_running_loop(http_server):
+    port = http_server.server_address[1]
+    tool = _http_tool(http_server)
+    registry = LocalExtensionRegistry(allowed={"http_get"})
+    registry.register(extension_from(tool))
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        result = registry.execute(
+            "review", "http_get", {"url": f"http://127.0.0.1:{port}/ok"}
+        )
+        gc.collect()
+        # The surrounding loop stays usable after the blocking sync call returns.
+        await asyncio.sleep(0)
+
+    assert result.status == "success"
+    assert result.data["content"] == "hello world"
+    assert http_server.requests == ["/ok"]
+    unawaited = [
+        str(item.message) for item in caught if "never awaited" in str(item.message)
+    ]
+    assert unawaited == []
 
 
 def test_controlled_process_is_unavailable_without_an_allow_list(workspace):
