@@ -1398,6 +1398,162 @@ uvicorn.run(create_app(a.workspace, offline=True, fake_provider_factory=provider
   await next.stop();
 });
 
+test('browser: Harness跨模块验收 — SQLite recovery, approval, rollback and delegation', {
+  timeout: 240_000,
+}, async (t) => {
+  // Only the model is scripted. Inspect its real input after restarting to
+  // verify the locked project instructions and explicitly selected skill.
+  const script = (restarted) => `
+import argparse, json, uvicorn
+from pathlib import Path
+from app.common.model.runtime import ModelResponse, ToolCall
+from app.core.provider import FakeProvider
+from app.web.api import create_app
+from app.web.runtime import offline_provider
+p = argparse.ArgumentParser()
+for flag in ('workspace', 'port', 'provider-env-file', 'database'):
+    p.add_argument('--' + flag)
+p.add_argument('--offline', action='store_true')
+a = p.parse_args()
+
+def call(name, args):
+    return ModelResponse(tool_calls=[ToolCall(name + '-acceptance', name, json.dumps(args))],
+                         finish_reason='tool_calls', tokens=3)
+
+class ResumeProvider:
+    def complete(self, messages, tools):
+        text = json.dumps(messages, ensure_ascii=False)
+        assert 'LOCKED-PROJECT-RULE' in text and 'LOCKED-SKILL-BODY' in text
+        assert 'CHANGED-PROJECT-RULE' not in text and 'CHANGED-SKILL-BODY' not in text
+        return ModelResponse(content='Original turn resumed', tokens=5)
+
+if ${restarted ? 'True' : 'False'}:
+    providers = iter([ResumeProvider(), offline_provider({'delegate_task'})])
+else:
+    providers = iter([
+        FakeProvider([call('read_file', {'file_path': 'hello.txt'}),
+                      ModelResponse(content='Initial history answer', tokens=2)]),
+        FakeProvider([call('write_file', {'file_path': 'note.txt', 'content': 'approved content'})]),
+    ])
+uvicorn.run(create_app(a.workspace, offline=True, fake_provider_factory=lambda: next(providers),
+                       database_path=a.database, provider_env_file=Path(a.provider_env_file)),
+            host='127.0.0.1', port=int(a.port), access_log=False)
+`;
+  const first = await offlineServer(t, { script: script(false) });
+  const note = join(first.workspace, 'note.txt');
+  const instructions = join(first.workspace, 'AGENTS.md');
+  const skillDir = join(first.workspace, '.harness', 'skills', 'review');
+  const skill = join(skillDir, 'SKILL.md');
+  const skillText = (body) => `---\nname: review\ndescription: Review changes\n---\n${body}\n`;
+  await mkdir(skillDir, { recursive: true });
+  await writeFile(instructions, 'LOCKED-PROJECT-RULE');
+  await writeFile(skill, skillText('LOCKED-SKILL-BODY'));
+  await writeFile(note, 'before approval');
+  assert.deepEqual(await sessionIds(first.origin), []);
+  const id = 'harness-cross-module';
+  const detailPath = `/api/sessions/${id}`;
+  const json = async (path, body) => {
+    const response = await fetch(new URL(path, first.origin), body === undefined ? undefined : {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+    });
+    assert.ok(response.ok, `${path}: HTTP ${response.status}`);
+    return response.json();
+  };
+  const initial = await json('/api/runs', { session_id: id, prompt: 'Read the initial note', tools: ['read_file'] });
+  assert.equal(initial.result.response, 'Initial history answer');
+  assert.ok(initial.events.some((event) => event.kind === 'tool_end' && event.name === 'read_file'));
+  const checkpoint = await json(`${detailPath}/checkpoints`, { description: 'Before the approved write' });
+  const pointId = checkpoint.checkpoint.id;
+
+  const { tab, exceptions } = await browser(t, browserExecutable());
+  const run = await tab();
+  const evaluate = (expression) => evaluateIn(run, expression);
+  const query = (selector) => `document.querySelector(${JSON.stringify(selector)})`;
+  const text = (selector) => evaluate(`${query(selector)}?.textContent ?? ''`);
+  const href = (selector) => evaluate(`${query(selector)}?.getAttribute('href')`);
+  const click = (selector) => evaluate(`${query(selector)}.click()`);
+  const look = async (path, page) => {
+    assert.ok(path, `missing link for ${page}`);
+    await run('Page.navigate', { url: new URL(path, first.origin).href });
+    await until(() => evaluate(`Boolean(${query(`#page[data-page="${page}"]:not([hidden])[aria-busy="false"]`)})`), page);
+  };
+  const scoped = (page) => `/html/${page}.html?session=${id}`;
+  const summary = (label) => evaluate(`[...document.querySelectorAll('#session-summary dt')]
+    .find((node) => node.textContent === ${JSON.stringify(label)})?.nextElementSibling.textContent`);
+  const send = (prompt) => evaluate(`document.querySelector('#message').value = ${JSON.stringify(prompt)};
+    document.querySelector('#composer').requestSubmit()`);
+  const tool = (name) => `input[aria-label="${name} 工具开关"]`;
+  await look(scoped('tools'), 'tools');
+  await click(tool('write_file'));
+  await look(scoped('index'), 'chat');
+  // The actual composer streams the round and its pending approval over SSE.
+  await send('Use @review and write the note');
+  await until(() => text('#chat-stream').then((value) => value.includes('等待审批')), 'SSE waiting approval');
+  await until(() => evaluate(`!${query('#send')}.disabled`), 'waiting turn settled');
+  const waiting = await json(detailPath);
+  const approval = waiting.approvals.find((row) => row.status === 'pending');
+  assert.equal(approval?.tool_name, 'write_file');
+  assert.equal(await readFile(note, 'utf8'), 'before approval');
+  await first.stop();
+  await writeFile(instructions, 'CHANGED-PROJECT-RULE');
+  await writeFile(skill, skillText('CHANGED-SKILL-BODY'));
+
+  const second = await offlineServer(t, { script: script(true), workspace: first.workspace,
+    database: first.database, port: first.port });
+  await evaluate('sessionStorage.clear()');
+  await look(scoped('index'), 'chat');
+  assert.match(await text('#chat-stream'), /Initial history answer/);
+  assert.match(await text('#chat-stream'), /Use @review and write the note/);
+  await look(scoped('sessions'), 'sessions');
+  assert.match(await summary('恢复状态'), /可继续未完成轮次/);
+  assert.equal(await summary('已报告 Tokens'), '8');
+  await look(await href('#session-summary a[href*="approvals.html"]'), 'approvals');
+  const approvalRow = `#approval-list [data-approval-id="${approval.id}"]`;
+  await until(() => evaluate(`document.activeElement.dataset.approvalId === ${JSON.stringify(approval.id)}`), 'focused approval');
+  await click(`${approvalRow} [data-decision="approved"]`);
+  await until(() => text('#approval-audit').then((value) => value.includes('已批准')), 'REST approval audit');
+  assert.equal(await readFile(note, 'utf8'), 'approved content');
+  const resumed = await json(`/api/runs/${approval.run_id}`);
+  assert.equal(resumed.result.response, 'Original turn resumed');
+  assert.equal(resumed.run.resumable, false);
+  await look(scoped('sessions'), 'sessions');
+  assert.equal(await summary('恢复状态'), '没有可恢复的轮次');
+  assert.equal(await summary('已报告 Tokens'), '13');
+
+  await look(`${await href('#session-checkpoint-link')}&checkpoint=${encodeURIComponent(pointId)}`, 'checkpoints');
+  await until(() => evaluate(`!${query('#rollback-review')}.disabled`), 'rollback plan ready');
+  assert.match(await text('#rollback-preview'), /note[.]txt/);
+  await click('#rollback-review');
+  await click('#dialog-actions .primary');
+  await until(() => text('#rollback-result').then((value) => value.includes('回滚成功')), 'rollback result');
+  assert.equal(await readFile(note, 'utf8'), 'before approval');
+  const operationHref = await href('#rollback-result a[href*="tasks.html"]');
+  const auditHref = await href('#rollback-result a[href*="audit.html"]');
+  const rollbackId = new URL(auditHref, first.origin).searchParams.get('rollback');
+  await look(operationHref, 'tasks');
+  await until(() => evaluate(`document.activeElement.dataset.operationId === ${JSON.stringify(rollbackId)}`), 'focused rollback operation');
+  assert.equal(await href(`#operation-list [data-operation-id="${rollbackId}"] a[href*="audit.html"]`), auditHref);
+  await look(auditHref, 'audit');
+  assert.match(await text('#audit-list'), /检查点回滚/);
+  assert.ok((await text('#audit-list')).includes(rollbackId));
+  assert.equal(new URL(await href('#audit-list a'), first.origin).searchParams.get('checkpoint'), pointId);
+
+  await look(scoped('tools'), 'tools');
+  await click(tool('write_file'));
+  await click(tool('delegate_task'));
+  await look(scoped('index'), 'chat');
+  assert.match(await text('#chat-stream'), /Original turn resumed/);
+  await send('Delegate a workspace review');
+  await until(() => text('#operation-stream').then((value) => value.includes('Offline subagent review complete.')), 'SSE subagent summary');
+  await until(() => evaluate(`!${query('#send')}.disabled`), 'delegation settled');
+  await look(scoped('subagents'), 'subagents');
+  assert.equal(await evaluate(`${query('#subagent-list [data-subagent-run-id]')}?.dataset.status`), 'success');
+  assert.match(await text('#subagent-results'), /Offline subagent review complete/);
+  assert.equal((await json(detailPath)).turns.length, 3, 'continuation does not create a new turn');
+  assert.deepEqual(exceptions, []);
+  await second.stop();
+});
+
 test('browser: an explicit shared database survives a restart while a new run stays isolated', {
   // One cold Chrome launch plus three server boots; the default database is
   // never touched, so re-running the acceptance suite starts clean every time.
