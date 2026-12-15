@@ -646,50 +646,67 @@ test('browser: real Web lifecycle, search navigation, current-session settings a
   assert.ok(requests.some(({ url }) => url === `${origin}/api/runtime`));
 });
 
-// Shared bootstrapping for the three browser cases split out of the former
-// monolithic detail/history/workspace regression.  Each case owns a fresh
-// temporary SQLite database and its own Chrome profile, and runs serially.
-async function detailBrowserCase(t) {
-  assert.equal(typeof WebSocket, 'function', 'Browser acceptance requires Node.js 22+');
-  const { origin, workspace: launchWorkspace } = await offlineServer(t);
-  const { tab, exceptions, on } = await browser(t, browserExecutable());
+// The offline app can take several seconds to finish its startup GETs on a
+// loaded host. Keep navigation waits bounded within the 240s case budget.
+function webPageReadiness({ origin, run, exceptions, on }) {
   const responses = [];
   on('Network.responseReceived', ({ response, type }) => {
     if (response.url.startsWith(`${origin}/`) && (type === 'Document' || type === 'Fetch')) {
       responses.push({ url: response.url, status: response.status });
+      if (responses.length > 12) responses.shift();
     }
   });
+  const ready = async (page, step = page, matchesUrl = () => true) => {
+    let state = null;
+    let timer;
+    // Cap even an in-flight evaluate, whose normal CDP timeout is longer.
+    const timeout = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error('Timed out waiting for Web page readiness')), 30_000);
+    });
+    try {
+      await until(async () => {
+        state = await Promise.race([evaluateIn(run, `(() => {
+          const page = document.querySelector('#page');
+          const error = document.querySelector('#error');
+          return { url: location.href, page: page?.dataset.page ?? null, hidden: page?.hidden ?? null,
+            ariaBusy: page?.getAttribute('aria-busy') ?? null,
+            error: error && !error.hidden && error.checkVisibility() ? error.textContent.trim() : '' };
+        })()`), timeout]);
+        const url = new URL(state.url);
+        const matches = url.origin === origin && state.page === page && matchesUrl(url);
+        if (matches && state.error) throw new Error(state.error);
+        return matches && state.hidden === false && state.ariaBusy === 'false';
+      }, step, { timeoutMs: 30_000 });
+    } catch (error) {
+      assert.fail(`${step}: ${error.message}\nLast page state: ${JSON.stringify(state)}\n` +
+        `Browser exceptions: ${JSON.stringify(exceptions)}\nRecent server responses: ${JSON.stringify(responses)}`);
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+  const navigate = async (path, page) => {
+    const url = new URL(path, origin).href;
+    await run('Page.navigate', { url });
+    await ready(page, `navigate to ${path}`, (actual) => actual.href === url);
+  };
+  return { ready, navigate };
+}
+
+// These cases were split from the monolithic detail/history/workspace regression.
+// Each case owns a fresh temporary SQLite database and Chrome profile.
+async function detailBrowserCase(t) {
+  assert.equal(typeof WebSocket, 'function', 'Browser acceptance requires Node.js 22+');
+  const { origin, workspace: launchWorkspace } = await offlineServer(t);
+  const { tab, exceptions, on } = await browser(t, browserExecutable());
   const run = await tab();
   const evaluate = (expression) => evaluateIn(run, expression);
   const text = (selector) => evaluate(`document.querySelector(${JSON.stringify(selector)})?.textContent ?? ''`);
   const json = (value) => JSON.stringify(value);
   const api = async (path) => (await fetch(`${origin}${path}`)).json();
-  const ready = async (page, step = page, sessionId) => {
-    let state;
-    try {
-      // The offline server has taken 5–10 seconds to return these GETs on a
-      // loaded host. Allow that latency within the unchanged 240s case budget.
-      await until(async () => {
-        state = await evaluate(`(() => {
-          const page = document.querySelector('#page');
-          const error = document.querySelector('#error');
-          return { url: location.href, page: page?.dataset.page, hidden: page?.hidden,
-            busy: page?.getAttribute('aria-busy'), error: error?.hidden ? '' : error?.textContent };
-        })()`);
-        const matches = state.page === page && (sessionId === undefined ||
-          new URL(state.url).searchParams.get('session') === sessionId);
-        if (matches && state.error) throw new Error(state.error);
-        return matches && state.hidden === false && state.busy === 'false';
-      }, step, { timeoutMs: 30_000 });
-    } catch (error) {
-      assert.fail(`${step}: ${error.message}\nLast page state: ${json(state)}\n` +
-        `Browser exceptions: ${json(exceptions)}\nRecent server responses: ${json(responses.slice(-12))}`);
-    }
-  };
-  const navigate = async (path, page) => {
-    await run('Page.navigate', { url: `${origin}${path}` });
-    await ready(page, `navigate to ${path}`);
-  };
+  const readiness = webPageReadiness({ origin, run, exceptions, on });
+  const ready = (page, step = page, sessionId) => readiness.ready(page, step, (url) =>
+    sessionId === undefined || url.searchParams.get('session') === sessionId);
+  const { navigate } = readiness;
   const settled = () => until(() => evaluate('!document.querySelector("#send").disabled'), 'run settled');
   const send = async (prompt) => {
     await evaluate(`document.querySelector('#message').value = ${json(prompt)};
@@ -2342,8 +2359,7 @@ test('browser: composer attachments, model profiles, permissions and 320px toolb
   const run = await tab();
   const evaluate = (expression) => evaluateIn(run, expression);
   const text = (selector) => evaluate(`document.querySelector(${JSON.stringify(selector)})?.textContent ?? ''`);
-  const ready = (page) => until(() => evaluate(`document.querySelector('#page[data-page="${page}"]:not([hidden])[aria-busy="false"]') !== null`), page);
-  const navigate = async (path, page) => { await run('Page.navigate', { url: `${origin}${path}` }); await ready(page); };
+  const { navigate } = webPageReadiness({ origin, run, exceptions, on });
   const settled = () => until(() => evaluate('!document.querySelector("#send").disabled'), 'run settled');
   const chipCount = () => evaluate('document.querySelectorAll("#attachment-list .attachment-chip").length');
   const streamBodies = () => requests.filter((request) => request.url.endsWith('/api/runs/stream') &&
@@ -2546,12 +2562,11 @@ test('browser: model profile add/edit/select and permission choice with narrow t
   const seeded = { id: 'p-browserfake0', label: 'Browser Fake existing',
     model: 'fake-existing-model', provider: 'openai-compatible' };
   const { origin } = await offlineServer(t, { profiles: [seeded] });
-  const { tab, exceptions } = await browser(t, executable);
+  const { tab, exceptions, on } = await browser(t, executable);
   const run = await tab();
   const evaluate = (expression) => evaluateIn(run, expression);
   const text = (selector) => evaluate(`document.querySelector(${JSON.stringify(selector)})?.textContent ?? ''`);
-  const ready = (page) => until(() => evaluate(`document.querySelector('#page[data-page="${page}"]:not([hidden])[aria-busy="false"]') !== null`), page);
-  const navigate = async (path, page) => { await run('Page.navigate', { url: `${origin}${path}` }); await ready(page); };
+  const { navigate } = webPageReadiness({ origin, run, exceptions, on });
   const settled = () => until(() => evaluate('!document.querySelector("#send").disabled'), 'run settled');
   const evaluateAsync = async (expression) => {
     const { result, exceptionDetails } = await run('Runtime.evaluate',
