@@ -144,6 +144,29 @@ export function projectTurnOperations(session, turn, { index = 0, turnId = turnK
   });
 }
 
+// Internal phase snapshots are not user-created or write-before recovery points.
+export const isRecoveryCheckpoint = (point) => point.kind === 'manual' || point.kind === 'write';
+
+// Checkpoints and rollback attempts are session-level records, not chat turns.
+export function projectRecoveryOperations(session, checkpoints = [], audits = []) {
+  const org = { session_id: session.id, session_title: session.title, turn_id: null };
+  return [
+    ...checkpoints.filter((point) => point.session_id === session.id && isRecoveryCheckpoint(point)).map((point) => ({
+      ...org, id: point.id, checkpoint_id: point.id, kind: 'checkpoint', status: 'created',
+      label: point.description || (point.kind === 'write' ? '自动检查点' : '手动检查点'),
+      created_at: point.created_at,
+    })),
+    ...audits.filter((audit) => audit.session_id === session.id && audit.action === 'rollback_performed')
+      .flatMap((audit) => {
+        const detail = detailOf(audit);
+        if (!detail?.rollback_id || !detail?.checkpoint_id) return [];
+        const status = detail.ok ? 'completed' : detail.counts?.reverted ? 'partial' : 'failed';
+        return [{ ...org, id: detail.rollback_id, checkpoint_id: detail.checkpoint_id, kind: 'rollback',
+          status, execution_status: status, label: '检查点回滚', created_at: audit.created_at, recovery: detail }];
+      }),
+  ].sort((a, b) => timeOf(b.created_at) - timeOf(a.created_at));
+}
+
 /** Rebuild the queue read-model from the browser's tab-local session history. */
 export function projectHistoryOperations(sessions = []) {
   const merged = new Map();

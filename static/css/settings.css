@@ -182,13 +182,24 @@ label.field:has(> select:empty) { display: none; }
 /* Settings cards keep a readable measure for the provider form. */
 .provider-form, .provider-form .field { max-width: 720px; }
 .provider-form .notice { padding: 10px 14px; border-radius: 12px; }
-/* Workspace preferences are browser-only; they sit beside the runtime facts so
-   the saved preference and the actual startup directory never look equivalent. */
+/* Server workspace registry: registration, rename and the default marker all
+   reflect the same SQLite rows the API uses for a new session's directory. */
 .workspace-prefs { display: grid; gap: 10px; margin-top: 16px; }
 .workspace-prefs > .section-head { margin-bottom: 0; }
 .workspace-prefs .field.grow { flex: 1 1 220px; }
 .workspace-prefs .notice { padding: 10px 14px; border-radius: 12px; }
 #workspace-precedence { margin-bottom: 0; }
+.workspace-list { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
+.workspace-item {
+  display: grid; gap: 4px; min-width: 0;
+  padding: 10px 13px; border: 1px solid var(--line); border-radius: 14px; background: var(--subtle);
+}
+.workspace-item .row-head { gap: 6px; align-items: center; }
+.workspace-item strong { min-width: 0; overflow-wrap: anywhere; }
+.workspace-item .workspace-path { min-width: 0; overflow-wrap: anywhere; }
+.workspace-item .workspace-path code { font-size: 11px; }
+.workspace-item[data-default="true"] { border-color: var(--primary); }
+.default-badge { background: var(--good); color: #1c5c47; }
 [role="tab"][aria-selected="true"] { box-shadow: 0 1px 2px #1f2d3d1a; }
 @media (max-width: 650px) { .provider-form, .provider-form .field { max-width: none; } }
 

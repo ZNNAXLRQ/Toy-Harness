@@ -14,7 +14,7 @@
   <div id="sidebar-slot"></div>
   <main id="main" tabindex="-1">
     <header class="masthead">
-      <div><h1 id="page-title" tabindex="-1">会话详情</h1><p>查看浏览器本地会话的名称与历史；工作区偏好仅保存在浏览器，实际运行目录仍由 Web 启动配置决定。</p></div>
+      <div><h1 id="page-title" tabindex="-1">会话详情</h1><p>查看服务端会话的名称、实际目录与历史；旧标签历史仍可查看，且不会上传或覆盖服务端。</p></div>
       <div class="header-tools"><label class="workspace" for="session-select"><span class="sr-only">当前会话</span><select id="session-select" disabled><option>加载中…</option></select></label><span class="badge mode">Web 模式</span><span class="avatar" aria-hidden="true">U</span></div>
     </header>
     <div class="content">
@@ -33,37 +33,23 @@
             <div id="session-empty" class="empty" hidden>未选择会话。请从左侧会话历史打开一个会话详情。</div>
             <div id="session-detail-content" class="session-sections" hidden>
               <dl id="session-summary" class="kv"></dl>
+              <div class="actions"><a class="button" id="session-checkpoint-link" href="checkpoints.html" hidden>查看检查点与回滚</a></div>
               <form id="session-rename-form" class="actions">
                 <label class="field grow" for="session-name">会话名称<input id="session-name" name="name" maxlength="80" required></label>
                 <button type="submit" class="primary">保存名称</button>
                 <span id="session-rename-status" class="meta" role="status"></span>
               </form>
-              <p class="meta">未手动重命名时，首条非空用户消息会在浏览器内生成简短名称；手动名称不会被自动概括覆盖。</p>
+              <p class="meta">服务端在首个非空用户消息时生成简短名称；手动重命名会写入 SQLite，不会被自动概括覆盖。旧标签历史仅在本标签页改名。</p>
             </div>
           </section>
           <section class="card panel" id="workspace-card" aria-labelledby="workspace-title">
             <div class="section-head">
-              <div><h2 id="workspace-title">工作区</h2><p class="meta">保存浏览器偏好并显示「当前会话覆盖 → 默认工作区」的优先顺序。</p></div>
-              <span class="badge">仅浏览器偏好</span>
+              <div><h2 id="workspace-title">工作区</h2><p class="meta">显示会话首次创建时由服务端固定的实际目录；默认工作区只影响新会话。</p></div>
+              <span class="badge" id="workspace-source-badge">加载中…</span>
             </div>
-            <dl id="workspace-runtime" class="kv">
-              <dt>实际运行目录</dt><dd>由 Web 启动参数（--workspace）决定；当前接口不提供路径或切换能力。</dd>
-              <dt>浏览器偏好</dt><dd>仅保存在本机浏览器，不会提交到运行或继续请求。</dd>
-            </dl>
-            <div class="workspace-prefs">
-              <form id="workspace-form" class="actions">
-                <label class="field grow" for="workspace-default">默认工作区（浏览器偏好）<input id="workspace-default" name="default" maxlength="260" placeholder="例如 D:\projects\demo"></label>
-                <label class="field grow" for="workspace-session">当前会话覆盖<input id="workspace-session" name="session" maxlength="260" placeholder="留空表示回退到默认工作区"></label>
-                <button type="submit" class="primary">保存工作区偏好</button>
-                <span id="workspace-status" class="meta" role="status"></span>
-              </form>
-              <div class="actions">
-                <button type="button" id="workspace-clear-default">清除默认工作区</button>
-                <button type="button" id="workspace-clear-session" disabled>清除会话覆盖</button>
-              </div>
-            </div>
-            <dl id="workspace-precedence" class="kv"></dl>
-            <p class="notice">当前 Web 服务只读取启动时的目录；保存的偏好不会生效，也不会改变实际运行目录。</p>
+            <dl id="workspace-runtime" class="kv"></dl>
+            <p id="workspace-precedence" class="meta"></p>
+            <p class="notice">旧标签历史仍可查看；它不会被隐式上传，也不会覆盖服务端记录。工作区登记、改名和默认值在设置页管理。</p>
           </section>
         </div>
       </div>

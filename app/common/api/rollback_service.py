@@ -38,12 +38,37 @@ class CheckpointView(Protocol):
     created_at: int
 
 
+class CompensationView(Protocol):
+    """A write-before ledger row.  ``receipt`` is backend-only.
+
+    ``status``: ``prepared`` (write may not have started), ``applied``
+    (provable write with a stored receipt), ``reverted``, ``not_applied`` or
+    ``unknown`` (crash gap; never executed automatically).
+    """
+
+    id: str
+    session_id: str
+    checkpoint_id: str | None
+    call_id: str
+    tool_name: str
+    target: str | None
+    seq: int | None
+    pre_version: str | None
+    status: str
+    detail: str | None
+    created_at: int
+
+
 @dataclass(frozen=True)
 class RollbackResult:
     checkpoint: CheckpointView
     reverted: Sequence[str] = ()
     failed: Sequence[tuple[str, str]] = field(default_factory=tuple)
     """(call_id, 失败原因)。部分失败时 ``reverted`` 仍然有效，不要整批回退。"""
+    skipped: Sequence[tuple[str, str]] = field(default_factory=tuple)
+    """(call_id, 跳过原因)。重复回滚、未写出或未知状态的项在这里。"""
+    rollback_id: str | None = None
+    """本次补偿尝试的审计 id；每条 ``rollback_actions`` 行另有自己的 id。"""
 
     @property
     def ok(self) -> bool:
@@ -70,6 +95,35 @@ class CheckpointStore(Protocol):
     async def list_checkpoints(self, session_id: str) -> Sequence[CheckpointView]: ...
 
     async def load_checkpoint(self, checkpoint_id: str) -> CheckpointView | None: ...
+
+    # Write-before ledger.  ``start_write`` commits the checkpoint and the
+    # prepared recovery row together, before the filesystem tool runs.
+    async def start_write(
+        self,
+        session_id: str,
+        *,
+        compensation_id: str,
+        call_id: str,
+        tool_name: str,
+        target: str | None,
+        pre_version: str | None,
+        state_json: str | None = None,
+        description: str | None = None,
+        run_id: str | None = None,
+    ) -> tuple[CheckpointView, CompensationView]: ...
+
+    async def finish_write(
+        self,
+        compensation_id: str,
+        *,
+        status: str,
+        receipt: str | None = None,
+        detail: str | None = None,
+    ) -> CompensationView: ...
+
+    async def list_compensations(
+        self, session_id: str
+    ) -> Sequence[CompensationView]: ...
 
 
 class RollbackService(Protocol):

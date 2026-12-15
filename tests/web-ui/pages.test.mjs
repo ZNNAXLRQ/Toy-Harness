@@ -62,7 +62,7 @@ test('one inert sidebar fragment owns the navigation markup and link targets', a
   assert.doesNotMatch(css, /\.sidebar > [^{]*\{[^}]*\border\s*:/);
   const nav = html.match(/<nav class="task-nav"[^>]*>([\s\S]+?)<\/nav>/)[1];
   assert.deepEqual([...nav.matchAll(/<a href="([^"]+)"/g)].map(([, href]) => href),
-    ['tasks.html', 'approvals.html', 'sessions.html', 'subagents.html', 'tools.html', 'audit.html']);
+    ['tasks.html', 'approvals.html', 'sessions.html', 'checkpoints.html', 'subagents.html', 'tools.html', 'audit.html']);
   assert.ok(nav.indexOf('tasks.html') < nav.indexOf('approvals.html'));
   assert.equal((html.match(/href="settings\.html"/g) ?? []).length, 1);
   assert.match(html, /<\/nav>\s*<a class="sidebar-foot" href="settings\.html"[^>]*>.*<\/a>\s*<\/aside>/);
@@ -114,9 +114,9 @@ test('session detail keeps the history switcher, one title-row chat link and no 
   // The left history column is the session switcher on the detail page; the
   // navigation code must not hide it and must link back to sessions.html there.
   assert.doesNotMatch(js, /history\.hidden = route === 'sessions'/);
-  assert.match(js, /function sessionHref\(id, anchor = ''\) \{\s*return route === 'sessions' \? detailUrl\(id, anchor\) : sessionUrl\(id, anchor\);/);
+  assert.match(js, /function sessionHref\(id, anchor = ''\) \{\s*if \(route === 'checkpoints'\) return checkpointUrl\(id\);\s*return route === 'sessions' \? detailUrl\(id, anchor\) : sessionUrl\(id, anchor\);/);
   assert.match(js, /history\.hidden = false/);
-  // The chat transcript is the only cross-page entry and closes the title row.
+  // The chat transcript remains in the title row, with recovery in the detail body.
   assert.ok(html.indexOf('id="sessions-title"') < html.indexOf('id="session-chat-link"'));
   assert.match(html, /<div class="section-head">\s*<div>[\s\S]*?id="sessions-title"[\s\S]*?<\/div>\s*<a href="index\.html" id="session-chat-link"[^>]*hidden>查看聊天历史<\/a>\s*<\/div>/);
   assert.match(css, /\.chat-history-link \{ flex: none; margin-inline-start: auto; \}/);
@@ -124,33 +124,104 @@ test('session detail keeps the history switcher, one title-row chat link and no 
   // cards were the duplicate or non-functional entries this page must drop.
   assert.doesNotMatch(html, /href="#context"|id="checkpoint-rollback"|id="context"|data-current-session/);
   assert.doesNotMatch(html, /创建检查点|审阅并恢复检查点/);
+  assert.match(html, /id="session-checkpoint-link" href="checkpoints\.html" hidden/);
   assert.match(html, /id="session-empty"[^>]*>未选择会话/);
   assert.equal((html.match(/class="card panel/g) ?? []).length, 2, 'current session and workspace cards only');
 });
 
-test('session detail and settings persist browser-only workspace preferences with a visible priority', async () => {
-  for (const page of ['sessions', 'settings']) {
-    const html = await readFile(new URL(`html/${page}.html`, root), 'utf8');
-    for (const id of ['workspace-form', 'workspace-default', 'workspace-session',
-      'workspace-clear-default', 'workspace-clear-session', 'workspace-precedence', 'workspace-runtime']) {
-      assert.match(html, new RegExp(`id="${id}"`), `${page}.html exposes ${id}`);
-    }
-    assert.match(html, /--workspace/);
-    assert.match(html, /仅浏览器偏好/);
-    assert.match(html, /不会生效/);
+test('session detail and settings manage the server workspace registry', async () => {
+  const sessionsHtml = await readFile(new URL('html/sessions.html', root), 'utf8');
+  const settingsHtml = await readFile(new URL('html/settings.html', root), 'utf8');
+  for (const id of ['workspace-runtime', 'workspace-precedence', 'workspace-source-badge']) {
+    assert.match(sessionsHtml, new RegExp(`id="${id}"`), `sessions.html exposes ${id}`);
   }
+  assert.match(sessionsHtml, /实际运行目录|实际目录/);
+  assert.match(sessionsHtml, /不会隐式上传|不会被隐式上传/);
+  for (const id of ['workspace-register-form', 'workspace-path', 'workspace-name',
+    'workspace-select', 'workspace-rename-form', 'workspace-rename',
+    'workspace-set-default', 'workspace-clear-default', 'workspace-list',
+    'workspace-status', 'workspace-runtime', 'workspace-precedence']) {
+    assert.match(settingsHtml, new RegExp(`id="${id}"`), `settings.html exposes ${id}`);
+  }
+  assert.match(settingsHtml, /服务端/);
+  assert.match(settingsHtml, /默认工作区/);
+
   const js = await readFile(new URL('js/web-app.js', root), 'utf8');
   const service = await readFile(new URL('js/web-service.js', root), 'utf8');
-  assert.match(js, /const WORKSPACE_PREFS = 'toy-harness\.web\.workspace\.v1'/);
-  assert.match(js, /当前会话覆盖 → 默认工作区/);
-  assert.match(js, /否：浏览器偏好不会提交到运行请求/);
-  // The saved preference never travels with a run/resume request; those payload
-  // builders have no workspace field at all.
+  for (const call of ['initWorkspaceManager', 'refreshServerHistory', 'ensureSessionRow',
+    'hydrateServerSessionViews', 'service.registerWorkspace', 'service.renameWorkspace',
+    'service.setDefaultWorkspace', 'service.clearDefaultWorkspace', 'service.renameSession']) {
+    assert.ok(js.includes(call), `web-app.js uses ${call}`);
+  }
+  assert.match(js, /mergeSessionViews/);
+  assert.match(js, /旧标签历史/);
+  assert.match(js, /workspaceId: selectedWorkspace/);
+  for (const call of ['async listWorkspaces', 'async registerWorkspace', 'async renameWorkspace',
+    'async setDefaultWorkspace', 'async clearDefaultWorkspace', 'async renameSession']) {
+    assert.ok(service.includes(call), `web-service.js exposes ${call}`);
+  }
+  // Only the first-run payload may pick a workspace; resuming a suspended turn
+  // must keep the directory fixed by the server.
   const runStream = service.slice(service.indexOf('async runStream'), service.indexOf('async listApprovals'));
   const resumeRun = service.slice(service.indexOf('async resumeRun'), service.indexOf('async getRun('));
   assert.ok(runStream && resumeRun);
-  assert.doesNotMatch(runStream, /workspace/i);
+  assert.match(runStream, /workspace_id/);
   assert.doesNotMatch(resumeRun, /workspace/i);
+});
+
+test('server history is authoritative while tab history stays view-only', async () => {
+  const { mergeSessionViews, mergeTurnViews, serverTitleSource, turnsFromServerDetail } =
+    await import(new URL('../../static/js/session-history.js', import.meta.url));
+  const server = mergeSessionViews(
+    [{ id: 'same', title: 'local title', updated_at: 1, turns: [{ id: 'local-turn', prompt: 'local' }] },
+      { id: 'legacy', title: 'Old tab session', title_source: 'manual', updated_at: 5, turns: [] }],
+    [{ id: 'same', title: 'Server title', workspace_id: 'ws-1', cwd: '/root/alpha',
+      status: 'completed', updated_at: 9, created_at: 9 }],
+  );
+  const same = server.find((row) => row.id === 'same');
+  assert.equal(same.server, true);
+  assert.equal(same.title, 'Server title');
+  assert.equal(same.title_source, 'server');
+  assert.equal(same.workspace_id, 'ws-1');
+  assert.equal(same.cwd, '/root/alpha');
+  assert.equal(same.local.title, 'local title', 'the tab cache is kept but never wins');
+  const legacy = server.find((row) => row.id === 'legacy');
+  assert.equal(legacy.server, false);
+  assert.equal(legacy.title, 'Old tab session');
+
+  const detail = {
+    turns: [{ id: 'run-1', status: 'completed', started_at: 10 },
+      { id: 'run-2', status: 'failed', started_at: 20 }],
+    messages: [
+      { turn_id: 'run-1', role: 'user', content: 'Plan release checklist' },
+      { turn_id: 'run-1', role: 'assistant', content: 'done' },
+      { turn_id: 'run-2', role: 'user', content: 'Triage flaky tests' },
+    ],
+    events: [{ run_id: 'run-1', seq: 1, kind: 'tool_end', call_id: 'call-1' },
+      { run_id: 'run-2', seq: 2, kind: 'agent_end' }],
+  };
+  const durable = turnsFromServerDetail(detail);
+  assert.equal(durable.length, 2);
+  assert.equal(durable[0].id, 'run-1');
+  assert.equal(durable[0].run_id, 'run-1');
+  assert.equal(durable[0].prompt, 'Plan release checklist');
+  assert.equal(durable[0].response, 'done');
+  assert.equal(durable[0].events.length, 1);
+  assert.equal(durable[1].status, 'failed');
+  assert.match(durable[1].response, /失败/);
+
+  const merged = mergeTurnViews(durable, [
+    { id: 'turn-local-1', run_id: 'run-1', prompt: 'stale local prompt',
+      attachments: [{ name: 'note.py', size: 4 }], model: { label: 'm' }, permission: 'read_only' },
+    { id: 'turn-live', prompt: 'live prompt', events: [] },
+  ]);
+  assert.equal(merged.length, 3);
+  assert.equal(merged[0].prompt, 'Plan release checklist', 'server prompt wins');
+  assert.deepEqual(merged[0].attachments, [{ name: 'note.py', size: 4 }]);
+  assert.equal(merged[0].permission, 'read_only');
+  assert.equal(merged[2].id, 'turn-live');
+  assert.equal(serverTitleSource('Plan release checklist', detail), 'auto');
+  assert.equal(serverTitleSource('Manual name', detail), 'manual');
 });
 
 test('first-prompt summary is deterministic, single-line and bounded', async () => {

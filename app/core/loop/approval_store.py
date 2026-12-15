@@ -64,6 +64,10 @@ class ProcessApproval:
     decided_by: str | None
     created_at: int
     decided_at: int | None
+    # True for a row rebuilt from the durable approvals table.  A persisted row
+    # written before the public projection existed only exposes its sensitive
+    # values while the owning process can still mask them.
+    persisted: bool = False
 
 
 @dataclass(frozen=True)

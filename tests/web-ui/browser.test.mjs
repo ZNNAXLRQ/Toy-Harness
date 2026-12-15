@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, statSync } from 'node:fs';
 import { once } from 'node:events';
 import { mkdir, mkdtemp, open, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
@@ -62,6 +62,33 @@ const root = new URL('../../static/', import.meta.url);
 const repo = fileURLToPath(new URL('../../', import.meta.url));
 const mime = { html: 'text/html', css: 'text/css', js: 'application/javascript' };
 
+// The acceptance entry may be re-run against the same checkout.  The launcher
+// below always passes ``--database`` so a run never reads or writes the
+// project's default database (``data/harness.db``); each case records that
+// file's state and asserts it was left exactly as found, which is what proves
+// one run cannot see the previous run's sessions, approvals or subagent runs.
+const projectDatabase = join(repo, 'data', 'harness.db');
+
+function databaseState(path) {
+  try {
+    const info = statSync(path);
+    return { exists: true, size: info.size, mtimeMs: info.mtimeMs };
+  } catch (error) {
+    if (error.code === 'ENOENT') return { exists: false, size: 0, mtimeMs: 0 };
+    throw error;
+  }
+}
+
+// A browser case that just booted its own private database must see no
+// sessions until it creates one; a leftover row means the case inherited the
+// previous acceptance run's records.
+async function sessionIds(origin) {
+  const response = await fetch(`${origin}/api/sessions`);
+  assert.ok(response.ok, `session list failed (${response.status})`);
+  return (await response.json()).sessions.map((session) => session.id);
+}
+
+
 // A fresh worktree has no `.venv`, and the stage entry runs Python right after
 // these tests. Prepare the locked environment once, exactly like the entry script.
 function ensureProjectEnvironment() {
@@ -93,17 +120,31 @@ async function evaluateIn(run, expression) {
   return result.value;
 }
 
-async function offlineServer(t, { profiles = [] } = {}) {
+async function offlineServer(t, { profiles = [], database = null, workspace = null,
+  port: reservedPort = null, script = null } = {}) {
   ensureProjectEnvironment();
-  const reservation = createServer().listen(0, '127.0.0.1');
-  await once(reservation, 'listening');
-  const port = reservation.address().port;
-  await new Promise((resolve) => reservation.close(resolve));
+  let port = reservedPort;
+  if (port == null) {
+    const reservation = createServer().listen(0, '127.0.0.1');
+    await once(reservation, 'listening');
+    port = reservation.address().port;
+    await new Promise((resolve) => reservation.close(resolve));
+  }
   const temp = await mkdtemp(join(tmpdir(), 'toy-harness-web-'));
-  const workspace = join(temp, 'workspace');
+  // A restart case reuses both the launch root and the database of the server
+  // it replaces; every other case owns a fresh workspace.
+  const workspacePath = workspace ?? join(temp, 'workspace');
   const logPath = join(temp, 'server.log');
-  await mkdir(workspace);
-  await writeFile(join(workspace, 'hello.txt'), 'hello Web UI');
+  // Every case boots its own SQLite file, so re-running the acceptance suite
+  // never shows the previous run's sessions, approvals or subagent runs.  A
+  // restart case passes the ``database`` path returned by an earlier call to
+  // share exactly that file; nothing else ever shares state.
+  const databasePath = database ?? join(temp, 'state.db');
+  const projectDatabaseBefore = databaseState(projectDatabase);
+  if (workspace === null) {
+    await mkdir(workspacePath);
+    await writeFile(join(workspacePath, 'hello.txt'), 'hello Web UI');
+  }
   // Every test process gets its own managed model settings file.  The browser
   // cases therefore never read or write the checkout's real .env, and a model
   // profile created by a run is removed with this temporary directory.
@@ -115,8 +156,10 @@ async function offlineServer(t, { profiles = [] } = {}) {
   await writeFile(providerEnvFile, `${envLines.join('\n')}\n`, 'utf8');
   const { command, args: commandArgs } = pythonLauncher();
   const log = await open(logPath, 'w');
-  const server = spawn(command, [...commandArgs, 'app.web', '--workspace', workspace,
-    '--offline', '--port', String(port), '--provider-env-file', providerEnvFile],
+  const entry = script ? ['-c', script] : [...commandArgs, 'app.web'];
+  const server = spawn(command, [...entry, '--workspace', workspacePath,
+    '--offline', '--port', String(port), '--provider-env-file', providerEnvFile,
+    '--database', databasePath],
   { cwd: repo, stdio: ['ignore', log.fd, log.fd] });
   let launchError;
   server.once('error', (error) => { launchError = error; });
@@ -135,7 +178,15 @@ async function offlineServer(t, { profiles = [] } = {}) {
       await Promise.race([exited, sleep(10_000)]);
     }
   };
-  t.after(async () => { await stop(); await rm(temp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); });
+  t.after(async () => {
+    await stop();
+    // A browser launcher that fell back to ``database.path`` from
+    // config/config.yaml would create or touch this file; the acceptance suite
+    // must stay isolated from the checkout's default state.
+    assert.deepEqual(databaseState(projectDatabase), projectDatabaseBefore,
+      'the browser launcher must not write the project database');
+    await rm(temp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  });
   const origin = `http://127.0.0.1:${port}`;
   try {
     await until(async () => {
@@ -146,7 +197,7 @@ async function offlineServer(t, { profiles = [] } = {}) {
   } catch (error) {
     throw new Error(`${error.message}\n${(await readFile(logPath, 'utf8')).trim().split(/\r?\n/).slice(-10).join('\n')}`);
   }
-  return { origin, workspace };
+  return { origin, port, workspace: workspacePath, database: databasePath, stop };
 }
 
 const POLL_INTERVAL_MS = 50;
@@ -367,11 +418,13 @@ test('browser: real Web lifecycle, search navigation, current-session settings a
 }, async (t) => {
   assert.equal(typeof WebSocket, 'function', 'Browser acceptance requires Node.js 22+');
   const executable = browserExecutable();
-  const { origin } = await offlineServer(t);
+  const { origin, workspace: launchWorkspace } = await offlineServer(t);
   const { tab, exceptions, requests } = await browser(t, executable);
   const run = await tab();
   const evaluate = (expression) => evaluateIn(run, expression);
   const text = (selector) => evaluate(`document.querySelector(${JSON.stringify(selector)})?.textContent ?? ''`);
+  const api = async (path) => (await fetch(`${origin}${path}`)).json();
+  const json = (value) => JSON.stringify(value);
   const ready = (page) => until(() => evaluate(`document.querySelector('#page[data-page="${page}"]:not([hidden])[aria-busy="false"]') !== null`), page);
   const navigate = async (path, page) => { await run('Page.navigate', { url: `${origin}${path}` }); await ready(page); };
   const settled = () => until(() => evaluate('!document.querySelector("#send").disabled'), 'run settled');
@@ -432,6 +485,7 @@ test('browser: real Web lifecycle, search navigation, current-session settings a
   const history = await evaluate('JSON.parse(sessionStorage.getItem("toy-harness.web.sessions.v3"))');
   assert.equal(history.web.length, 1);
   assert.equal(history.web[0].id, sessionId);
+  assert.equal(await evaluate('document.querySelector(\"#session-history a\").dataset.sessionSource'), 'server');
   assert.equal(history.web[0].turns[0].prompt, 'first real message');
   // DSH-style first-prompt naming: the browser derives a short title from the
   // first non-empty user message without a model request.
@@ -592,18 +646,67 @@ test('browser: real Web lifecycle, search navigation, current-session settings a
   assert.ok(requests.some(({ url }) => url === `${origin}/api/runtime`));
 });
 
-test('browser: detail history switches sessions, first-prompt titles persist and workspace preferences stay browser-only', {
-  timeout: 240_000,
-}, async (t) => {
+// The offline app can take several seconds to finish its startup GETs on a
+// loaded host. Keep navigation waits bounded within the 240s case budget.
+function webPageReadiness({ origin, run, exceptions, on }) {
+  const responses = [];
+  on('Network.responseReceived', ({ response, type }) => {
+    if (response.url.startsWith(`${origin}/`) && (type === 'Document' || type === 'Fetch')) {
+      responses.push({ url: response.url, status: response.status });
+      if (responses.length > 12) responses.shift();
+    }
+  });
+  const ready = async (page, step = page, matchesUrl = () => true) => {
+    let state = null;
+    let timer;
+    // Cap even an in-flight evaluate, whose normal CDP timeout is longer.
+    const timeout = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error('Timed out waiting for Web page readiness')), 30_000);
+    });
+    try {
+      await until(async () => {
+        state = await Promise.race([evaluateIn(run, `(() => {
+          const page = document.querySelector('#page');
+          const error = document.querySelector('#error');
+          return { url: location.href, page: page?.dataset.page ?? null, hidden: page?.hidden ?? null,
+            ariaBusy: page?.getAttribute('aria-busy') ?? null,
+            error: error && !error.hidden && error.checkVisibility() ? error.textContent.trim() : '' };
+        })()`), timeout]);
+        const url = new URL(state.url);
+        const matches = url.origin === origin && state.page === page && matchesUrl(url);
+        if (matches && state.error) throw new Error(state.error);
+        return matches && state.hidden === false && state.ariaBusy === 'false';
+      }, step, { timeoutMs: 30_000 });
+    } catch (error) {
+      assert.fail(`${step}: ${error.message}\nLast page state: ${JSON.stringify(state)}\n` +
+        `Browser exceptions: ${JSON.stringify(exceptions)}\nRecent server responses: ${JSON.stringify(responses)}`);
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+  const navigate = async (path, page) => {
+    const url = new URL(path, origin).href;
+    await run('Page.navigate', { url });
+    await ready(page, `navigate to ${path}`, (actual) => actual.href === url);
+  };
+  return { ready, navigate };
+}
+
+// These cases were split from the monolithic detail/history/workspace regression.
+// Each case owns a fresh temporary SQLite database and Chrome profile.
+async function detailBrowserCase(t) {
   assert.equal(typeof WebSocket, 'function', 'Browser acceptance requires Node.js 22+');
-  const { origin } = await offlineServer(t);
-  const { tab, exceptions } = await browser(t, browserExecutable());
+  const { origin, workspace: launchWorkspace } = await offlineServer(t);
+  const { tab, exceptions, on } = await browser(t, browserExecutable());
   const run = await tab();
   const evaluate = (expression) => evaluateIn(run, expression);
   const text = (selector) => evaluate(`document.querySelector(${JSON.stringify(selector)})?.textContent ?? ''`);
   const json = (value) => JSON.stringify(value);
-  const ready = (page) => until(() => evaluate(`document.querySelector('#page[data-page="${page}"]:not([hidden])[aria-busy="false"]') !== null`), page);
-  const navigate = async (path, page) => { await run('Page.navigate', { url: `${origin}${path}` }); await ready(page); };
+  const api = async (path) => (await fetch(`${origin}${path}`)).json();
+  const readiness = webPageReadiness({ origin, run, exceptions, on });
+  const ready = (page, step = page, sessionId) => readiness.ready(page, step, (url) =>
+    sessionId === undefined || url.searchParams.get('session') === sessionId);
+  const { navigate } = readiness;
   const settled = () => until(() => evaluate('!document.querySelector("#send").disabled'), 'run settled');
   const send = async (prompt) => {
     await evaluate(`document.querySelector('#message').value = ${json(prompt)};
@@ -611,6 +714,15 @@ test('browser: detail history switches sessions, first-prompt titles persist and
     await settled();
   };
   const store = () => evaluate('JSON.parse(sessionStorage.getItem("toy-harness.web.sessions.v3"))');
+  return { origin, launchWorkspace, tab, exceptions, run, evaluate, text, json, api, ready,
+    navigate, settled, send, store };
+}
+
+test('browser: server sessions span tabs, titles persist and detail history switches', {
+  timeout: 240_000,
+}, async (t) => {
+  const { origin, tab, exceptions, run, evaluate, text, json, ready, navigate, send, store } =
+    await detailBrowserCase(t);
 
   // First prompt names the session; a later round never renames it.
   await navigate('/html/index.html?mode=web#new-session', 'chat');
@@ -635,6 +747,25 @@ test('browser: detail history switches sessions, first-prompt titles persist and
   assert.equal(data.web.find((session) => session.id === secondId).title, 'Triage flaky tests');
   assert.equal(data.web.find((session) => session.id === secondId).title_source, 'auto');
 
+  // A second tab has its own (empty) tab storage.  The server list still shows
+  // both sessions and a deep link restores the durable transcript.
+  const secondRun = await tab();
+  const evaluateSecond = (expression) => evaluateIn(secondRun, expression);
+  const secondText = (selector) => evaluateSecond(`document.querySelector(${JSON.stringify(selector)})?.textContent ?? ''`);
+  await secondRun('Page.navigate', { url: `${origin}/html/index.html?mode=web&session=${encodeURIComponent(firstId)}` });
+  await until(() => evaluateSecond('document.querySelector(\'#page[data-page="chat"]:not([hidden])[aria-busy="false"]\') !== null'), 'second tab chat');
+  assert.equal(await evaluateSecond('sessionStorage.getItem("toy-harness.web.sessions.v3")'), null,
+    'another tab starts without the first tab\'s local transcript');
+  await until(() => evaluateSecond('document.querySelectorAll("#session-history a[data-session-source=\\"server\\"]").length === 2'),
+    'second tab lists server sessions');
+  assert.match(await secondText('#chat-stream'), /Plan release checklist/);
+  assert.match(await secondText('#chat-stream'), /and add a follow-up task/);
+  await evaluateSecond(`document.querySelector('#session-history a[data-session-id="${secondId}"]').click()`);
+  await until(() => evaluateSecond(`new URL(location.href).searchParams.get('session') === ${json(secondId)}`), 'second tab session switch');
+  await until(() => secondText('#chat-stream').then((value) => value.includes('Triage flaky tests')), 'second tab restored session');
+
+  // Return to the first tab before testing its detail page, as a user would.
+  await run('Page.bringToFront');
   // Without a session parameter the detail page keeps its empty state while the
   // left history column remains the switcher.
   await navigate('/html/sessions.html?mode=web', 'sessions');
@@ -647,8 +778,7 @@ test('browser: detail history switches sessions, first-prompt titles persist and
 
   // Clicking history on the detail page stays on sessions.html and swaps detail.
   await evaluate(`document.querySelector('#session-history a[data-session-id="${firstId}"]').click()`);
-  await until(() => evaluate(`new URL(location.href).searchParams.get('session') === ${json(firstId)}`), 'detail session url');
-  await ready('sessions');
+  await ready('sessions', 'open first session from detail history', firstId);
   assert.match(await evaluate('location.pathname'), /\/html\/sessions\.html$/);
   assert.equal(await evaluate('document.querySelector("#session-history a[aria-current=page]").dataset.sessionId'), firstId);
   assert.match(await text('#session-summary'), /Plan release checklist/);
@@ -693,8 +823,7 @@ test('browser: detail history switches sessions, first-prompt titles persist and
   // Switching to the other session from the detail history swaps the card and
   // keeps that session's own automatic title after a reload.
   await evaluate(`document.querySelector('#session-history a[data-session-id="${secondId}"]').click()`);
-  await until(() => evaluate(`new URL(location.href).searchParams.get('session') === ${json(secondId)}`), 'second detail session');
-  await ready('sessions');
+  await ready('sessions', 'open second session from detail history', secondId);
   assert.match(await text('#session-summary'), /Triage flaky tests/);
   assert.equal(await evaluate('document.querySelector("#session-history a[aria-current=page]").dataset.sessionId'), secondId);
   assert.doesNotMatch(await text('#session-summary'), /Manual release plan/);
@@ -703,6 +832,15 @@ test('browser: detail history switches sessions, first-prompt titles persist and
   assert.match(await text('#session-summary'), /Triage flaky tests/);
   assert.match(await text('#session-summary'), /首条消息自动概括/);
 
+  assert.deepEqual(exceptions, []);
+});
+
+test('browser: legacy tab history derives titles without touching saved timestamps', {
+  timeout: 240_000,
+}, async (t) => {
+  const { exceptions, run, evaluate, text, json, ready, navigate, send, store } =
+    await detailBrowserCase(t);
+
   // A tab upgraded from a build that named every session 「新会话」 already holds
   // a transcript.  The detail page adopts the title of the earliest non-empty
   // user message, keeps a typed legacy name, never rewrites the saved
@@ -710,9 +848,11 @@ test('browser: detail history switches sessions, first-prompt titles persist and
   const legacyStamp = 1_700_000_000_000;
   const legacyDefaultId = 'web-legacy-default';
   const legacyManualId = 'web-legacy-manual';
+  // This case owns an empty Chrome profile, so seed the same-origin tab storage
+  // first: navigating to the chat page establishes the origin for sessionStorage.
+  await navigate('/html/index.html?mode=web', 'chat');
   await evaluate(`(() => {
-    const store = JSON.parse(sessionStorage.getItem('toy-harness.web.sessions.v3'));
-    store.web.unshift(
+    sessionStorage.setItem('toy-harness.web.sessions.v3', JSON.stringify({ web: [
       { id: ${json(legacyDefaultId)}, title: '新会话', created_at: ${legacyStamp}, updated_at: ${legacyStamp},
         turns: [
           { id: 'turn-legacy-1', prompt: 'Review release checklist', response: 'old answer',
@@ -725,8 +865,7 @@ test('browser: detail history switches sessions, first-prompt titles persist and
           { id: 'turn-legacy-3', prompt: 'Unrelated first prompt', response: 'done',
             status: 'completed', events: [] },
         ] },
-    );
-    sessionStorage.setItem('toy-harness.web.sessions.v3', JSON.stringify(store));
+    ] }));
   })()`);
   await navigate(`/html/sessions.html?mode=web&session=${encodeURIComponent(legacyDefaultId)}`, 'sessions');
   assert.match(await text('#session-summary'), /Review release checklist/);
@@ -738,7 +877,7 @@ test('browser: detail history switches sessions, first-prompt titles persist and
   await ready('sessions');
   assert.match(await text('#session-summary'), /Review release checklist/);
   assert.match(await text('#session-summary'), /首条消息自动概括/);
-  data = await store();
+  let data = await store();
   let legacy = data.web.find((session) => session.id === legacyDefaultId);
   assert.equal(legacy.created_at, legacyStamp);
   assert.equal(legacy.updated_at, legacyStamp, 'deriving a title must not count as session activity');
@@ -768,59 +907,196 @@ test('browser: detail history switches sessions, first-prompt titles persist and
   assert.equal(legacy.title_source, 'auto');
   assert.equal(legacy.turns.length, 3);
 
-  // Browser workspace preferences: default plus per-session override, displayed
-  // with the override -> default priority and never claimed to be effective.
-  const defaultPath = 'D:\\projects\\default';
-  const overridePath = 'D:\\projects\\override';
+  assert.deepEqual(exceptions, []);
+});
+
+test('browser: workspace registry, default and explicit roots decide session dirs at 320px', {
+  timeout: 240_000,
+}, async (t) => {
+  const { launchWorkspace, exceptions, run, evaluate, text, json, api, ready, navigate, settled, send } =
+    await detailBrowserCase(t);
+
+  // This case owns a fresh database, so create and manually rename its own
+  // baseline session before exercising the workspace registry and detail layout.
+  await navigate('/html/index.html?mode=web#new-session', 'chat');
+  await send('Plan release checklist');
+  await until(() => text('#session-history').then((value) => value.includes('Plan release checklist')), 'auto title in history');
+  const firstId = await evaluate('document.querySelector("#session-history a").dataset.sessionId');
   await navigate(`/html/sessions.html?mode=web&session=${encodeURIComponent(firstId)}`, 'sessions');
-  assert.equal(await evaluate('document.querySelector("#workspace-session").disabled'), false);
-  await evaluate(`(() => {
-    document.querySelector('#workspace-default').value = ${json(defaultPath)};
-    document.querySelector('#workspace-session').value = ${json(overridePath)};
-    document.querySelector('#workspace-form').requestSubmit();
-  })()`);
-  await until(() => text('#workspace-precedence').then((value) => value.includes(overridePath)), 'workspace preference saved');
-  assert.match(await text('#workspace-precedence'), /当前会话覆盖 → 默认工作区/);
-  assert.match(await text('#workspace-precedence'), /否：浏览器偏好不会提交到运行请求/);
-  assert.match(await text('#workspace-runtime'), /--workspace/);
-  assert.match(await text('#workspace-runtime'), /不会提交到运行或继续请求/);
-  assert.deepEqual(await evaluate('JSON.parse(localStorage.getItem("toy-harness.web.workspace.v1"))'),
-    { default: defaultPath, sessions: { [firstId]: overridePath } });
-  assert.equal(await evaluate('sessionStorage.getItem("toy-harness.web.workspace.v1")'), null);
+  await evaluate('document.querySelector("#session-name").value = "Manual release plan"; document.querySelector("#session-rename-form").requestSubmit()');
+  await until(() => text('#session-rename-status').then((value) => value.includes('已保存会话名称')), 'rename saved');
 
-  await evaluate('document.querySelector("#workspace-clear-session").click()');
-  await until(() => text('#workspace-precedence').then((value) => value.includes(defaultPath) &&
-    !value.includes(overridePath)), 'session override cleared');
-  assert.equal(await evaluate('document.querySelector("#workspace-session").value'), '');
-  assert.match(await text('#workspace-precedence'), /偏好来源默认工作区/);
-  await run('Page.reload');
-  await ready('sessions');
-  assert.equal(await evaluate('document.querySelector("#workspace-default").value'), defaultPath);
-  assert.match(await text('#workspace-precedence'), /偏好来源默认工作区/);
-  await evaluate('document.querySelector("#workspace-clear-default").click()');
-  await until(() => text('#workspace-precedence').then((value) => value.includes('未设置')), 'default workspace cleared');
-  assert.equal(await evaluate('document.querySelector("#workspace-clear-default").disabled'), true);
-
-  // The settings page offers the same browser-only controls beside runtime facts.
+  // Server workspace registry: registering, renaming and choosing the default
+  // all go through SQLite, and the default really decides a new session's dir.
+  const alpha = join(launchWorkspace, 'alpha');
+  const beta = join(launchWorkspace, 'beta');
+  await mkdir(alpha, { recursive: true });
+  await mkdir(beta, { recursive: true });
   await navigate(`/html/settings.html?mode=web&session=${encodeURIComponent(firstId)}`, 'settings');
   await evaluate('document.querySelector("#runtime-tab").click()');
   await until(() => evaluate('document.querySelector("#runtime-panel").checkVisibility()'), 'runtime tab');
-  const settingsPath = 'D:\\projects\\settings';
-  await evaluate(`(() => {
-    document.querySelector('#workspace-default').value = ${json(settingsPath)};
-    document.querySelector('#workspace-form').requestSubmit();
+  assert.match(await text('#workspace-runtime'), /服务端/);
+  assert.match(await text('#workspace-precedence'), /默认工作区/);
+  const registerWorkspace = async (path, name) => evaluate(`(() => {
+    document.querySelector('#workspace-path').value = ${json(path)};
+    document.querySelector('#workspace-name').value = ${json(name)};
+    document.querySelector('#workspace-register-form').requestSubmit();
   })()`);
-  await until(() => evaluate(`JSON.parse(localStorage.getItem("toy-harness.web.workspace.v1")).default === ${json(settingsPath)}`),
-    'settings workspace preference saved');
-  assert.match(await text('#workspace-precedence'), /偏好来源默认工作区/);
-  assert.match(await text('#workspace-runtime'), /--workspace/);
-  assert.match(await text('#workspace-precedence'), /否：浏览器偏好不会提交到运行请求/);
+  await registerWorkspace('alpha', 'Alpha workspace');
+  await until(() => text('#workspace-list').then((value) => value.includes('Alpha workspace')), 'alpha registered');
+  await registerWorkspace('beta', 'Beta workspace');
+  await until(() => text('#workspace-list').then((value) => value.includes('Beta workspace')), 'beta registered');
+  let workspaces = (await api('/api/workspaces')).workspaces;
+  const alphaRow = workspaces.find((row) => row.path.toLowerCase() === alpha.toLowerCase());
+  const betaRow = workspaces.find((row) => row.path.toLowerCase() === beta.toLowerCase());
+  assert.ok(alphaRow && betaRow, 'both workspaces are in the server registry');
 
-  // A saved preference does not rename an existing session.
+  await evaluate(`(() => {
+    const select = document.querySelector('#workspace-select');
+    select.value = ${json(alphaRow.id)};
+    select.dispatchEvent(new Event('change'));
+    document.querySelector('#workspace-rename').value = 'Alpha renamed';
+    document.querySelector('#workspace-rename-form').requestSubmit();
+  })()`);
+  await until(() => text('#workspace-list').then((value) => value.includes('Alpha renamed')), 'workspace renamed');
+  assert.match(await text('#workspace-list'), /Alpha renamed/);
+  assert.match(await text('#session-history'), /Alpha renamed/, 'sidebar reflects the server workspace name');
+
+  await evaluate(`(() => {
+    const select = document.querySelector('#workspace-select');
+    select.value = ${json(alphaRow.id)};
+    select.dispatchEvent(new Event('change'));
+    document.querySelector('#workspace-set-default').click();
+  })()`);
+  await until(async () => (await api('/api/workspaces')).workspaces
+    .find((row) => row.id === alphaRow.id)?.default === true, 'server default workspace');
+  await until(() => evaluate(`document.querySelector('[data-workspace-id="${alphaRow.id}"]').textContent.includes('默认')`),
+    'default badge');
+
+  // A new session preselects the server default, and the accepted first prompt
+  // is created in that directory unless the composer explicitly switches.
+  const submitPrompt = async (prompt) => {
+    await evaluate(`document.querySelector('#message').value = ${json(prompt)};
+      document.querySelector('#composer').requestSubmit()`);
+    await until(() => text('#chat-stream').then((value) => value.includes(prompt)), 'prompt rendered');
+    await settled();
+  };
+  await navigate('/html/index.html?mode=web#new-session', 'chat');
+  await until(() => evaluate(`document.querySelector('#workspace-select').value === ${json(alphaRow.id)}`),
+    'default workspace preselected');
+  assert.equal(await evaluate('document.querySelector("#workspace-select").disabled'), false);
+  const beforeDefault = new Set((await api('/api/sessions')).sessions.map((row) => row.id));
+  await submitPrompt('default workspace session');
+  const createdDefault = (await api('/api/sessions')).sessions
+    .find((row) => !beforeDefault.has(row.id));
+  assert.ok(createdDefault, 'the default-workspace prompt created a server session');
+  assert.equal(createdDefault.workspace_id, alphaRow.id);
+  const createdDefaultDetail = await api(`/api/sessions/${createdDefault.id}`);
+  assert.equal(createdDefaultDetail.session.cwd.toLowerCase(), alpha.toLowerCase());
+  assert.equal(await evaluate('document.querySelector("#workspace-select").disabled'), true,
+    'a created session keeps its fixed directory');
+  assert.match(await text('#session-history'), /Alpha renamed/);
+  assert.match(await text('#session-history'), /default workspace/);
+
+  // Explicitly switching the composer workspace is also real: the next session
+  // is created in beta even while alpha remains the server default.
+  await navigate('/html/index.html?mode=web#new-session', 'chat');
+  await evaluate(`(() => {
+    const select = document.querySelector('#workspace-select');
+    select.value = ${json(betaRow.id)};
+    select.dispatchEvent(new Event('change'));
+  })()`);
+  const beforeBeta = new Set((await api('/api/sessions')).sessions.map((row) => row.id));
+  await submitPrompt('beta workspace session');
+  const createdBeta = (await api('/api/sessions')).sessions
+    .find((row) => !beforeBeta.has(row.id));
+  assert.ok(createdBeta);
+  assert.equal(createdBeta.workspace_id, betaRow.id);
+  assert.equal((await api(`/api/sessions/${createdBeta.id}`)).session.cwd.toLowerCase(),
+    beta.toLowerCase());
+
+  // While alpha is still the default, the launch root remains explicitly
+  // selectable with its real workspace id, and choosing it must not silently
+  // fall back to the default subdirectory.
+  const launchRoot = workspaces.find((row) => row.path.toLowerCase() === launchWorkspace.toLowerCase());
+  assert.ok(launchRoot, 'the launch root is registered at startup');
+  await navigate('/html/index.html?mode=web#new-session', 'chat');
+  const initialOptions = await evaluate(`[...document.querySelector('#workspace-select').options]
+    .map((option) => ({ value: option.value, label: option.textContent }))`);
+  const autoOption = initialOptions.find((option) => option.value === '');
+  assert.match(autoOption.label, /使用服务端默认工作区/, 'empty value follows the server default');
+  assert.ok(initialOptions.some((option) => option.value === launchRoot.id && /启动根目录/.test(option.label)),
+    'registered launch root is an explicit option with its real id');
+  await evaluate(`(() => {
+    const select = document.querySelector('#workspace-select');
+    select.value = ${json(launchRoot.id)};
+    select.dispatchEvent(new Event('change'));
+  })()`);
+  const beforeExplicitRoot = new Set((await api('/api/sessions')).sessions.map((row) => row.id));
+  await submitPrompt('explicit launch root session');
+  const createdExplicitRoot = (await api('/api/sessions')).sessions
+    .find((row) => !beforeExplicitRoot.has(row.id));
+  assert.ok(createdExplicitRoot, 'the explicit launch-root prompt created a server session');
+  assert.notEqual(createdExplicitRoot.workspace_id, alphaRow.id);
+  assert.equal(createdExplicitRoot.workspace_id, launchRoot.id);
+  assert.equal((await api(`/api/sessions/${createdExplicitRoot.id}`)).session.cwd.toLowerCase(),
+    launchWorkspace.toLowerCase());
+
+  // The empty option itself keeps omitting workspace_id, so it follows the
+  // current server default while alpha is default.
+  await navigate('/html/index.html?mode=web#new-session', 'chat');
+  await evaluate(`(() => {
+    const select = document.querySelector('#workspace-select');
+    select.value = '';
+    select.dispatchEvent(new Event('change'));
+  })()`);
+  const beforeAutoDefault = new Set((await api('/api/sessions')).sessions.map((row) => row.id));
+  await submitPrompt('empty value follows server default');
+  const createdAutoDefault = (await api('/api/sessions')).sessions
+    .find((row) => !beforeAutoDefault.has(row.id));
+  assert.ok(createdAutoDefault, 'the empty-value prompt created a server session');
+  assert.equal(createdAutoDefault.workspace_id, alphaRow.id);
+  assert.equal((await api(`/api/sessions/${createdAutoDefault.id}`)).session.cwd.toLowerCase(),
+    alpha.toLowerCase());
+
+  // Clearing the server default changes only new sessions; existing sessions
+  // keep the directory fixed at creation.
+  await navigate('/html/settings.html?mode=web&session=__none__', 'settings');
+  await evaluate('document.querySelector("#runtime-tab").click()');
+  await until(() => evaluate('document.querySelector("#runtime-panel").checkVisibility()'), 'runtime tab');
+  await evaluate('document.querySelector("#workspace-clear-default").click()');
+  await until(async () => (await api('/api/workspaces')).workspaces
+    .every((row) => row.default === false), 'default workspace cleared');
+  await until(() => evaluate('document.querySelector("#workspace-clear-default").disabled'), 'clear default disabled');
+  assert.equal((await api(`/api/sessions/${firstId}`)).session.cwd.toLowerCase(),
+    launchWorkspace.toLowerCase(), 'an existing session keeps its directory');
+
+  // Without a server default a new session keeps the launch root option selected
+  // and omits workspace_id, so the server falls back to the real launch root.
+  await navigate('/html/index.html?mode=web#new-session', 'chat');
+  assert.equal(await evaluate('document.querySelector("#workspace-select").value'), '',
+    'no server default leaves the launch root option selected');
+  assert.equal(await evaluate('document.querySelector("#workspace-select").disabled'), false);
+  const beforeRoot = new Set((await api('/api/sessions')).sessions.map((row) => row.id));
+  await submitPrompt('session after clearing workspace default');
+  const createdRoot = (await api('/api/sessions')).sessions
+    .find((row) => !beforeRoot.has(row.id));
+  assert.ok(createdRoot, 'the launch-root prompt created a server session');
+  const launchRootRow = workspaces.find((row) =>
+    row.path.toLowerCase() === launchWorkspace.toLowerCase());
+  assert.equal(createdRoot.workspace_id,
+    launchRootRow?.id ?? null, 'the new session belongs to the launch root, not a registered default');
+  assert.equal((await api(`/api/sessions/${createdRoot.id}`)).session.cwd.toLowerCase(),
+    launchWorkspace.toLowerCase());
+
   await navigate(`/html/index.html?mode=web&session=${encodeURIComponent(firstId)}`, 'chat');
-  await send('message after saving preferences');
-  data = await store();
-  assert.equal(data.web.find((session) => session.id === firstId).title, 'Manual release plan');
+  assert.match(await text('#chat-session'), /Manual release plan/);
+  const firstWorkspaceId = (await api(`/api/sessions/${firstId}`)).session.workspace_id ?? '';
+  assert.equal(await evaluate('document.querySelector("#workspace-select").value'),
+    firstWorkspaceId, 'an existing session shows its own fixed workspace');
+  assert.equal(await evaluate('document.querySelector("#workspace-select").disabled'), true);
+  const stored = await evaluate('JSON.parse(sessionStorage.getItem("toy-harness.web.sessions.v3"))');
+  assert.equal(stored.web.find((session) => session.id === firstId).title, 'Manual release plan');
 
   // The detail page still fits a narrow viewport with the history column, the
   // title-row chat link and the workspace card all reachable.
@@ -830,7 +1106,7 @@ test('browser: detail history switches sessions, first-prompt titles persist and
     fits: document.documentElement.scrollWidth <= innerWidth,
     history: document.querySelector('#session-history').checkVisibility(),
     chatLink: document.querySelector('#session-chat-link').checkVisibility(),
-    workspace: document.querySelector('#workspace-form').checkVisibility(),
+    workspace: document.querySelector('#workspace-runtime').checkVisibility(),
     offenders: [...document.querySelectorAll('#page *')].filter((node) => {
       const rect = node.getBoundingClientRect();
       return rect.width > 0 && rect.right > innerWidth + 0.5;
@@ -853,6 +1129,9 @@ test('browser: real approval queue survives refresh, resumes once and records de
 }, async (t) => {
   assert.equal(typeof WebSocket, 'function', 'Browser acceptance requires Node.js 22+');
   const { origin, workspace } = await offlineServer(t);
+  // A fresh run owns a fresh SQLite file: a leftover row here would mean the
+  // case inherited the previous acceptance run's approvals.
+  assert.deepEqual(await sessionIds(origin), [], 'a fresh browser run must not inherit earlier sessions');
   const { tab, exceptions } = await browser(t, browserExecutable());
   const run = await tab();
   const evaluate = (expression) => evaluateIn(run, expression);
@@ -947,6 +1226,9 @@ test('browser: real subagent delegation streams, shows the summary and re-querie
 }, async (t) => {
   assert.equal(typeof WebSocket, 'function', 'Browser acceptance requires Node.js 22+');
   const { origin } = await offlineServer(t);
+  // A fresh run owns a fresh SQLite file: a leftover row here would mean the
+  // case inherited the previous acceptance run's subagent runs.
+  assert.deepEqual(await sessionIds(origin), [], 'a fresh browser run must not inherit earlier sessions');
   const { tab, exceptions } = await browser(t, browserExecutable());
   const run = await tab();
   const evaluate = (expression) => evaluateIn(run, expression);
@@ -1032,6 +1314,462 @@ test('browser: real subagent delegation streams, shows the summary and re-querie
   await until(() => text('#subagent-count').then((value) => value === '1 条'), 'workspace scope restores the run');
   assert.match(await text('#subagent-results'), /Offline subagent review complete\./);
   assert.match(await text('#subagent-detail'), /授权工具/);
+  assert.deepEqual(exceptions, []);
+});
+
+test('browser: SQLite checkpoint rollback preserves chat and links to persisted results', { timeout: 240_000 }, async (t) => {
+  // Only the model is scripted; file writes, compensation, HTTP and SQLite are real.
+  const script = `
+import argparse, json, uvicorn
+from pathlib import Path
+from app.common.model.runtime import ModelResponse, ToolCall
+from app.core.provider import FakeProvider
+from app.web.api import create_app
+p = argparse.ArgumentParser()
+for flag in ('workspace', 'port', 'provider-env-file', 'database'):
+    p.add_argument('--' + flag)
+p.add_argument('--offline', action='store_true')
+a = p.parse_args()
+writes = iter([[], [('note.txt', 'first')], [('note.txt', 'second')],
+               [('left.txt', 'new left'), ('right.txt', 'new right')],
+               [('later.txt', 'new later')]])
+def provider():
+    calls = [ToolCall(str(i), 'write_file', json.dumps({'file_path': path, 'content': content}))
+             for i, (path, content) in enumerate(next(writes))]
+    responses = [ModelResponse(tool_calls=calls, finish_reason='tool_calls', tokens=1)] if calls else []
+    return FakeProvider(responses + [ModelResponse(content='checkpoint test answer', tokens=1)])
+uvicorn.run(create_app(a.workspace, offline=True, fake_provider_factory=provider,
+                       database_path=a.database, provider_env_file=Path(a.provider_env_file)),
+            host='127.0.0.1', port=int(a.port), access_log=False)
+`;
+  const first = await offlineServer(t, { script });
+  const { tab, exceptions } = await browser(t, browserExecutable());
+  const run = await tab();
+  const evaluate = (expr) => evaluateIn(run, expr);
+  const text = (selector) => evaluate(`document.querySelector(${JSON.stringify(selector)}).textContent`);
+  const ready = (page) => until(() => evaluate(`Boolean(document.querySelector('#page[data-page="${page}"]:not([hidden])[aria-busy="false"]'))`), page);
+  const look = async (path, page, origin = first.origin) => {
+    await run('Page.navigate', { url: new URL(path, origin).href });
+    await ready(page);
+  };
+  const click = (selector) => evaluate(`document.querySelector(${JSON.stringify(selector)}).click()`);
+  const href = (selector) => evaluate(`document.querySelector(${JSON.stringify(selector)}).getAttribute('href')`);
+  const key = async (name, vk) => {
+    await run('Input.dispatchKeyEvent', { type: 'keyDown', key: name, code: name, windowsVirtualKeyCode: vk,
+      ...(name === 'Enter' ? { text: '\r' } : {}) });
+    await run('Input.dispatchKeyEvent', { type: 'keyUp', key: name, code: name, windowsVirtualKeyCode: vk });
+  };
+  const id = 'browser-rollback-session';
+  const checkpoints = `/html/checkpoints.html?session=${id}`;
+  const start = async (prompt, tools) => {
+    const response = await fetch(`${first.origin}/api/runs`, { method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ session_id: id, prompt, tools, permission: 'workspace_write' }) });
+    const body = await response.json();
+    assert.ok(response.ok && body.result?.success, JSON.stringify(body));
+  };
+  const points = '#checkpoint-list button[data-checkpoint-id]';
+  const current = () => evaluate(`document.querySelector('${points}[aria-pressed="true"]').dataset.checkpointId`);
+  const create = async (description) => {
+    await until(() => evaluate('!document.querySelector("#checkpoint-form button").disabled'), 'checkpoint creation available');
+    await evaluate(`document.querySelector('#checkpoint-description').value = ${JSON.stringify(description)};
+      document.querySelector('#checkpoint-form').requestSubmit()`);
+    await until(() => text('#rollback-preview').then((value) => value.includes(description)), 'created checkpoint preview');
+    return current();
+  };
+  const status = (name, panel = '#rollback-preview') => evaluate(`document.querySelectorAll('${panel} [data-compensation-status="${name}"]').length`);
+  const canReview = () => until(() => evaluate('!document.querySelector("#rollback-review").disabled'), 'ready to review')
+    .catch(async (error) => { throw new Error(`${error.message}: ${await text('#rollback-preview')}`); });
+  const path = (name) => join(first.workspace, name);
+
+  await look('/html/checkpoints.html', 'checkpoints');
+  assert.match(await text('#checkpoint-empty'), /请选择/);
+  await start('prepare rollback history', ['read_file']);
+  await look(`/html/sessions.html?session=${id}`, 'sessions');
+  assert.equal(await href('#session-checkpoint-link'), await href('.task-nav a[href*="checkpoints.html"]'));
+  await click('#session-checkpoint-link');
+  await ready('checkpoints');
+  assert.match(await text('#checkpoint-list'), /还没有检查点/);
+  assert.equal(await evaluate('document.querySelector("#rollback-review").disabled'), true);
+  await create('写入之前');
+  await start('first write in same session', ['write_file']);
+  await start('second write in same session', ['write_file']);
+  assert.equal(await readFile(path('note.txt'), 'utf8'), 'second');
+  await look(checkpoints, 'checkpoints');
+  assert.match(await text('#checkpoint-list'), /自动检查点/);
+  assert.match(await text('#checkpoint-list'), /手动检查点/);
+  const latestWrite = `${points}[data-checkpoint-kind="write"]`;
+  const secondWrite = await evaluate(`document.querySelector('${latestWrite}').dataset.checkpointId`);
+  await run('Emulation.setDeviceMetricsOverride', { width: 320, height: 720, deviceScaleFactor: 1, mobile: false });
+  await evaluate(`document.querySelector('${latestWrite}').focus()`);
+  await key('Enter', 13);
+  await canReview();
+  assert.equal(await current(), secondWrite);
+  assert.equal(await status('ready'), 1);
+  assert.match(await text('#rollback-preview'), /note[.]txt/);
+  assert.equal(await evaluate('document.activeElement.id'), 'restore-title');
+  await key('Tab', 9);
+  assert.equal(await evaluate('document.activeElement.id'), 'rollback-review');
+  await key('Enter', 13);
+  assert.equal(await evaluate('document.activeElement.textContent'), '取消');
+  assert.equal(await evaluate(`document.documentElement.scrollWidth <= innerWidth &&
+    document.querySelector('dialog').getBoundingClientRect().right <= innerWidth`), true);
+  await key('Escape', 27);
+  await until(() => evaluate('!document.querySelector("dialog").open && document.activeElement.id === "rollback-review"'), 'cancel restores focus');
+  assert.equal(await readFile(path('note.txt'), 'utf8'), 'second');
+  await key('Enter', 13);
+  await key('Tab', 9);
+  await key('Enter', 13);
+  await until(() => status('reverted', '#rollback-result'), 'confirmed rollback');
+  assert.match(await text('#rollback-result'), /回滚成功/);
+  assert.equal(await readFile(path('note.txt'), 'utf8'), 'first');
+  const successHref = await evaluate('location.pathname + location.search');
+
+  const beforePartial = await create('两项补偿之前');
+  await start('two independent writes', ['write_file']);
+  await writeFile(path('left.txt'), 'external edit');
+  await look(checkpoints, 'checkpoints');
+  await click(`${points}[data-checkpoint-id="${beforePartial}"]`);
+  await canReview();
+  assert.equal(await status('conflict'), 1);
+  assert.equal(await status('ready'), 1);
+  await click('#rollback-review');
+  assert.doesNotMatch(await text('#dialog-body'), /later[.]txt/);
+  await start('write while rollback confirmation is open', ['write_file']);
+  assert.equal(await readFile(path('later.txt'), 'utf8'), 'new later');
+  await click('#dialog-actions .primary');
+  await until(() => text('#rollback-preview').then((value) => value.includes('回滚范围或状态已变更')), 'stale plan rejected and refreshed');
+  assert.match(await text('#rollback-preview'), /later[.]txt/);
+  assert.equal(await evaluate('!document.querySelector("#dialog").open && document.querySelector("#rollback-result").hidden'), true);
+  assert.equal(await readFile(path('left.txt'), 'utf8'), 'external edit');
+  assert.equal(await readFile(path('right.txt'), 'utf8'), 'new right');
+  assert.equal(await readFile(path('later.txt'), 'utf8'), 'new later');
+
+  await canReview();
+  await click('#rollback-review');
+  assert.match(await text('#dialog-body'), /later[.]txt/);
+  await click('#dialog-actions .primary');
+  await until(() => status('conflict', '#rollback-result'), 'partial rollback result');
+  assert.match(await text('#rollback-result'), /回滚部分失败/);
+  assert.equal(await status('reverted', '#rollback-result'), 2);
+  assert.equal(await readFile(path('left.txt'), 'utf8'), 'external edit');
+  await assert.rejects(readFile(path('right.txt')), { code: 'ENOENT' });
+  await assert.rejects(readFile(path('later.txt')), { code: 'ENOENT' });
+  const partialHref = await evaluate('location.pathname + location.search');
+  const rollback = new URL(partialHref, first.origin).searchParams.get('rollback');
+  const operationHref = await href('#rollback-result a[href*="tasks.html"]');
+  const auditHref = await href('#rollback-result a[href*="audit.html"]');
+
+  await first.stop();
+  const next = await offlineServer(t, { database: first.database, workspace: first.workspace, port: first.port });
+  await look(successHref, 'checkpoints', next.origin);
+  assert.match(await text('#rollback-result'), /回滚成功/);
+  assert.equal(await current(), secondWrite);
+  await look(auditHref, 'audit', next.origin);
+  assert.match(await text('#audit-list'), new RegExp(rollback));
+  assert.equal(await href('#audit-list a'), partialHref);
+  await look(operationHref, 'tasks', next.origin);
+  const row = `#operation-list [data-operation-id="${rollback}"]`;
+  await until(() => evaluate(`document.activeElement.dataset.operationId === '${rollback}'`), 'focused rollback operation');
+  assert.match(await text(row), /部分失败/);
+  assert.equal(await href(`${row} a[href*="audit.html"]`), auditHref);
+  assert.equal(await href(`${row} a[href*="checkpoints.html"]`), partialHref);
+  await look(`/html/tasks.html?session=${id}&operation=${beforePartial}#operation`, 'tasks', next.origin);
+  assert.match(await href(`#operation-list [data-operation-id="${beforePartial}"] a[href*="checkpoints.html"]`), new RegExp(beforePartial));
+  await look(`/html/index.html?session=${id}`, 'chat', next.origin);
+  assert.match(await text('#chat-stream'), /first write in same session/);
+  assert.match(await text('#chat-stream'), /second write in same session/);
+  assert.ok(await href(`#operation-history [data-operation-id="${rollback}"]`));
+  assert.deepEqual(exceptions, []);
+  await next.stop();
+});
+
+test('browser: Harness跨模块验收 — SQLite recovery, approval, rollback and delegation', {
+  timeout: 240_000,
+}, async (t) => {
+  // Inspect the scripted model's real input after restarting to verify the
+  // locked project instructions and explicitly selected skill.
+  const emptyId = 'harness-cross-module-empty';
+  const script = (restarted) => `
+import argparse, json, uvicorn
+from pathlib import Path
+from app.common.model.runtime import ModelResponse, ToolCall
+from app.core.provider import FakeProvider
+from app.web.api import create_app
+from app.web.runtime import offline_provider
+p = argparse.ArgumentParser()
+for flag in ('workspace', 'port', 'provider-env-file', 'database'):
+    p.add_argument('--' + flag)
+p.add_argument('--offline', action='store_true')
+a = p.parse_args()
+
+def call(name, args):
+    return ModelResponse(tool_calls=[ToolCall(name + '-acceptance', name, json.dumps(args))],
+                         finish_reason='tool_calls', tokens=3)
+
+class ResumeProvider:
+    def complete(self, messages, tools):
+        text = json.dumps(messages, ensure_ascii=False)
+        assert 'LOCKED-PROJECT-RULE' in text and 'LOCKED-SKILL-BODY' in text
+        assert 'CHANGED-PROJECT-RULE' not in text and 'CHANGED-SKILL-BODY' not in text
+        return ModelResponse(content='Original turn resumed', tokens=5)
+
+if ${restarted ? 'True' : 'False'}:
+    import asyncio
+    from app.state.persistence.store import SqliteStore
+    # The Web API creates sessions on first run. Seed a turnless session via
+    # the store without invoking a second startup recovery on this database.
+    store = SqliteStore(a.database, workspace=a.workspace)
+    asyncio.run(store.create_session(session_id='${emptyId}'))
+    # The rejected POST builds a provider before SQLite refuses a new turn.
+    # Leave the original continuation and the delegation their own providers.
+    providers = iter([FakeProvider([]), ResumeProvider(), offline_provider({'delegate_task'})])
+else:
+    providers = iter([
+        FakeProvider([call('read_file', {'file_path': 'hello.txt'}),
+                      ModelResponse(content='Initial history answer', tokens=2)]),
+        FakeProvider([call('write_file', {'file_path': 'note.txt', 'content': 'approved content'})]),
+    ])
+uvicorn.run(create_app(a.workspace, offline=True, fake_provider_factory=lambda: next(providers),
+                       database_path=a.database, provider_env_file=Path(a.provider_env_file)),
+            host='127.0.0.1', port=int(a.port), access_log=False)
+`;
+  const first = await offlineServer(t, { script: script(false) });
+  const note = join(first.workspace, 'note.txt');
+  const instructions = join(first.workspace, 'AGENTS.md');
+  const skillDir = join(first.workspace, '.harness', 'skills', 'review');
+  const skill = join(skillDir, 'SKILL.md');
+  const skillText = (body) => `---\nname: review\ndescription: Review changes\n---\n${body}\n`;
+  await mkdir(skillDir, { recursive: true });
+  await writeFile(instructions, 'LOCKED-PROJECT-RULE');
+  await writeFile(skill, skillText('LOCKED-SKILL-BODY'));
+  await writeFile(note, 'before approval');
+  assert.deepEqual(await sessionIds(first.origin), []);
+  const id = 'harness-cross-module';
+  const detailPath = `/api/sessions/${id}`;
+  const json = async (path, body) => {
+    const response = await fetch(new URL(path, first.origin), body === undefined ? undefined : {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+    });
+    assert.ok(response.ok, `${path}: HTTP ${response.status}`);
+    return response.json();
+  };
+  const initial = await json('/api/runs', { session_id: id, prompt: 'Read the initial note', tools: ['read_file'] });
+  assert.equal(initial.result.response, 'Initial history answer');
+  assert.ok(initial.events.some((event) => event.kind === 'tool_end' && event.name === 'read_file'));
+  const checkpoint = await json(`${detailPath}/checkpoints`, { description: 'Before the approved write' });
+  const pointId = checkpoint.checkpoint.id;
+
+  const { tab, exceptions } = await browser(t, browserExecutable());
+  const run = await tab();
+  const evaluate = (expression) => evaluateIn(run, expression);
+  const query = (selector) => `document.querySelector(${JSON.stringify(selector)})`;
+  const text = (selector) => evaluate(`${query(selector)}?.textContent ?? ''`);
+  const href = (selector) => evaluate(`${query(selector)}?.getAttribute('href')`);
+  const click = (selector) => evaluate(`${query(selector)}.click()`);
+  const look = async (path, page) => {
+    assert.ok(path, `missing link for ${page}`);
+    await run('Page.navigate', { url: new URL(path, first.origin).href });
+    await until(() => evaluate(`Boolean(${query(`#page[data-page="${page}"]:not([hidden])[aria-busy="false"]`)})`), page);
+  };
+  const scoped = (page) => `/html/${page}.html?session=${id}`;
+  const summary = (label) => evaluate(`[...document.querySelectorAll('#session-summary dt')]
+    .find((node) => node.textContent === ${JSON.stringify(label)})?.nextElementSibling.textContent`);
+  const contextLabels = ['AGENTS.md 版本', '稳定前缀哈希', '技能所属轮次', '本轮技能'];
+  const privateContent = /(?:LOCKED|CHANGED)-(?:PROJECT-RULE|SKILL-BODY)/;
+  const assertContext = async (context, skillLabel) => {
+    assert.deepEqual(await Promise.all(contextLabels.map(summary)), [
+      context.agents_md_version ?? '无记录', context.prefix_hash ?? '无记录',
+      context.turn_id ?? '无记录', skillLabel,
+    ]);
+    assert.doesNotMatch(await text('#page'), privateContent);
+  };
+  const send = (prompt) => evaluate(`document.querySelector('#message').value = ${JSON.stringify(prompt)};
+    document.querySelector('#composer').requestSubmit()`);
+  const tool = (name) => `input[aria-label="${name} 工具开关"]`;
+  await look(scoped('sessions'), 'sessions');
+  assert.equal(await summary('本轮技能'), '未选择技能');
+  await look(scoped('tools'), 'tools');
+  await click(tool('write_file'));
+  await look(scoped('index'), 'chat');
+  // The actual composer streams the round and its pending approval over SSE.
+  await send('Use @review and write the note');
+  await until(() => text('#chat-stream').then((value) => value.includes('等待审批')), 'SSE waiting approval');
+  await until(() => evaluate(`!${query('#send')}.disabled`), 'waiting turn settled');
+  const waiting = await json(detailPath);
+  const approval = waiting.approvals.find((row) => row.status === 'pending');
+  assert.equal(approval?.tool_name, 'write_file');
+  assert.equal(await readFile(note, 'utf8'), 'before approval');
+  const locked = waiting.project_context;
+  assert.deepEqual(locked, {
+    agents_md_version: locked.agents_md_version,
+    prefix_hash: locked.prefix_hash,
+    turn_id: approval.run_id,
+    selected_skills: ['review'],
+  });
+  assert.match(locked.agents_md_version, /^[0-9a-f]{16}$/);
+  assert.match(locked.prefix_hash, /^[0-9a-f]{16}$/);
+  assert.doesNotMatch(JSON.stringify(waiting), privateContent);
+  await look(scoped('sessions'), 'sessions');
+  await assertContext(locked, 'review');
+  await first.stop();
+  await writeFile(instructions, 'CHANGED-PROJECT-RULE');
+  await writeFile(skill, skillText('CHANGED-SKILL-BODY'));
+
+  const second = await offlineServer(t, { script: script(true), workspace: first.workspace,
+    database: first.database, port: first.port });
+  await evaluate('sessionStorage.clear()');
+  await look(scoped('index'), 'chat');
+  assert.match(await text('#chat-stream'), /Initial history answer/);
+  assert.match(await text('#chat-stream'), /Use @review and write the note/);
+  await look(scoped('context'), 'sessions');
+  assert.equal(await evaluate('location.pathname'), '/html/sessions.html');
+  await assertContext(locked, 'review');
+  const restarted = await json(detailPath);
+  assert.deepEqual(restarted.project_context, locked);
+  assert.doesNotMatch(JSON.stringify(restarted), privateContent);
+
+  const rejected = await fetch(new URL('/api/runs', second.origin), {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ session_id: id, prompt: 'Read instead', tools: ['read_file'] }),
+  });
+  assert.equal(rejected.status, 409);
+  const afterConflict = await json(detailPath);
+  assert.deepEqual(afterConflict.project_context, locked);
+  assert.equal(afterConflict.turns.length, restarted.turns.length);
+  await evaluate('document.body.dataset.beforeConflictReload = "1"');
+  await run('Page.reload');
+  await until(async () => !await evaluate('document.body?.dataset.beforeConflictReload') &&
+    (await summary('技能所属轮次')) === locked.turn_id, 'reloaded context');
+  await assertContext(locked, 'review');
+  assert.match(await summary('恢复状态'), /可继续未完成轮次/);
+  assert.equal(await summary('已报告 Tokens'), '8');
+  await look(await href('#session-summary a[href*="approvals.html"]'), 'approvals');
+  const approvalRow = `#approval-list [data-approval-id="${approval.id}"]`;
+  await until(() => evaluate(`document.activeElement.dataset.approvalId === ${JSON.stringify(approval.id)}`), 'focused approval');
+  await click(`${approvalRow} [data-decision="approved"]`);
+  await until(() => text('#approval-audit').then((value) => value.includes('已批准')), 'REST approval audit');
+  assert.equal(await readFile(note, 'utf8'), 'approved content');
+  const resumed = await json(`/api/runs/${approval.run_id}`);
+  assert.equal(resumed.result.response, 'Original turn resumed');
+  assert.equal(resumed.run.resumable, false);
+  await look(scoped('sessions'), 'sessions');
+  assert.equal(await summary('恢复状态'), '没有可恢复的轮次');
+  assert.equal(await summary('已报告 Tokens'), '13');
+  await assertContext(locked, 'review');
+
+  await look(`${await href('#session-checkpoint-link')}&checkpoint=${encodeURIComponent(pointId)}`, 'checkpoints');
+  await until(() => evaluate(`!${query('#rollback-review')}.disabled`), 'rollback plan ready');
+  assert.match(await text('#rollback-preview'), /note[.]txt/);
+  await click('#rollback-review');
+  await click('#dialog-actions .primary');
+  await until(() => text('#rollback-result').then((value) => value.includes('回滚成功')), 'rollback result');
+  assert.equal(await readFile(note, 'utf8'), 'before approval');
+  const operationHref = await href('#rollback-result a[href*="tasks.html"]');
+  const auditHref = await href('#rollback-result a[href*="audit.html"]');
+  const rollbackId = new URL(auditHref, first.origin).searchParams.get('rollback');
+  await look(operationHref, 'tasks');
+  await until(() => evaluate(`document.activeElement.dataset.operationId === ${JSON.stringify(rollbackId)}`), 'focused rollback operation');
+  assert.equal(await href(`#operation-list [data-operation-id="${rollbackId}"] a[href*="audit.html"]`), auditHref);
+  await look(auditHref, 'audit');
+  assert.match(await text('#audit-list'), /检查点回滚/);
+  assert.ok((await text('#audit-list')).includes(rollbackId));
+  assert.equal(new URL(await href('#audit-list a'), first.origin).searchParams.get('checkpoint'), pointId);
+
+  await look(scoped('tools'), 'tools');
+  await click(tool('write_file'));
+  await click(tool('delegate_task'));
+  await look(scoped('index'), 'chat');
+  assert.match(await text('#chat-stream'), /Original turn resumed/);
+  await send('Delegate a workspace review');
+  await until(() => text('#operation-stream').then((value) => value.includes('Offline subagent review complete.')), 'SSE subagent summary');
+  await until(() => evaluate(`!${query('#send')}.disabled`), 'delegation settled');
+  await look(scoped('subagents'), 'subagents');
+  assert.equal(await evaluate(`${query('#subagent-list [data-subagent-run-id]')}?.dataset.status`), 'success');
+  assert.match(await text('#subagent-results'), /Offline subagent review complete/);
+  const delegated = await json(detailPath);
+  assert.equal(delegated.turns.length, 3, 'continuation does not create a new turn');
+  assert.equal(delegated.project_context.turn_id, delegated.turns.at(-1).id);
+  assert.deepEqual(delegated.project_context.selected_skills, []);
+  await look(scoped('sessions'), 'sessions');
+  await assertContext(delegated.project_context, '未选择技能');
+
+  const emptyContext = { agents_md_version: null, prefix_hash: null, turn_id: null, selected_skills: null };
+  assert.deepEqual((await json(`/api/sessions/${emptyId}`)).project_context, emptyContext);
+  await look(`/html/sessions.html?session=${emptyId}`, 'sessions');
+  await assertContext(emptyContext, '无记录');
+  assert.deepEqual(exceptions, []);
+  await second.stop();
+});
+
+test('browser: an explicit shared database survives a restart while a new run stays isolated', {
+  // One cold Chrome launch plus three server boots; the default database is
+  // never touched, so re-running the acceptance suite starts clean every time.
+  timeout: 300_000,
+}, async (t) => {
+  assert.equal(typeof WebSocket, 'function', 'Browser acceptance requires Node.js 22+');
+  // Only this case opts into a shared database, and it owns the directory:
+  // restarting a process against the same file is the point of the check.
+  const shared = await mkdtemp(join(tmpdir(), 'toy-harness-restart-db-'));
+  const database = join(shared, 'state.db');
+  t.after(() => rm(shared, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
+  const first = await offlineServer(t, { database });
+  assert.deepEqual(await sessionIds(first.origin), []);
+  const { tab, exceptions } = await browser(t, browserExecutable());
+  const run = await tab();
+  const evaluate = (expression) => evaluateIn(run, expression);
+  const text = (selector) => evaluate(`document.querySelector(${JSON.stringify(selector)})?.textContent ?? ''`);
+  const ready = (page) => until(() => evaluate(`document.querySelector('#page[data-page="${page}"]:not([hidden])[aria-busy="false"]') !== null`), page);
+  const navigate = async (base, path, page) => {
+    await run('Page.navigate', { url: `${base}${path}` });
+    await ready(page);
+  };
+
+  await navigate(first.origin, '/html/index.html?mode=web#new-session', 'chat');
+  await evaluate('document.querySelector("#message").value = "restart history prompt"; ' +
+    'document.querySelector("#composer").requestSubmit()');
+  await until(() => text('#chat-stream').then((value) => value.includes('Offline demonstration finished')),
+    'first run answer');
+  await until(() => evaluate('!document.querySelector("#send").disabled'), 'first run settled');
+  const sessionId = await evaluate('document.querySelector("#session-history a").dataset.sessionId');
+  assert.ok(sessionId);
+  assert.deepEqual(await sessionIds(first.origin), [sessionId]);
+  await first.stop();
+
+  // Same file, same launch root and same origin, new process: the committed
+  // session and its message are read back (the browser keeps its per-origin
+  // history, exactly like a real service restart).
+  const second = await offlineServer(t, { database, workspace: first.workspace,
+    port: first.port });
+  assert.deepEqual(await sessionIds(second.origin), [sessionId]);
+  // The tab still has its old local transcript; clearing it proves the restored
+  // conversation comes from SQLite, not from browser storage.
+  await evaluate('sessionStorage.clear()');
+  try {
+    await navigate(second.origin, '/html/index.html?mode=web', 'chat');
+  } catch (error) {
+    const reason = await evaluate('document.querySelector("#error")?.textContent ?? ""')
+      .catch(() => '');
+    throw new Error(`${error.message} :: ${reason}`);
+  }
+  await until(() => evaluate('document.querySelectorAll("#session-history a[data-session-source=server]").length === 1'),
+    'restarted server session is listed');
+  await until(() => text('#chat-stream').then((value) => value.includes('Offline demonstration finished')),
+    'restarted history is readable');
+  assert.match(await text('#chat-stream'), /restart history prompt/);
+  assert.equal(await evaluate('sessionStorage.getItem("toy-harness.web.sessions.v3")'), null,
+    'reading server history does not write a tab transcript');
+  assert.equal(await evaluate('document.querySelector("#session-history a[aria-current=page]")?.dataset.sessionId'),
+    sessionId, 'the newest server session is opened without a tab-local record');
+
+  // A run that did not share that file never sees the restarted history.
+  const third = await offlineServer(t);
+  assert.notEqual(third.database, database);
+  assert.deepEqual(await sessionIds(third.origin), []);
+
+  // Stop every server before the hooks remove their temporary directories.
+  await second.stop();
+  await third.stop();
   assert.deepEqual(exceptions, []);
 });
 
@@ -1408,6 +2146,16 @@ test('browser: shared rounded selects keep labels, change events, keyboard, disa
   assert.equal(await evaluate('document.activeElement === document.querySelector(\'[name="provider"]\')'), true,
     'mouse commit keeps focus on the native select');
 
+  // The provider list is built from server-reported availability, so read the
+  // mounted order instead of assuming the legacy pair; keyboard navigation must
+  // land on whatever really follows the gateway (wrapping at the end).
+  const providerOrder = await evaluate(`[...document.querySelector('[name="provider"]').options]
+    .filter((option) => !option.disabled).map((option) => option.value)`);
+  const gatewayIndex = providerOrder.indexOf('custom-gateway');
+  assert.ok(gatewayIndex >= 0 && providerOrder.length > 1, JSON.stringify(providerOrder));
+  const nextProvider = providerOrder[(gatewayIndex + 1) % providerOrder.length];
+  assert.notEqual(nextProvider, 'custom-gateway', JSON.stringify(providerOrder));
+
   // Closed ArrowDown opens the shared listbox; ArrowDown/Enter commits like the
   // platform select and keeps the control focused.
   await evaluate('document.querySelector(\'[name="provider"]\').focus()');
@@ -1415,7 +2163,7 @@ test('browser: shared rounded selects keep labels, change events, keyboard, disa
   await until(() => expanded('[name="provider"]'), 'ArrowDown opens provider listbox');
   await pressKey('ArrowDown', 'ArrowDown', 40);
   await pressKey('Enter', 'Enter', 13);
-  assert.equal(await evaluate('document.querySelector(\'[name="provider"]\').value'), 'openai-compatible');
+  assert.equal(await evaluate('document.querySelector(\'[name="provider"]\').value'), nextProvider);
   assert.equal(await expanded('[name="provider"]'), false);
   assert.equal(await evaluate('document.activeElement === document.querySelector(\'[name="provider"]\')'), true,
     'keyboard commit keeps focus on the native select');
@@ -1611,8 +2359,7 @@ test('browser: composer attachments, model profiles, permissions and 320px toolb
   const run = await tab();
   const evaluate = (expression) => evaluateIn(run, expression);
   const text = (selector) => evaluate(`document.querySelector(${JSON.stringify(selector)})?.textContent ?? ''`);
-  const ready = (page) => until(() => evaluate(`document.querySelector('#page[data-page="${page}"]:not([hidden])[aria-busy="false"]') !== null`), page);
-  const navigate = async (path, page) => { await run('Page.navigate', { url: `${origin}${path}` }); await ready(page); };
+  const { navigate } = webPageReadiness({ origin, run, exceptions, on });
   const settled = () => until(() => evaluate('!document.querySelector("#send").disabled'), 'run settled');
   const chipCount = () => evaluate('document.querySelectorAll("#attachment-list .attachment-chip").length');
   const streamBodies = () => requests.filter((request) => request.url.endsWith('/api/runs/stream') &&
@@ -1815,12 +2562,11 @@ test('browser: model profile add/edit/select and permission choice with narrow t
   const seeded = { id: 'p-browserfake0', label: 'Browser Fake existing',
     model: 'fake-existing-model', provider: 'openai-compatible' };
   const { origin } = await offlineServer(t, { profiles: [seeded] });
-  const { tab, exceptions } = await browser(t, executable);
+  const { tab, exceptions, on } = await browser(t, executable);
   const run = await tab();
   const evaluate = (expression) => evaluateIn(run, expression);
   const text = (selector) => evaluate(`document.querySelector(${JSON.stringify(selector)})?.textContent ?? ''`);
-  const ready = (page) => until(() => evaluate(`document.querySelector('#page[data-page="${page}"]:not([hidden])[aria-busy="false"]') !== null`), page);
-  const navigate = async (path, page) => { await run('Page.navigate', { url: `${origin}${path}` }); await ready(page); };
+  const { navigate } = webPageReadiness({ origin, run, exceptions, on });
   const settled = () => until(() => evaluate('!document.querySelector("#send").disabled'), 'run settled');
   const evaluateAsync = async (expression) => {
     const { result, exceptionDetails } = await run('Runtime.evaluate',

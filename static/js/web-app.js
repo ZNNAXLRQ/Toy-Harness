@@ -2,9 +2,9 @@ import { mountSidebar } from './sidebar.js';
 import { mountSelectControls } from './select-control.js';
 import { code, el, kv, table } from './views.js';
 import { createWebService } from './web-service.js';
-import { operationApprovalId, operationLink, operationRoute, projectArchivedOperations, projectHistoryOperations, projectTurnOperations, resolveOperationTarget } from './operation-model.js';
+import { isRecoveryCheckpoint, operationApprovalId, operationLink, operationRoute, projectArchivedOperations, projectHistoryOperations, projectRecoveryOperations, projectTurnOperations, resolveOperationTarget } from './operation-model.js';
 import { mountProviderSettings, mountModelProfiles } from './settings-provider.js';
-import { autoNameBrowserSession, createBrowserSession, findBrowserSession, latestTurn, loadSessionHistory, renameBrowserSession, saveSessionHistory, stableTurnId, turnAnchor, turnForRun } from './session-history.js';
+import { autoNameBrowserSession, createBrowserSession, latestTurn, loadSessionHistory, mergeSessionViews, mergeTurnViews, renameBrowserSession, saveSessionHistory, serverSessionView, serverTitleSource, stableTurnId, turnAnchor, turnForRun, turnsFromServerDetail } from './session-history.js';
 import { searchBrowserSessions, searchHref, sessionTurnMatches } from './session-search.js';
 import { renderMarkdown } from './markdown.js';
 import { bindChatInput } from './chat-input.js';
@@ -18,7 +18,11 @@ const mode = document.querySelector('.badge.mode');
 const intro = document.querySelector('.masthead p');
 const footer = document.querySelector('main > footer');
 let sessions = [];
+let localSessions = [];
+let serverSessions = [];
+let serverWorkspaces = [];
 let currentSessionId;
+const detailCache = new Map();
 const NO_SESSION = '__none__';
 const TOOL_PREFS = 'toy-harness.web.tools.v1';
 function readToolPrefs() {
@@ -31,7 +35,6 @@ function writeToolPrefs(value) {
 }
 function selectedTools() { return readToolPrefs() ?? ['read_file', 'list_files']; }
 function requestTools() { return readToolPrefs() ?? undefined; }
-const WORKSPACE_PREFS = 'toy-harness.web.workspace.v1';
 const MODEL_PROFILE_PREF = 'toy-harness.web.model-profile.v1';
 const ATTACHMENT_LIMITS = { files: 5, file: 32 * 1024, total: 128 * 1024 };
 const TEXT_ATTACHMENT_EXTENSIONS = new Set([
@@ -59,23 +62,148 @@ function report(message = '') {
 
 function announced(message) { $('status').textContent = message; }
 
-function createSession() {
-  const row = createBrowserSession(); sessions.unshift(row); saveSessionHistory(sessions); return row;
+function saveLocalSessions() {
+  saveSessionHistory(localSessions);
+  sessions = mergeSessionViews(localSessions, serverSessions);
 }
+
+function createSession() {
+  const row = createBrowserSession();
+  localSessions.unshift(row);
+  saveLocalSessions();
+  return row;
+}
+
+/** Create the tab's display cache for a session that already exists server-side. */
+function ensureLocalRecord(view) {
+  let record = localSessions.find((row) => row.id === view.id);
+  if (!record) {
+    record = {
+      id: view.id,
+      title: view.title,
+      // The server already named the session; the tab cache must not auto-name
+      // it from a later prompt.
+      title_source: 'manual',
+      created_at: view.created_at || Date.now(),
+      updated_at: Date.now(),
+      turns: [],
+    };
+    localSessions.unshift(record);
+  }
+  // A tab record is pure data; never keep the merged view's back-pointers.
+  delete record.local;
+  delete record.detail;
+  return record;
+}
+
+/** Reload the server registry and session list, then rebuild the merged view. */
+async function refreshServerHistory() {
+  const [workspaces, rows] = await Promise.all([service.listWorkspaces(), service.listSessions()]);
+  serverWorkspaces = workspaces;
+  const byId = new Map();
+  for (const row of rows) byId.set(row.id, row);
+  // A workspace groups only its newest 50 sessions; the flat list may omit an
+  // older server session.  Keep every row the registry already returned so the
+  // sidebar never loses a session it can still open.
+  for (const workspace of workspaces) {
+    for (const row of workspace.sessions ?? []) if (!byId.has(row.id)) byId.set(row.id, row);
+  }
+  serverSessions = [...byId.values()].sort((left, right) =>
+    (Number(right.updated_at) || 0) - (Number(left.updated_at) || 0));
+  sessions = mergeSessionViews(localSessions, serverSessions);
+}
+
+/**
+ * Resolve a deep-linked id that may be older than the first session page.
+ * A server detail is queried only when the merged list does not know the id.
+ */
+async function ensureSessionRow(id) {
+  if (!id) return null;
+  const found = sessions.find((session) => session.id === id);
+  if (found) return found;
+  try {
+    const detail = await service.getSession(id);
+    const row = detail?.session;
+    if (!row || typeof row.id !== 'string') return null;
+    detailCache.set(id, detail);
+    if (!serverSessions.some((candidate) => candidate.id === row.id)) {
+      serverSessions = [...serverSessions, row];
+      sessions = mergeSessionViews(localSessions, serverSessions);
+    }
+    return sessions.find((session) => session.id === id) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+async function loadSessionDetail(session) {
+  if (!session?.server) return null;
+  if (!detailCache.has(session.id)) {
+    detailCache.set(session.id, await service.getSession(session.id));
+  }
+  return detailCache.get(session.id);
+}
+
+/**
+ * Build the chat view for one session.  A server-backed session reads its
+ * durable detail and keeps only display-only cache fields (attachments, model,
+ * permission) from the tab record; a local-only legacy session is viewable but
+ * never uploaded.
+ */
+async function hydratedSession(session) {
+  if (!session) return null;
+  if (!session.server) {
+    return { ...session, turns: Array.isArray(session.local?.turns)
+      ? session.local.turns : (Array.isArray(session.turns) ? session.turns : []) };
+  }
+  const detail = await loadSessionDetail(session);
+  const row = detail?.session
+    ? serverSessionView({ ...detail.session, workspace_id: detail.session.workspace_id ?? detail.workspace_id })
+    : session;
+  const turns = mergeTurnViews(turnsFromServerDetail(detail), session.local?.turns ?? []);
+  const merged = { ...session, ...row, server: true, local: session.local ?? null, turns, detail };
+  if (session.local?.keep_title) {
+    merged.title = session.local.title;
+    merged.title_source = session.local.title_source;
+  }
+  return merged;
+}
+
+/**
+ * Fill the merged views with durable turns for operation projection.
+ *
+ * Queue pages never write these turns back to a browser record; they only let
+ * the existing operation model address server history after a restart or from
+ * another tab.  The newest 25 sessions are enough for one local queue view.
+ */
+async function hydrateServerSessionViews(ids = null) {
+  const wanted = ids ? new Set(ids) : null;
+  const targets = sessions.filter((session) => session.server && (!wanted || wanted.has(session.id)))
+    .slice(0, 25);
+  await Promise.all(targets.map(async (view) => {
+    try {
+      const detail = await loadSessionDetail(view);
+      view.turns = mergeTurnViews(turnsFromServerDetail(detail), view.local?.turns ?? []);
+    } catch {
+      // One unreadable session must not hide the rest of the queue.
+    }
+  }));
+}
+
 function currentSession() {
   const requested = new URLSearchParams(location.search).get('session');
-  const found = findBrowserSession(sessions, requested);
+  const found = requested ? sessions.find((session) => session.id === requested) ?? null : sessions[0] ?? null;
   // A stale/deep-linked id must never silently open another session.  This is
-  // important for isolation when a tab is refreshed after its sessionStorage
-  // has been cleared or when a link came from a different tab.
-  if (requested && !found) throw new Error('此标签页找不到链接中的会话；请从工作区历史打开可用会话。');
-  return found || null;
+  // important for isolation when a tab is refreshed after its storage has been
+  // cleared or when a link came from a different tab.
+  if (requested && !found) throw new Error('找不到链接中的会话；请从工作区历史打开可用会话。');
+  return found;
 }
 function requestedSession() {
   const requested = new URLSearchParams(location.search).get('session');
   if (!requested) return null;
-  const found = findBrowserSession(sessions, requested);
-  if (requested && !found) throw new Error('此标签页找不到链接中的会话；请从工作区历史打开可用会话。');
+  const found = sessions.find((session) => session.id === requested) ?? null;
+  if (!found) throw new Error('找不到链接中的会话；请从工作区历史打开可用会话。');
   return found;
 }
 function sessionUrl(id, anchor = '') { return searchHref({ session_id: id, anchor }, location); }
@@ -90,8 +218,19 @@ function detailUrl(id, anchor = '') {
 // conversation; on the detail page it must stay on the detail page and swap the
 // shown session, otherwise the history column would leave the page it serves.
 function sessionHref(id, anchor = '') {
+  if (route === 'checkpoints') return checkpointUrl(id);
   return route === 'sessions' ? detailUrl(id, anchor) : sessionUrl(id, anchor);
 }
+function recoveryUrl(pageName, id, params = {}) {
+  const url = new URL(`${pageName}.html`, location.href);
+  url.search = new URLSearchParams({ mode: 'web', session: id, ...params });
+  return `${url.pathname}${url.search}`;
+}
+function checkpointUrl(id, checkpoint, rollback) {
+  return recoveryUrl('checkpoints', id, { ...(checkpoint && { checkpoint }), ...(rollback && { rollback }) });
+}
+function rollbackAuditUrl(id, rollback) { return recoveryUrl('audit', id, { rollback }); }
+
 function settingsUrl(id) {
   const url = new URL('settings.html', location.href);
   url.searchParams.set('mode', 'web');
@@ -109,6 +248,26 @@ function renderSearch(target, rows) {
       el('span', {}, result.session_title || '当前会话')))) : [el('p', { class: 'empty' }, '没有匹配结果。')]));
 }
 
+function workspaceGroups() {
+  const groups = [];
+  const grouped = new Set();
+  for (const workspace of serverWorkspaces) {
+    const rows = sessions.filter((session) => session.server && session.workspace_id === workspace.id);
+    for (const row of rows) grouped.add(row.id);
+    groups.push({
+      key: workspace.id, label: workspace.name, default: workspace.default,
+      unavailable: workspace.available === false, rows,
+    });
+  }
+  const ungrouped = sessions.filter((session) => session.server && !grouped.has(session.id));
+  if (ungrouped.length) groups.push({ key: '__other__', label: '未登记工作区', rows: ungrouped });
+  const legacy = sessions.filter((session) => !session.server);
+  // Old tab-local history stays viewable in its own group and is never uploaded
+  // or allowed to overwrite a server row.
+  if (legacy.length) groups.push({ key: '__local__', label: '旧标签历史', rows: legacy, legacy: true });
+  return groups;
+}
+
 function renderNavigation() {
   document.querySelector('.header-tools .workspace')?.toggleAttribute('hidden', route === 'sessions');
   const selector = $('session-select');
@@ -117,46 +276,140 @@ function renderNavigation() {
       [el('option', {}, '尚未创建会话')]));
     selector.value = currentSessionId ?? '';
     selector.disabled = sessions.length === 0;
-    selector.onchange = () => location.assign(sessionUrl(selector.value));
+    selector.onchange = () => location.assign(sessionHref(selector.value));
   }
   const history = $('session-history');
   // The detail page keeps the shared history column: it is the only way to jump
   // between sessions without leaving the detail view.
   history.hidden = false;
-  history.replaceChildren(...sessions.map((session) => el('a', {
-    href: sessionHref(session.id), 'data-session-id': session.id,
-    'aria-current': session.id === currentSessionId ? 'page' : null,
-  }, session.title)));
+  const groups = workspaceGroups();
+  if (!groups.length) {
+    history.replaceChildren(el('p', { class: 'empty' }, '还没有会话。发送首条非空消息后，服务端会按工作区列出会话。'));
+  } else {
+    history.replaceChildren(...groups.map((group) => el('section', {
+      class: 'history-group',
+      'data-workspace-id': group.key.startsWith('__') ? null : group.key,
+      'data-history-group': group.legacy ? 'legacy' : 'workspace',
+      'aria-label': group.label,
+    },
+      el('h3', { class: 'history-group-title' },
+        el('span', { class: 'history-group-name' }, group.label),
+        group.default && el('span', { class: 'badge default-badge' }, '默认'),
+        group.unavailable && el('span', { class: 'badge failed' }, '不可用'),
+        group.legacy && el('span', { class: 'badge' }, '仅本标签页')),
+      ...(group.rows.length ? group.rows.map((session) => el('a', {
+        href: sessionHref(session.id), 'data-session-id': session.id,
+        'data-session-source': group.legacy ? 'local' : 'server',
+        'aria-current': session.id === currentSessionId ? 'page' : null,
+      }, session.title)) : [el('p', { class: 'history-group-empty' }, '暂无会话')]))));
+  }
   const settings = sidebar?.querySelector('.sidebar-foot');
   if (settings) settings.href = settingsUrl(currentSessionId);
+  const checkpoints = sidebar?.querySelector('.task-nav a[href*="checkpoints.html"]');
+  if (checkpoints) checkpoints.href = checkpointUrl(currentSessionId ?? NO_SESSION);
 }
 
-function renderSessionDetail() {
-  const session = sessions.find((row) => row.id === currentSessionId);
+function titleSourceLabel(session, detail = null) {
+  if (!session.server) {
+    return session.title_source === 'manual' ? '手动重命名'
+      : session.title_source === 'auto' ? '首条消息自动概括' : '默认名称';
+  }
+  return serverTitleSource(session.title, detail) === 'auto'
+    ? '首条消息自动概括（服务端）' : '手动重命名（服务端）';
+}
+
+function sessionWorkspace(session, detail = null) {
+  const workspaceId = detail?.session?.workspace_id ?? detail?.workspace_id ?? session.workspace_id;
+  return serverWorkspaces.find((workspace) => workspace.id === workspaceId) ?? null;
+}
+
+function renderSessionWorkspace(session, detail = null) {
+  const workspace = sessionWorkspace(session, detail);
+  const cwd = detail?.session?.cwd ?? session.cwd;
+  const badge = $('workspace-source-badge');
+  if (badge) badge.textContent = session.server ? '服务端登记' : '本标签页';
+  $('workspace-runtime')?.replaceChildren(...[
+    ['实际运行目录', session.server
+      ? (cwd ? code(cwd) : '服务端未记录目录')
+      : '浏览器本地历史，没有服务端目录'],
+    ['所属工作区', workspace
+      ? `${workspace.name}${workspace.default ? '（默认）' : ''}`
+      : (session.server ? '未登记工作区（目录仍按会话固定）' : '—')],
+    ['登记路径', workspace ? code(workspace.path) : '—'],
+    ['目录状态', workspace
+      ? (workspace.available === false ? '不可用：新轮次会被拒绝，历史仍可查看' : '可用')
+      : (session.server ? '未登记' : '—')],
+    ['目录来源', session.server
+      ? '会话首次创建时由服务端固定，之后不会因默认工作区改变。'
+      : '旧标签历史不属于服务端；继续发送会在所选工作区创建服务端会话，旧轮次不会上传。'],
+  ].flatMap(([key, value]) => [el('dt', {}, key), el('dd', {}, value)]));
+  const precedence = $('workspace-precedence');
+  if (precedence) {
+    precedence.textContent = session.server
+      ? '默认工作区只影响新会话；此会话的实际目录不会改变。'
+      : '旧标签历史仍可查看；它不会被隐式上传，也不会覆盖服务端记录。';
+  }
+}
+
+function renderSessionDetail(session, detail = null) {
   if (!session) return;
   const chatLink = $('session-chat-link');
   if (chatLink) {
     chatLink.href = sessionUrl(session.id);
     chatLink.hidden = false;
   }
-  const nameSource = session.title_source === 'manual' ? '手动重命名'
-    : session.title_source === 'auto' ? '首条消息自动概括' : '默认名称';
-  $('session-summary')?.replaceChildren(...[['会话 ID', session.id], ['会话名称', session.title],
-    ['名称来源', nameSource], ['消息轮次', session.turns.length], ['状态', '浏览器本地历史'],
-    ['最近更新', new Date(session.updated_at).toLocaleString()]]
-    .flatMap(([key, value]) => [el('dt', {}, key), el('dd', {}, value)]));
+  const checkpointLink = $('session-checkpoint-link');
+  checkpointLink.hidden = !session.server;
+  if (session.server) checkpointLink.href = checkpointUrl(session.id);
+  const workspace = sessionWorkspace(session, detail);
+  const cwd = detail?.session?.cwd ?? session.cwd;
+  const turns = detail ? (detail.turns?.length ?? 0) : (session.turns?.length ?? 0);
+  const status = session.server ? (detail?.session?.status ?? session.status) : '浏览器本地历史';
+  const recovery = !session.server ? '仅服务端会话可恢复'
+    : !detail ? '恢复状态未加载'
+      : detail.resumable ? '可继续未完成轮次'
+        : detail.active ? '轮次运行中' : '没有可恢复的轮次';
+  const approvals = detail?.resumable ? detail.approvals ?? [] : [];
+  const approval = approvals.find((row) => row.resume_required && row.status === 'pending')
+    ?? approvals.findLast((row) => row.resume_required && row.status === 'approved');
+  const recoveryLink = approval && operationLink({ id: approval.call_id ?? approval.id,
+    session_id: session.id, approvals: [approval], turn_id: approval.run_id });
+  const context = detail?.project_context;
+  const contextEmpty = detail ? '无记录' : '未加载';
+  const skills = context?.selected_skills;
+  const contextRows = [
+    ['AGENTS.md 版本', context?.agents_md_version || contextEmpty],
+    ['稳定前缀哈希', context?.prefix_hash || contextEmpty],
+    ['技能所属轮次', context?.turn_id || contextEmpty],
+    ['本轮技能', skills == null ? contextEmpty : (skills.join('、') || '未选择技能')],
+  ];
+  const usage = detail?.usage;
+  const usageRows = !usage ? [['模型用量', '未加载']]
+    : [
+      ['模型调用', `${usage.call_count} 次（${usage.unknown_calls} 次未报告用量）`],
+      ['已报告 Tokens', usage.known_calls > 0 ? usage.total_tokens : '—'],
+    ];
+  $('session-summary')?.replaceChildren(...[
+    ['会话 ID', session.id], ['会话名称', session.title],
+    ['名称来源', titleSourceLabel(session, detail)], ['消息轮次', turns], ['状态', status],
+    ['工作区', workspace ? `${workspace.name}${workspace.default ? '（默认）' : ''}`
+      : (session.server ? '未登记工作区' : '—')],
+    ['实际目录', cwd ?? '—'],
+    ['恢复状态', recoveryLink ? el('span', {}, recovery, ' · ',
+      el('a', { href: recoveryLink }, '查看审批并继续')) : recovery],
+    ...(session.server ? [...contextRows, ...usageRows] : []),
+    ['最近更新', new Date(session.updated_at || Date.now()).toLocaleString()],
+  ].flatMap(([key, value]) => [el('dt', {}, key), el('dd', {}, value)]));
   const form = $('session-rename-form');
   if (form) {
     form.elements.name.value = session.title;
     form.elements.name.disabled = false;
     form.querySelector('button').disabled = false;
   }
+  renderSessionWorkspace(session, detail);
 }
 
-function initSessionPage() {
-  // Workspace preferences are browser-only and exist independently of any
-  // selected session, so mount them before the empty-state early return.
-  initWorkspacePreferences();
+async function initSessionPage() {
   const chatLink = $('session-chat-link');
   if (!currentSessionId) {
     $('session-detail-content')?.setAttribute('hidden', '');
@@ -164,96 +417,174 @@ function initSessionPage() {
     if (chatLink) chatLink.hidden = true;
     return;
   }
-  renderSessionDetail();
-  $('session-rename-form')?.addEventListener('submit', (event) => {
-    event.preventDefault();
-    const session = sessions.find((row) => row.id === currentSessionId);
-    if (!session) return;
-    try {
-      renameBrowserSession(session, event.currentTarget.elements.name.value);
-      saveSessionHistory(sessions);
-      renderNavigation();
-      renderSessionDetail();
-      $('session-rename-status').textContent = '已保存会话名称。';
-    } catch (error) { $('session-rename-status').textContent = error.message; }
-  });
-}
-
-// Browser-only workspace preferences.  The server always reads the directory it
-// was started with (`--workspace`); these values are persisted for the browser
-// UI only and are never attached to run or resume requests.
-function readWorkspacePrefs() {
-  try {
-    const value = JSON.parse(localStorage.getItem(WORKSPACE_PREFS) || '{}');
-    const overrides = value?.sessions && typeof value.sessions === 'object' && !Array.isArray(value.sessions)
-      ? Object.fromEntries(Object.entries(value.sessions).filter(([, item]) => typeof item === 'string'))
-      : {};
-    return { default: typeof value?.default === 'string' ? value.default : '', sessions: overrides };
-  } catch {
-    $('storage-warning').hidden = false;
-    return { default: '', sessions: {} };
+  const base = sessions.find((row) => row.id === currentSessionId) ?? null;
+  if (!base) {
+    $('session-detail-content')?.setAttribute('hidden', '');
+    $('session-empty')?.removeAttribute('hidden');
+    if (chatLink) chatLink.hidden = true;
+    return;
   }
-}
-
-function writeWorkspacePrefs(prefs) {
-  localStorage.setItem(WORKSPACE_PREFS, JSON.stringify(prefs));
-}
-
-function initWorkspacePreferences() {
-  const form = $('workspace-form');
-  if (!form) return;
-  const defaultInput = $('workspace-default');
-  const sessionInput = $('workspace-session');
-  const status = $('workspace-status');
-  const clearDefault = $('workspace-clear-default');
-  const clearSession = $('workspace-clear-session');
-  const render = () => {
-    const prefs = readWorkspacePrefs();
-    const override = currentSessionId ? prefs.sessions[currentSessionId] ?? '' : '';
-    defaultInput.value = prefs.default;
-    sessionInput.value = override;
-    sessionInput.disabled = !currentSessionId;
-    if (clearSession) clearSession.disabled = !currentSessionId || !override;
-    if (clearDefault) clearDefault.disabled = !prefs.default;
-    const source = override ? '当前会话覆盖' : prefs.default ? '默认工作区' : '未设置';
-    const effective = override || prefs.default;
-    $('workspace-precedence')?.replaceChildren(...[
-      ['生效顺序', '当前会话覆盖 → 默认工作区'],
-      ['当前生效偏好', effective || '未设置'],
-      ['偏好来源', source],
-      ['是否已生效', '否：浏览器偏好不会提交到运行请求'],
-    ].flatMap(([key, value]) => [el('dt', {}, key), el('dd', {}, value)]));
-  };
-  const save = (prefs, message) => {
-    try {
-      writeWorkspacePrefs(prefs);
-      render();
-      status.textContent = message;
-    } catch { status.textContent = '无法保存浏览器偏好；请检查浏览器存储权限。'; }
-  };
-  form.addEventListener('submit', (event) => {
+  let session;
+  try {
+    session = await hydratedSession(base);
+  } catch (error) {
+    report(`无法加载服务端会话历史：${error.message}`);
+    session = base;
+  }
+  renderSessionDetail(session, session.detail ?? null);
+  $('session-rename-form')?.addEventListener('submit', async (event) => {
     event.preventDefault();
-    const prefs = readWorkspacePrefs();
-    prefs.default = defaultInput.value.trim();
-    if (currentSessionId) {
-      const override = sessionInput.value.trim();
-      if (override) prefs.sessions[currentSessionId] = override;
-      else delete prefs.sessions[currentSessionId];
+    const status = $('session-rename-status');
+    const name = event.currentTarget.elements.name.value;
+    try {
+      if (session.server) {
+        // The server owns a new session's name; the tab cache follows it.
+        await service.renameSession(session.id, name);
+        const record = localSessions.find((row) => row.id === session.id);
+        if (record) {
+          renameBrowserSession(record, name);
+          record.keep_title = false;
+        }
+        saveLocalSessions();
+        detailCache.delete(session.id);
+        await refreshServerHistory();
+        const fresh = sessions.find((row) => row.id === session.id) ?? session;
+        const refreshed = await hydratedSession(fresh);
+        renderNavigation();
+        renderSessionDetail(refreshed, refreshed.detail ?? null);
+      } else {
+        const record = session.local ?? localSessions.find((row) => row.id === session.id);
+        if (!record) throw new Error('找不到该标签页的历史会话。');
+        renameBrowserSession(record, name);
+        record.keep_title = false;
+        saveLocalSessions();
+        session = { ...session, title: record.title, title_source: record.title_source,
+          updated_at: record.updated_at, local: record };
+        renderNavigation();
+        renderSessionDetail(session);
+      }
+      if (status) status.textContent = '已保存会话名称。';
+    } catch (error) {
+      if (status) status.textContent = error.message;
     }
-    save(prefs, '已保存浏览器工作区偏好；实际运行目录不变。');
   });
-  clearSession?.addEventListener('click', () => {
-    if (!currentSessionId) return;
-    const prefs = readWorkspacePrefs();
-    delete prefs.sessions[currentSessionId];
-    save(prefs, '已清除当前会话覆盖，回退到默认工作区偏好。');
+}
+
+/**
+ * Server workspace registry controls used by the settings page.
+ *
+ * Registering, renaming and choosing the default all go through the same SQLite
+ * registry the Web API uses for new sessions, so the default really decides the
+ * directory of the next session.  The page never invents a browser-only
+ * preference.
+ */
+async function initWorkspaceManager() {
+  const registerForm = $('workspace-register-form');
+  if (!registerForm) return;
+  const pathInput = $('workspace-path');
+  const nameInput = $('workspace-name');
+  const select = $('workspace-select');
+  const renameInput = $('workspace-rename');
+  const renameForm = $('workspace-rename-form');
+  const setDefault = $('workspace-set-default');
+  const clearDefault = $('workspace-clear-default');
+  const list = $('workspace-list');
+  const status = $('workspace-status');
+  const say = (message) => { if (status) status.textContent = message; };
+
+  const render = (selectedId = null) => {
+    const options = serverWorkspaces.map((workspace) =>
+      new Option(`${workspace.name} · ${workspace.path}`, workspace.id));
+    select.replaceChildren(...(options.length ? options : [new Option('尚未登记工作区', '')]));
+    select.value = options.some((option) => option.value === selectedId)
+      ? selectedId : (serverWorkspaces[0]?.id ?? '');
+    select.disabled = serverWorkspaces.length === 0;
+    renameInput.disabled = serverWorkspaces.length === 0;
+    renameForm.querySelector('button').disabled = serverWorkspaces.length === 0;
+    setDefault.disabled = serverWorkspaces.length === 0;
+    const current = serverWorkspaces.find((workspace) => workspace.id === select.value);
+    renameInput.value = current?.name ?? '';
+    clearDefault.disabled = !serverWorkspaces.some((workspace) => workspace.default);
+    list.replaceChildren(...(serverWorkspaces.length ? serverWorkspaces.map((workspace) => el('li', {
+      class: 'workspace-item', 'data-workspace-id': workspace.id,
+      'data-default': workspace.default ? 'true' : 'false',
+    },
+      el('div', { class: 'row-head' },
+        el('strong', {}, workspace.name),
+        el('span', { class: `badge ${workspace.available === false ? 'failed' : ''}` },
+          workspace.available === false ? '不可用' : '可用'),
+        workspace.default && el('span', { class: 'badge default-badge' }, '默认')),
+      el('p', { class: 'meta workspace-path' }, code(workspace.path)),
+      el('p', { class: 'meta' },
+        `${(workspace.sessions ?? []).length} 个会话 · ${workspace.available === false
+          ? '目录不可用：历史仍可查看，新轮次会被拒绝' : '新会话可使用此目录'}`))) : [
+      el('li', { class: 'empty' }, '尚未登记工作区；服务端启动根目录会自动登记。')]));
+    $('workspace-runtime')?.replaceChildren(...[
+      ['登记来源', '服务端 SQLite 工作区表（跨标签与重启保留）'],
+      ['默认工作区', serverWorkspaces.find((workspace) => workspace.default)?.name
+        ?? '未设置（新会话回退到服务端启动根目录）'],
+      ['登记数量', String(serverWorkspaces.length)],
+    ].flatMap(([key, value]) => [el('dt', {}, key), el('dd', {}, value)]));
+    const precedence = $('workspace-precedence');
+    if (precedence) precedence.textContent = '默认工作区只决定新会话的初始目录；已创建会话的实际目录由服务端固定，不会随之改变。';
+  };
+
+  const sync = async (selectedId = null) => {
+    await refreshServerHistory();
+    render(selectedId);
+    // A rename/default change must immediately update the grouped sidebar.
+    renderNavigation();
+  };
+  select.onchange = () => {
+    const current = serverWorkspaces.find((workspace) => workspace.id === select.value);
+    renameInput.value = current?.name ?? '';
+  };
+  registerForm.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const path = pathInput.value.trim();
+    if (!path) { say('请输入启动根目录内的目录路径。'); pathInput.focus(); return; }
+    try {
+      const workspace = await service.registerWorkspace({
+        path, name: nameInput.value.trim() || undefined,
+      });
+      pathInput.value = '';
+      nameInput.value = '';
+      await sync(workspace.id);
+      say(`已登记工作区「${workspace.name}」；同名目录会复用原记录。`);
+    } catch (error) { say(error.message); }
   });
-  clearDefault?.addEventListener('click', () => {
-    const prefs = readWorkspacePrefs();
-    prefs.default = '';
-    save(prefs, '已清除默认工作区偏好。');
+  renameForm.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const workspace = serverWorkspaces.find((row) => row.id === select.value);
+    const name = renameInput.value.trim();
+    if (!workspace) { say('请选择已登记工作区。'); return; }
+    if (!name) { say('工作区名称不能为空。'); renameInput.focus(); return; }
+    try {
+      const renamed = await service.renameWorkspace(workspace.id, name);
+      await sync(renamed.id);
+      say(`已把工作区重命名为「${renamed.name}」。`);
+    } catch (error) { say(error.message); }
   });
-  render();
+  setDefault?.addEventListener('click', async () => {
+    const workspace = serverWorkspaces.find((row) => row.id === select.value);
+    if (!workspace) { say('请选择已登记工作区。'); return; }
+    try {
+      const updated = await service.setDefaultWorkspace(workspace.id);
+      await sync(updated.id);
+      say(`默认工作区已设为「${updated.name}」；新会话将使用该目录。`);
+    } catch (error) { say(error.message); }
+  });
+  clearDefault?.addEventListener('click', async () => {
+    const workspace = serverWorkspaces.find((row) => row.default);
+    if (!workspace) { say('当前没有默认工作区。'); return; }
+    try {
+      const result = await service.clearDefaultWorkspace(workspace.id);
+      await sync(serverWorkspaces.find((row) => row.id === select.value)?.id ?? null);
+      say(result.cleared ? '已清除默认工作区；新会话回退到服务端启动根目录。'
+        : '该工作区已不是默认工作区。');
+    } catch (error) { say(error.message); }
+  });
+  await sync();
 }
 
 function sortToolsByName(tools) {
@@ -285,10 +616,9 @@ function initSidebar(sidebar) {
     if (link !== chat && currentSessionId) url.searchParams.set('session', currentSessionId);
     link.href = url.href;
   }
-  sidebar.querySelector('.nav-label').textContent = '本机 Web';
+  sidebar.querySelector('.nav-label').textContent = '工作区';
   const history = $('session-history');
-  history.setAttribute('aria-label', 'Web 会话历史');
-  history.replaceChildren(...sessions.map((s) => el('a', { href: sessionHref(s.id), 'data-session-id': s.id, 'aria-current': s.id === currentSessionId ? 'page' : null }, s.title)));
+  history.setAttribute('aria-label', '按工作区列出的会话');
   $('global-search').oninput = () => renderSearch($('global-search-results'), searchRows($('global-search').value));
   const settings = sidebar.querySelector('.sidebar-foot');
   settings.setAttribute('aria-label', 'Web 设置');
@@ -298,9 +628,14 @@ function initSidebar(sidebar) {
 
 async function initChat(runtimeInfo) {
   heading.textContent = '聊天与本轮事件';
-  intro.textContent = '聊天按 Web 模式保存在本浏览器；每次请求仍只发送当前问题。';
+  intro.textContent = '新会话历史来自服务端 SQLite；本标签页只缓存显示所需的旧历史。';
   const draft = location.hash === '#new-session';
-  let session = draft ? null : sessions.find((s) => s.id === currentSessionId) ?? null;
+  const initial = draft ? null : sessions.find((s) => s.id === currentSessionId) ?? null;
+  let session = initial;
+  if (initial?.server) {
+    try { session = await hydratedSession(initial); }
+    catch (error) { report(`无法加载服务端会话历史：${error.message}`); }
+  }
   $('chat-session').textContent = session ? `会话 · ${session.title}` : '尚未创建会话';
   $('operations-title').textContent = '本轮操作';
   document.querySelector('.event-panel .meta').textContent = '运行中增量显示事件，按操作归并';
@@ -319,6 +654,43 @@ async function initChat(runtimeInfo) {
   const modelSelect = $('model-select');
   const permissionSelect = $('permission-select');
   const permissionNote = $('permission-note');
+  const workspaceSelect = $('workspace-select');
+  const workspaceNote = $('workspace-note');
+  const workspaceRows = serverWorkspaces;
+  const defaultWorkspace = workspaceRows.find((workspace) => workspace.default) ?? null;
+  const rootWorkspace = workspaceRows.find((workspace) => workspace.root) ?? null;
+  // The empty option always omits workspace_id from the request.  With a
+  // server default that means "use the default"; without one it falls back to
+  // the launch root.  An explicitly selectable launch root uses its real
+  // registered id so choosing it is not mistaken for the server default.
+  workspaceSelect.replaceChildren(
+    new Option(defaultWorkspace
+      ? `使用服务端默认工作区（${defaultWorkspace.name}）`
+      : '启动根目录（未指定工作区）', ''),
+    ...workspaceRows.map((workspace) => {
+      const suffix = workspace.default ? '（默认）' : '';
+      const label = workspace.root
+        ? `启动根目录（${workspace.name}${suffix}） · ${workspace.path}`
+        : `${workspace.name}${suffix} · ${workspace.path}`;
+      return new Option(label, workspace.id);
+    }));
+  // Only a real server default preselects a registered directory for a new
+  // session; an existing server session keeps its own fixed workspace.
+  const defaultWorkspaceId = defaultWorkspace?.id ?? '';
+  const initialWorkspaceId = session?.server
+    ? (session.workspace_id ?? rootWorkspace?.id ?? '')
+    : defaultWorkspaceId;
+  workspaceSelect.value = [...workspaceSelect.options].some((option) => option.value === initialWorkspaceId)
+    ? initialWorkspaceId : '';
+  // A created session's directory is fixed by the server; only a new (or
+  // tab-local legacy) session may choose its workspace for the first server run.
+  workspaceSelect.disabled = Boolean(session?.server) || workspaceRows.length === 0;
+  if (workspaceNote) {
+    workspaceNote.textContent = session?.server
+      ? '此会话的实际目录已由服务端固定，默认工作区只影响新会话。'
+      : '首轮发送会在所选工作区创建服务端会话；旧标签历史不会上传。';
+  }
+  const currentWorkspaceId = () => workspaceSelect.value || undefined;
   const capabilities = runtimeInfo?.capabilities ?? {};
   const authorization = capabilities.authorization ?? {};
   const permissionRows = Array.isArray(capabilities.permissions) && capabilities.permissions.length
@@ -490,9 +862,11 @@ async function initChat(runtimeInfo) {
   // same persisted payload as the queues, so a history link focuses the exact
   // session/turn/operation instead of the latest round's first row.
   const operationHistory = $('operation-history');
+  const recoveryRows = await loadRecoveryOperations(initial).catch(() => []);
   const renderOperationHistory = () => {
     if (!operationHistory) return;
-    const rows = session ? projectArchivedOperations(session) : [];
+    const rows = session ? [...recoveryRows, ...projectArchivedOperations(session)
+      .filter((row) => !recoveryRows.some((item) => item.id === row.id))] : [];
     if (!rows.length) {
       operationHistory.replaceChildren(el('p', { class: 'empty' }, session
         ? '还没有历史操作。开始下一轮后，上一轮的操作会归档到这里。'
@@ -509,17 +883,17 @@ async function initChat(runtimeInfo) {
       group.rows.push(row);
     }
     operationHistory.replaceChildren(...groups.map((group) => el('section', {
-      class: 'operation-turn', 'data-turn-id': group.turn_id ?? '',
-      'data-session-id': session.id, 'aria-label': `历史轮次 ${group.turn_id ?? ''}`,
+      class: 'operation-turn', 'data-turn-id': group.turn_id,
+      'data-session-id': session.id, 'aria-label': group.turn_id ? `历史轮次 ${group.turn_id}` : '会话检查点与回滚',
     },
       el('p', { class: 'meta turn-label' },
-        group.prompt ? `轮次 · ${String(group.prompt).slice(0, 60)}` : `轮次 ${group.turn_id ?? '—'}`),
+        group.prompt ? `轮次 · ${String(group.prompt).slice(0, 60)}` : (group.turn_id ? `轮次 ${group.turn_id}` : '会话检查点与回滚')),
       el('div', { class: 'operation-links' }, ...group.rows.map((row) => {
         const href = operationLink(row);
         const queue = operationRoute(row);
         return href ? el('a', {
           class: 'operation-link', href, 'data-operation-id': row.id,
-          'data-session-id': row.session_id ?? '', 'data-turn-id': row.turn_id ?? '',
+          'data-session-id': row.session_id ?? '', 'data-turn-id': row.turn_id,
           'data-approval-id': operationApprovalId(row) ?? '', 'data-queue': queue,
         }, row.label, el('span', { class: 'meta' }, queue === 'approval' ? ' · 审批队列' : ' · 操作队列'))
           : el('span', { class: 'meta' }, `${row.label} · 无可用链接`);
@@ -605,6 +979,7 @@ async function initChat(runtimeInfo) {
     attachButton.disabled = busy || reading;
     permissionSelect.disabled = busy;
     modelSelect.disabled = busy || profiles.length === 0;
+    workspaceSelect.disabled = busy || Boolean(session?.server) || workspaceRows.length === 0;
     send.textContent = busy ? '等待结果…' : reading ? '正在读取附件…' : '发送消息';
     attachmentHint.textContent = attachmentSummary();
   };
@@ -624,6 +999,7 @@ async function initChat(runtimeInfo) {
     const selection = currentProfile();
     const profileId = modelSelect.value || undefined;
     const permission = permissionSelect.value;
+    const selectedWorkspace = session?.server ? undefined : currentWorkspaceId();
     // The explicit per-round snapshot: only these attachments travel with this
     // request.  Filenames stay display labels; nothing is written to disk.
     const sendingIds = attachments.map((item) => item.id);
@@ -643,16 +1019,18 @@ async function initChat(runtimeInfo) {
     currentOperations = [];
     renderOperations(currentOperations);
     eventNote('正在运行，等待本轮事件…');
+    const wasServerSession = Boolean(session?.server);
+    const priorTurnCount = session?.turns?.length ?? 0;
     if (!session) {
       session = createSession();
       currentSessionId = session.id;
       history.replaceState(null, '', sessionUrl(session.id));
       $('chat-session').textContent = `会话 · ${session.title}`;
     }
-    // DSH names a session at the first prompt.  The summary is generated in the
-    // browser from the first non-empty user message only; later rounds keep the
-    // established title and a manual rename always wins.
-    autoNameBrowserSession(session, prompt);
+    // The server names every new session from the first prompt.  The tab cache
+    // mirrors that only for a local-only record; a server-backed title stays
+    // authoritative and is refreshed after the round.
+    if (!session.server) autoNameBrowserSession(session, prompt);
     renderNavigation();
     $('chat-session').textContent = `会话 · ${session.title}`;
     const ownerId = currentSessionId;
@@ -663,7 +1041,16 @@ async function initChat(runtimeInfo) {
         : { profile_id: profileId },
       permission,
     };
-    session.turns.push(turn); session.updated_at = Date.now(); saveSessionHistory(sessions); renderHistory();
+    const record = ensureLocalRecord(session);
+    // A legacy tab transcript keeps its local title when its first server run
+    // creates a same-id session; nothing from the local turns is uploaded.
+    if (!wasServerSession && priorTurnCount > 0) record.keep_title = true;
+    session.turns.push(turn);
+    if (record.turns !== session.turns) record.turns.push(turn);
+    session.updated_at = Date.now();
+    record.updated_at = session.updated_at;
+    saveLocalSessions();
+    renderHistory();
     // A new round turns the previous one into archived history in both regions.
     renderOperationHistory();
     const streamEvents = [];
@@ -683,6 +1070,7 @@ async function initChat(runtimeInfo) {
           if (Array.isArray(rows) && rows.length) streamEvents.splice(0, streamEvents.length, ...rows);
         },
       }, requestTools(), { sessionId: ownerId, profileId, permission,
+        workspaceId: selectedWorkspace,
         attachments: sending.map(({ name, media_type, content }) => ({ name, media_type, content })) });
       const result = streamResult;
       if (!result) throw new Error('未收到本轮结果。');
@@ -691,6 +1079,9 @@ async function initChat(runtimeInfo) {
       const error = waiting ? null : result.error
         ? (result.error === 'tool_denied' ? '工具被服务端拒绝，本轮已结束。' : 'Agent 未能完成本轮。') : null;
       turn.run_id = result.run_id;
+      // Adopting the durable run id as the turn id keeps chat anchors and
+      // operation links stable across a reload and a second tab.
+      if (result.run_id) turn.id = result.run_id;
       turn.status = waiting ? 'waiting_approval' : result.success ? 'completed' : 'failed';
       if (result.success) turn.response = result.response || '（本轮无文本答复）';
       else if (waiting) {
@@ -701,7 +1092,38 @@ async function initChat(runtimeInfo) {
         turn.response = error;
         report(error);
       }
-      turn.events = rows; session.updated_at = Date.now(); saveSessionHistory(sessions);
+      turn.events = rows; session.updated_at = Date.now(); record.updated_at = session.updated_at;
+      saveLocalSessions();
+      // The accepted prompt created/located the real SQLite session.  Reloading
+      // the registry makes the sidebar group it under its fixed workspace and
+      // adopts the server title (which the local cache may only mirror).
+      try {
+        await refreshServerHistory();
+        const fresh = sessions.find((row) => row.id === ownerId);
+        if (fresh) {
+          const next = {
+            title: fresh.title, title_source: fresh.title_source,
+            server: fresh.server, workspace_id: fresh.workspace_id, cwd: fresh.cwd,
+            status: fresh.status, created_at: fresh.created_at, updated_at: fresh.updated_at,
+          };
+          // A chat view of a tab-origin record is the record itself; storing a
+          // `local` self-reference would make the cache circular.
+          if (fresh.local && fresh.local !== session) next.local = fresh.local;
+          if (record.keep_title) {
+            next.title = record.title;
+            next.title_source = record.title_source;
+          }
+          Object.assign(session, next);
+        }
+      } catch (refreshError) {
+        announced(`本轮状态已更新，但无法刷新服务端会话列表：${refreshError.message}`);
+      }
+      if (session.server) {
+        workspaceSelect.disabled = true;
+        if (workspaceNote) workspaceNote.textContent = '此会话的实际目录已由服务端固定，默认工作区只影响新会话。';
+      }
+      $('chat-session').textContent = `会话 · ${session.title}`;
+      renderNavigation();
       // Only a completed round or an approval pause consumes the explicit
       // attachment snapshot and the draft.  A failed terminal frame keeps both,
       // with the attachments back in the ready state, so the user can correct
@@ -730,6 +1152,7 @@ async function initChat(runtimeInfo) {
       renderAttachments();
       turn.events = streamEvents;
       turn.run_id = streamEvents[0]?.run_id ?? turn.run_id ?? null;
+      if (turn.run_id) turn.id = turn.run_id;
       turn.status = 'failed';
       if (streamEvents.length) {
         currentOperations = projectTurnOperations(owner, turn, { turnId: turn.id });
@@ -741,7 +1164,9 @@ async function initChat(runtimeInfo) {
         eventNote('未收到本轮事件；未收到本轮操作。');
       }
       turn.response = cause.message;
-      saveSessionHistory(sessions);
+      session.updated_at = Date.now();
+      record.updated_at = session.updated_at;
+      saveLocalSessions();
       if (ownerId === currentSessionId) renderHistory();
       report(cause.message);
       announced('未收到本轮结果；草稿和附件已保留。');
@@ -758,18 +1183,26 @@ const approvalLabels = {
 const operationStatusLabels = {
   pending: '待处理', pending_approval: '待审批', waiting_approval: '等待审批', running: '运行中',
   completed: '已完成', success: '成功', failed: '失败', approved: '已批准', denied: '已拒绝',
-  expired: '已过期', cancelled: '已取消', created: '已创建', dispatched: '已派发', unknown: '未知',
+  partial: '部分失败', expired: '已过期', cancelled: '已取消', created: '已创建', dispatched: '已派发', unknown: '未知',
 };
-const auditLabels = { approval_decided: '审批决定' };
+const auditLabels = { approval_decided: '审批决定', rollback_performed: '检查点回滚' };
+
+async function loadRecoveryOperations(session) {
+  if (!session?.server) return [];
+  const [points, audits] = await Promise.all([
+    service.listCheckpoints(session.id), service.listAudits({ session_id: session.id, limit: 1000 }),
+  ]);
+  return projectRecoveryOperations(session, points, audits);
+}
 const stamp = (value) => value ? new Date(value).toLocaleString('zh-CN') : '—';
 const detailOf = (value) => {
   try { return typeof value === 'string' ? JSON.parse(value) : (value ?? {}); }
   catch { return {}; }
 };
 
-function initTasks() {
+async function initTasks() {
   heading.textContent = '操作队列';
-  intro.textContent = '来自本标签页的脱敏操作历史；按会话、轮次和调用归并，需审批的操作会转到审批队列。';
+  intro.textContent = '来自服务端 SQLite 的脱敏操作历史（并合并本标签页旧记录）；按会话、轮次和调用归并，需审批的操作会转到审批队列。';
   const params = new URLSearchParams(location.search);
   const requestedOperation = params.get('operation');
   const requestedApproval = params.get('approval');
@@ -784,10 +1217,20 @@ function initTasks() {
   if (focusRequested) {
     search.value = ''; scopeFilter.value = 'all'; statusFilter.value = '';
   }
+  const recoverySessions = sessions.filter((session) => session.server && (!requestedSession || session.id === requestedSession))
+    .slice(0, 25);
+  const [recoveryRows] = await Promise.all([
+    Promise.all(recoverySessions.map((session) => loadRecoveryOperations(session).catch(() => []))),
+    hydrateServerSessionViews(requestedSession ? [requestedSession] : null),
+  ]);
   // Only ordinary operations belong here.  A call with a real approval id is
   // routed to the approval queue by operationLink, so rendering it here too
   // would show the same call in both queues.
-  const allRows = projectHistoryOperations(sessions).filter((row) => operationRoute(row) === 'operation');
+  const recovered = recoveryRows.flat();
+  const ordinary = projectHistoryOperations(sessions).filter((row) => operationRoute(row) === 'operation');
+  const recoveryKeys = new Set(recovered.map((row) => JSON.stringify([row.session_id, row.id])));
+  const allRows = [...recovered, ...ordinary.filter((row) => !recoveryKeys.has(JSON.stringify([row.session_id, row.id])))]
+    .sort((a, b) => (Number(b.created_at) || 0) - (Number(a.created_at) || 0));
   const statuses = [...new Set(allRows.map((row) => row.status).filter(Boolean))];
   statusFilter.replaceChildren(el('option', { value: '' }, '全部状态'),
     ...statuses.map((status) => el('option', { value: status }, operationStatusLabels[status] ?? status)));
@@ -870,7 +1313,11 @@ function initTasks() {
             href: searchHref({ session_id: row.session_id, anchor: turnAnchor(row.session_id, row.turn_id) }, location),
           }, '查看对话'),
           href && el('a', { class: 'button operation-link', href },
-            needsApproval ? '打开审批' : '定位操作')),
+            needsApproval ? '打开审批' : '定位操作'),
+          row.checkpoint_id && el('a', { href: checkpointUrl(row.session_id, row.checkpoint_id, row.recovery && row.id) },
+            row.recovery ? '查看回滚结果' : '预览检查点'),
+          row.recovery && el('a', { href: rollbackAuditUrl(row.session_id, row.id) }, '查看回滚审计')),
+        row.recovery && el('p', { class: 'meta' }, recoveryCounts(row.recovery.counts)),
         eventItems.length > 0 && el('details', {}, el('summary', {}, '展开过程事件'), ...eventItems));
     }) : [el('p', { class: 'empty' }, focusRequested && !target
       ? '没有可定位的操作；可清除链接筛选后查看全部历史。' : '没有符合筛选条件的操作。')]));
@@ -963,7 +1410,7 @@ async function initApprovals() {
       .toLowerCase().includes(term);
   });
 
-  const commitOutcome = (row, outcome) => {
+  const commitOutcome = async (row, outcome) => {
     const history = loadSessionHistory();
     const target = history.find((session) => session.id === row.session_id);
     // A refreshed tab only has the persisted turn.  Prefer the saved run id and
@@ -971,6 +1418,15 @@ async function initApprovals() {
     const turn = turnForRun(target, row.run_id)
       ?? target?.turns?.find((item) => (item.events ?? []).some((event) => event?.run_id === row.run_id));
     if (!turn) {
+      if (sessions.some((session) => session.id === row.session_id && session.server)) {
+        // The server already persisted this decision and its turn; a tab
+        // without the old local record just reloads the durable list.
+        detailCache.delete(row.session_id);
+        await refreshServerHistory();
+        renderNavigation();
+        announced('审批已记录；聊天历史将从服务端重新读取。');
+        return;
+      }
       report('审批已记录，但本标签页找不到对应的原始轮次；操作历史仍保留在操作队列。');
       return;
     }
@@ -984,8 +1440,8 @@ async function initApprovals() {
     else if (outcome.result.success) turn.response = outcome.result.response || '（本轮无文本答复）';
     else turn.response = row.status === 'denied' || outcome.error ? '审批未通过，本轮已结束且工具未执行。' : 'Agent 未能完成本轮。';
     target.updated_at = Date.now();
-    saveSessionHistory(history);
-    sessions = history;
+    localSessions = history;
+    saveLocalSessions();
     renderNavigation();
   };
 
@@ -1041,7 +1497,7 @@ async function initApprovals() {
       return;
     }
     const outcome = await service.resumeRun(row.run_id, row.id);
-    commitOutcome(row, outcome);
+    await commitOutcome(row, outcome);
     if (decision === 'denied') {
       announced('已拒绝；本轮未执行该工具。');
       return;
@@ -1077,7 +1533,7 @@ async function initApprovals() {
           continueButton.disabled = true;
           try {
             const outcome = await service.resumeRun(row.run_id, row.id);
-            commitOutcome(row, outcome);
+            await commitOutcome(row, outcome);
             announced(outcome.error === 'approval_required' ? '本轮产生新的待审批操作。'
               : outcome.result.success ? '本轮已继续完成。' : '本轮未成功完成。');
             await refresh();
@@ -1127,9 +1583,198 @@ async function initApprovals() {
   await refresh();
 }
 
+const recoveryLabels = {
+  ready: '可补偿', conflict: '冲突', unknown: '状态未确认', not_applied: '未写入',
+  skipped: '已跳过', failed: '失败', unavailable: '不可用', reverted: '已补偿',
+};
+const pointKind = (point) => ({ write: '自动检查点', manual: '手动检查点' }[point.kind] ?? '检查点');
+const recoveryCounts = (counts) => Object.entries(counts ?? {}).filter(([, count]) => count > 0)
+  .map(([status, count]) => `${recoveryLabels[status] ?? status} ${count}`).join(' · ') || '无补偿项';
+function compensationItems(items) {
+  return items.length ? el('ol', { class: 'stack compensation-list' }, ...items.map((item) => {
+    const status = item.code === 'rollback_conflict' ? 'conflict' : item.status;
+    return el('li', { class: 'item stack', 'data-compensation-status': status },
+      el('div', { class: 'row-head' }, el('strong', {}, item.file_path ?? '目标未公开'),
+        el('span', { class: `badge ${status === 'reverted' ? 'success' : status}` }, recoveryLabels[status] ?? status)),
+      el('p', { class: 'meta' }, [item.tool_name, { restore: '恢复原内容', remove: '移除新建文件' }[item.action], item.code]
+        .filter(Boolean).join(' · ')));
+  })) : el('p', { class: 'empty' }, '没有需要补偿的写入。');
+}
+
+async function initCheckpoints() {
+  intro.textContent = '回滚只补偿检查点之后的可逆工作区写入，不删除或改写聊天记录。';
+  const session = sessions.find((row) => row.id === currentSessionId);
+  $('checkpoint-empty').hidden = Boolean(session?.server);
+  $('checkpoint-content').hidden = !session?.server;
+  if (!session?.server) {
+    $('checkpoint-empty').textContent = session ? '仅本标签页的旧会话没有服务端检查点。' : '请选择一个服务端会话以查看检查点。';
+    return;
+  }
+  const id = session.id;
+  const form = $('checkpoint-form');
+  const input = $('checkpoint-description');
+  const create = form.querySelector('button');
+  const list = $('checkpoint-list');
+  const previewPanel = $('rollback-preview');
+  const resultPanel = $('rollback-result');
+  const review = $('rollback-review');
+  const params = new URLSearchParams(location.search);
+  let selection = 0;
+  let selectedId = params.get('checkpoint');
+  let preview = null;
+  let busy = false;
+  const points = (await service.listCheckpoints(id)).filter(isRecoveryCheckpoint);
+  const message = (text, type = 'notice') => el('p', { class: type, role: type.includes('error') ? 'alert' : 'status' }, text);
+  $('checkpoint-session').textContent = session.title;
+  $('checkpoint-detail-link').href = detailUrl(id);
+  $('checkpoint-chat-link').href = sessionUrl(id);
+  const controls = () => {
+    review.disabled = busy || !preview?.can_execute;
+    create.disabled = busy;
+    for (const button of list.querySelectorAll('button')) {
+      button.disabled = busy;
+      button.setAttribute('aria-pressed', String(button.dataset.checkpointId === selectedId));
+    }
+  };
+  const renderPoints = () => {
+    $('checkpoint-count').textContent = `${points.length} 个`;
+    list.replaceChildren(...[...points].reverse().sort((a, b) => Number(b.created_at) - Number(a.created_at))
+      .map((point) => el('article', { class: 'item stack' },
+        el('div', { class: 'row-head' }, el('h3', {}, point.description || pointKind(point)),
+          el('span', { class: 'badge' }, pointKind(point))),
+        el('p', { class: 'meta' }, `${stamp(point.created_at)} · 消息序号 ${point.seq}`),
+        point.target && el('p', {}, `写入目标：${point.target}`),
+        el('button', { type: 'button', 'data-checkpoint-id': point.id, 'data-checkpoint-kind': point.kind,
+          'aria-label': `预览回滚：${point.description || pointKind(point)}，消息序号 ${point.seq}`,
+          onclick: () => void selectPoint(point.id, { focus: true }) }, '预览回滚'))));
+    if (!points.length) list.append(message('这个会话还没有检查点。可以手动创建；可逆写入前也会自动创建。', 'empty'));
+    controls();
+  };
+  function renderResult(result) {
+    const title = result.ok ? (result.counts.reverted ? '回滚成功' : '回滚完成：没有文件需要恢复')
+      : result.counts.reverted ? '回滚部分失败：已完成的补偿不会撤销' : '回滚失败';
+    resultPanel.replaceChildren(el('h3', {}, title), el('p', {}, recoveryCounts(result.counts)),
+      compensationItems(result.results ?? []), el('div', { class: 'actions' },
+        el('a', { href: rollbackAuditUrl(id, result.rollback_id) }, '查看本次回滚审计'),
+        el('a', { href: operationLink({ id: result.rollback_id, session_id: id }) }, '定位操作历史')));
+    resultPanel.hidden = false;
+    announced(title);
+  }
+  async function selectPoint(pointId, { focus = false, keepResult = false, writeUrl = true } = {}) {
+    const token = ++selection;
+    selectedId = pointId;
+    preview = null;
+    controls();
+    if (!keepResult) resultPanel.hidden = true;
+    if (writeUrl) history.replaceState(null, '', checkpointUrl(id, pointId));
+    if (focus) $('restore-title').focus();
+    previewPanel.replaceChildren(message('正在读取补偿计划…'));
+    try {
+      const data = await service.previewRollback(id, pointId);
+      if (token !== selection) return;
+      preview = data;
+      const point = data.checkpoint;
+      previewPanel.replaceChildren(el('p', {}, `目标：${point.description || pointKind(point)} · 消息序号 ${point.seq}`),
+        el('p', { class: 'meta' }, `检查点 ID：${point.id}`),
+        el('p', {}, recoveryCounts(data.counts)), compensationItems(data.items),
+        ...(data.can_execute ? [] : [message('没有可执行的补偿项。')]));
+      announced(`回滚预览：${recoveryCounts(data.counts)}`);
+    } catch (error) {
+      if (token === selection) previewPanel.replaceChildren(message(`无法预览回滚：${error.message}`, 'notice error'));
+    } finally {
+      if (token === selection) controls();
+    }
+  }
+  form.onsubmit = async (event) => {
+    event.preventDefault();
+    if (busy) return;
+    busy = true;
+    controls();
+    report();
+    try {
+      const point = await service.createCheckpoint(id, input.value.trim() || null);
+      points.push(point);
+      input.value = '';
+      renderPoints();
+      await selectPoint(point.id, { focus: true });
+    } catch (error) { report(`无法创建检查点：${error.message}`); }
+    finally { busy = false; controls(); }
+  };
+  const dialog = $('dialog');
+  const close = $('dialog-close');
+  const dialogError = $('dialog-error');
+  close.onclick = () => dialog.close();
+  dialog.oncancel = (event) => { if (busy) event.preventDefault(); };
+  dialog.onclose = () => {
+    if (!review.disabled) review.focus();
+    else if (!busy && !preview && selectedId) void selectPoint(selectedId, { focus: true });
+  };
+  review.onclick = () => {
+    if (!preview?.can_execute || busy) return;
+    const plan = preview;
+    const point = plan.checkpoint;
+    $('dialog-title').textContent = '确认回滚';
+    $('dialog-description').textContent = '将重新检查工作区并按逆序补偿可逆写入。聊天记录保留，冲突项不会覆盖。';
+    $('dialog-body').replaceChildren(el('p', {}, `${point.description || pointKind(point)} · 消息序号 ${point.seq}`),
+      el('p', {}, recoveryCounts(plan.counts)), compensationItems(plan.items));
+    dialogError.hidden = true;
+    const cancel = el('button', { type: 'button', onclick: () => dialog.close() }, '取消');
+    const confirm = el('button', { type: 'button', class: 'primary', onclick: async () => {
+      if (busy || preview !== plan) return;
+      busy = true;
+      close.disabled = cancel.disabled = confirm.disabled = true;
+      controls();
+      try {
+        const result = await service.executeRollback(id, point.id, plan.plan_id);
+        dialog.close();
+        history.replaceState(null, '', checkpointUrl(id, point.id, result.rollback_id));
+        renderResult(result);
+        resultPanel.focus();
+        await selectPoint(point.id, { keepResult: true, writeUrl: false });
+      } catch (error) {
+        if (error.status === 409 && error.code === 'rollback_plan_changed') {
+          dialog.close();
+          await selectPoint(point.id, { focus: true });
+          previewPanel.prepend(message('回滚范围或状态已变更，未执行回滚。请查看最新预览；如要执行，请再次确认。', 'notice error'));
+        } else {
+          dialogError.textContent = `未能确认回滚结果：${error.message} 请关闭弹窗后重新预览，或检查操作历史和审计。`;
+          dialogError.hidden = false;
+          preview = null;
+        }
+      } finally {
+        busy = close.disabled = cancel.disabled = false;
+        if (dialog.open) cancel.focus();
+        controls();
+      }
+    } }, '确认执行回滚');
+    $('dialog-actions').replaceChildren(cancel, confirm);
+    dialog.showModal();
+    cancel.focus();
+  };
+  renderPoints();
+  if (selectedId && points.some((point) => point.id === selectedId)) {
+    await selectPoint(selectedId, { writeUrl: false });
+    if (params.has('rollback')) {
+      try {
+        const audits = await service.listAudits({ session_id: id, limit: 1000 });
+        const result = projectRecoveryOperations(session, [], audits)
+          .find((row) => row.id === params.get('rollback') && row.checkpoint_id === selectedId)?.recovery;
+        if (!result) throw new Error('找不到该次回滚的审计记录。');
+        renderResult(result);
+        setTimeout(() => resultPanel.focus(), 0);
+      } catch (error) { report(`无法加载回滚结果：${error.message}`); }
+    }
+  } else if (selectedId) {
+    previewPanel.replaceChildren(message('所选会话中找不到链接指向的检查点。', 'notice error'));
+  }
+}
+
 async function initAudit() {
   heading.textContent = '审计日志';
-  intro.textContent = '来自当前 Web 进程的真实审批审计；最新记录在前。';
+  intro.textContent = '来自服务端的审批与回滚审计；最新记录在前。';
+  const params = new URLSearchParams(location.search);
+  const rollback = params.get('rollback');
+  const sessionId = params.get('session');
   const search = $('audit-search');
   const scopeFilter = $('audit-scope');
   const actionFilter = $('audit-action');
@@ -1140,13 +1785,20 @@ async function initAudit() {
       if (scopeFilter.value === 'current' && row.session_id !== currentSessionId) return false;
       if (actionFilter.value && row.action !== actionFilter.value) return false;
       const detail = detailOf(row.detail);
-      return !term || `${row.actor} ${row.action} ${row.session_id ?? ''} ${detail.tool_name ?? ''} ${detail.decision ?? ''}`
-        .toLowerCase().includes(term);
+      return !term || [row.actor, row.action, row.session_id, detail.tool_name, detail.decision,
+        detail.rollback_id, detail.checkpoint_id].join(' ').toLowerCase().includes(term);
     }).slice().reverse().map((row) => {
       const detail = detailOf(row.detail);
+      const recovery = row.action === 'rollback_performed' && detail.rollback_id;
+      const status = recovery ? (detail.ok ? 'completed' : detail.counts?.reverted ? 'partial' : 'failed') : detail.decision;
       return [stamp(row.created_at), row.actor, auditLabels[row.action] ?? row.action,
-        el('span', {}, row.session_id ?? '无关联会话', el('div', { class: 'meta' }, detail.approval_id ?? '')),
-        el('span', { class: `badge ${detail.decision ?? ''}` }, approvalLabels[detail.decision] ?? detail.decision ?? '—')];
+        el('span', {}, row.session_id ?? '无关联会话', el('div', { class: 'meta' }, detail.approval_id ?? ''),
+          recovery && el('div', { class: 'stack' },
+            el('p', { class: 'meta' }, `回滚 ID：${detail.rollback_id}`),
+            el('a', { href: checkpointUrl(row.session_id, detail.checkpoint_id, detail.rollback_id) }, '查看回滚结果'))),
+        el('span', {}, el('span', { class: `badge ${status ?? ''}` },
+          recovery ? operationStatusLabels[status] : approvalLabels[status] ?? status ?? '—'),
+          recovery && el('p', { class: 'meta' }, recoveryCounts(detail.counts)))];
     });
     table('audit-list', rows, '没有符合筛选条件的审计记录。');
     announced(`共 ${rows.length} 条审计记录。`);
@@ -1154,13 +1806,20 @@ async function initAudit() {
   search.oninput = render;
   scopeFilter.onchange = render;
   actionFilter.onchange = render;
-  audits = await service.listAudits({ limit: 500 });
   actionFilter.replaceChildren(el('option', { value: '' }, '全部动作'),
-    el('option', { value: 'approval_decided' }, '审批决定'));
+    ...Object.entries(auditLabels).map(([value, label]) => el('option', { value }, label)));
+  audits = await service.listAudits(rollback && sessionId ? { session_id: sessionId, limit: 1000 } : { limit: 500 });
+  if (rollback) {
+    // Resolve an exact id before setting the searchable deep-link filter.
+    const exact = audits.find((row) => row.action === 'rollback_performed' && detailOf(row.detail).rollback_id === rollback);
+    actionFilter.value = 'rollback_performed';
+    search.value = rollback;
+    if (!exact) report('未找到链接指向的回滚审计记录。');
+  }
   render();
 }
 
-function initSettings(runtimeInfo) {
+async function initSettings(runtimeInfo) {
   const provider = runtimeInfo?.provider_mode ?? null;
   const capabilities = runtimeInfo?.capabilities ?? {};
   const authorization = capabilities.authorization ?? {};
@@ -1192,13 +1851,22 @@ function initSettings(runtimeInfo) {
     ['事件返回', '增量事件与最终结果'], ['会话恢复', '不支持'],
   ]).childNodes);
   const current = () => sessions.find((row) => row.id === currentSessionId) ?? null;
-  const renderCurrent = () => {
+  const renderCurrent = async () => {
     const session = current();
+    let detail = null;
+    if (session?.server) {
+      try { detail = await loadSessionDetail(session); } catch { detail = null; }
+    }
+    const workspace = session ? sessionWorkspace(session, detail) : null;
+    const turns = detail ? (detail.turns?.length ?? 0) : (session?.turns?.length ?? 0);
     $('current-session-summary')?.replaceChildren(...(session ? [
       ...[['会话 ID', session.id], ['会话名称', session.title],
-        ['名称来源', session.title_source === 'manual' ? '手动重命名'
-          : session.title_source === 'auto' ? '首条消息自动概括' : '默认名称'],
-        ['消息轮次', session.turns.length]]
+        ['名称来源', titleSourceLabel(session, detail)],
+        ['消息轮次', turns],
+        ['状态', session.server ? (detail?.session?.status ?? session.status) : '浏览器本地历史'],
+        ['工作区', workspace ? `${workspace.name}${workspace.default ? '（默认）' : ''}`
+          : (session.server ? '未登记工作区' : '—')],
+        ['实际目录', detail?.session?.cwd ?? session.cwd ?? '—']]
         .flatMap(([key, value]) => [el('dt', {}, key), el('dd', {}, value)]),
     ] : [el('p', { class: 'empty' }, '尚未创建会话；发送首条非空消息后才会创建。')]));
     const form = $('current-session-form');
@@ -1207,20 +1875,38 @@ function initSettings(runtimeInfo) {
     form.elements.name.disabled = !session;
     form.querySelector('button').disabled = !session;
   };
-  $('current-session-form')?.addEventListener('submit', (event) => {
+  $('current-session-form')?.addEventListener('submit', async (event) => {
     event.preventDefault();
     const session = current();
     if (!session) return;
+    const status = $('current-session-status');
+    const name = event.currentTarget.elements.name.value;
     try {
-      renameBrowserSession(session, event.currentTarget.elements.name.value);
-      saveSessionHistory(sessions);
-      renderNavigation();
-      renderCurrent();
-      $('current-session-status').textContent = '已保存会话名称。';
-    } catch (error) { $('current-session-status').textContent = error.message; }
+      if (session.server) {
+        await service.renameSession(session.id, name);
+        const record = localSessions.find((row) => row.id === session.id);
+        if (record) {
+          renameBrowserSession(record, name);
+          record.keep_title = false;
+        }
+        saveLocalSessions();
+        detailCache.delete(session.id);
+        await refreshServerHistory();
+        renderNavigation();
+      } else {
+        const record = session.local ?? localSessions.find((row) => row.id === session.id);
+        if (!record) throw new Error('找不到该标签页的历史会话。');
+        renameBrowserSession(record, name);
+        record.keep_title = false;
+        saveLocalSessions();
+        renderNavigation();
+      }
+      await renderCurrent();
+      if (status) status.textContent = '已保存会话名称。';
+    } catch (error) { if (status) status.textContent = error.message; }
   });
-  renderCurrent();
-  initWorkspacePreferences();
+  await initWorkspaceManager();
+  await renderCurrent();
   const editor = mountProviderSettings({ get: service.getProviderSettings,
     save: service.saveProviderSettings, report });
   void editor.load().catch((error) => report(`无法加载 Provider 设置：${error.message}`));
@@ -1322,32 +2008,44 @@ const defaultToolSelection = () => ['read_file', 'list_files'];
 function initTools(tools) {
   $('tools-title').textContent = '已注册的 Web 工具';
   page.querySelector('.meta').textContent = '来自实际工具注册表；只能通过聊天由 Agent 调用 Web 允许的工具。';
-  page.querySelector('.panel-foot').textContent = '默认只读；write_file 只有显式启用、并在 Web 审批队列批准后才会执行，拒绝则不执行。子代理只拿到父轮本次已启用且可委派的后台工具，写入仍需审批，且不能继续委派。';
+  page.querySelector('.panel-foot').textContent = '默认只读；写入、进程、网络与敏感扩展只有显式启用并在服务端本机配置允许、且经 Web 审批队列批准后才会执行，拒绝则不执行。子代理只拿到父轮本次已启用且可委派的后台工具，写入仍需审批，且不能继续委派或获得进程/网络能力。';
   const columns = page.querySelector('thead tr');
   columns.deleteCell(2);
   const input = $('tool-search');
   const sortedTools = sortToolsByName(tools);
+  const selectableNames = new Set(tools
+    .filter((tool) => tool.selectable)
+    .map(({ schema }) => schema?.function?.name)
+    .filter(Boolean));
   const render = () => {
     const term = input.value.trim().toLowerCase();
     const rows = sortedTools.filter(({ schema: { function: { name, description } } }) =>
       `${name} ${description ?? ''}`.toLowerCase().includes(term))
-       .map(({ schema: { function: { name, description, parameters } }, selectable, delegatable }) => {
-         const checked = selectedTools().includes(name);
-         const label = (on) => APPROVAL_TOOL.has(name)
-           ? (on ? '已启用 · 写入（需审批 · 可委派）' : '未启用 · 写入（需审批）')
-           : DELEGATION_TOOL.has(name) ? (on ? '已启用 · 委派（仅父轮）' : '未启用 · 委派（仅父轮）')
-             : delegatable ? (on ? '已启用 · 可委派' : '未启用 · 可委派')
-               : (on ? '已启用 · 只读' : '未启用');
+       .map(({ schema: { function: { name, description, parameters } }, selectable, delegatable,
+                approval_required: approvalRequired, server_enabled: serverEnabled, kind }) => {
+         const canSelect = Boolean(selectable) && serverEnabled !== false;
+         const checked = canSelect && selectedTools().includes(name);
+         const needsApproval = approvalRequired ?? APPROVAL_TOOL.has(name);
+         const label = (on) => DELEGATION_TOOL.has(name) || kind === 'delegation'
+           ? (on ? '已启用 · 委派（仅父轮）' : '未启用 · 委派（仅父轮）')
+           : kind === 'process' || name === 'execute_command' || name === 'run_python'
+             ? (on ? '已启用 · 进程（需审批 · 不可委派）' : '未启用 · 进程（需审批）')
+             : kind === 'network' || name === 'http_get'
+               ? (on ? '已启用 · 网络（需审批 · 不可委派）' : '未启用 · 网络（需审批）')
+               : needsApproval
+                 ? (on ? '已启用 · 需审批' : '未启用 · 需审批')
+                 : delegatable ? (on ? '已启用 · 可委派' : '未启用 · 可委派')
+                   : (on ? '已启用 · 只读' : '未启用');
          const toggle = el('label', { class: 'tool-toggle' },
-           el('input', { type: 'checkbox', checked, disabled: !selectable, 'aria-label': `${name} 工具开关` }));
+           el('input', { type: 'checkbox', checked, disabled: !canSelect,
+             'aria-label': `${name} 工具开关` }));
           const status = el('span', { class: 'badge' },
-            selectable ? label(checked) : '受限 · 不可用');
+            canSelect ? label(checked) : '受限 · 不可用');
           toggle.querySelector('input').onchange = (event) => {
            const current = new Set(selectedTools());
            if (event.target.checked) current.add(name); else current.delete(name);
            if (!current.size) defaultToolSelection().forEach((item) => current.add(item));
-           writeToolPrefs([...current].filter((item) => tools.some(({ schema }) => schema.function.name === item &&
-             schema.function.name && SELECTABLE.has(item))));
+           writeToolPrefs([...current].filter((item) => selectableNames.has(item)));
             status.textContent = label(event.target.checked);
          };
          return [name, description ?? '—',
@@ -1367,22 +2065,26 @@ async function start() {
   $('loading').hidden = false;
   page.setAttribute('aria-busy', 'true');
   try {
-    sessions = loadSessionHistory();
+    localSessions = loadSessionHistory();
+    // The server registry is the source for new sessions; the tab cache is
+    // merged only for display and never uploaded.
+    await refreshServerHistory();
     const requested = new URLSearchParams(location.search).get('session');
+    if (requested && requested !== NO_SESSION) {
+      // Resolve a server session that the first 50-row page no longer lists.
+      await ensureSessionRow(requested);
+    }
     // Queues are history views, not chat entry points.  A link may point at a
     // session that this tab no longer has (an old tab, cleared storage, or a
     // server-side approval), so a stale id must not fail the whole page.
-    const requestedRow = requested ? findBrowserSession(sessions, requested) : null;
-    if (route === 'tasks' || route === 'approvals') currentSessionId = requestedRow?.id;
+    if (route === 'tasks' || route === 'approvals') currentSessionId = requested ?? undefined;
     else {
-      currentSessionId = location.hash === '#new-session' || (route === 'settings' && requested === NO_SESSION)
+      currentSessionId = location.hash === '#new-session' || (['settings', 'checkpoints'].includes(route) && requested === NO_SESSION)
         ? undefined
         : (route === 'sessions' ? requestedSession() : currentSession())?.id;
     }
-    if (route === 'context' || route === 'checkpoints') {
-      // Both pages only described capabilities the Web service does not expose.
-      // Their navigation entries are gone, so an old bookmark lands on the kept
-      // session detail instead of a permanently disabled card.
+    if (route === 'context') {
+      // Context is not exposed in Web; preserve old bookmarks as detail links.
       const target = new URL('sessions.html', location.href);
       target.searchParams.set('mode', 'web');
       if (currentSessionId) target.searchParams.set('session', currentSessionId);
@@ -1398,13 +2100,14 @@ async function start() {
     const provider = runtimeInfo?.provider_mode ?? null;
     if (provider) mode.textContent = provider === 'offline' ? 'Web 模式 · 离线' : 'Web 模式 · 已配置 Provider';
     if (route === 'chat') await initChat(runtimeInfo);
-    else if (route === 'sessions') initSessionPage();
-    else if (route === 'tasks') initTasks();
+    else if (route === 'sessions') await initSessionPage();
+    else if (route === 'checkpoints') await initCheckpoints();
+    else if (route === 'tasks') await initTasks();
     else if (route === 'approvals') await initApprovals();
     else if (route === 'audit') await initAudit();
     else if (route === 'subagents') await initSubagents();
     else if (route === 'tools') initTools(await service.listTools());
-    else if (route === 'settings') initSettings(runtimeInfo);
+    else if (route === 'settings') await initSettings(runtimeInfo);
     page.hidden = false;
   } catch (cause) {
     report(`无法加载 Web 页面：${cause.message}`);

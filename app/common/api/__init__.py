@@ -18,14 +18,20 @@
 """
 
 from app.common.api.agent_loop import AgentLoop, TurnOutcome
-from app.common.api.agents_md_loader import AgentsDocument, AgentsMdLoader
+from app.common.api.agents_md_loader import AgentsDocument, AgentsMdLoader, SkillDocument
 from app.common.api.approval_service import ApprovalService
 from app.common.api.audit_service import AuditService
-from app.common.api.context_manager import ContextManager, PreparedContext
+from app.common.api.context_manager import (
+    ContextBudgetExceeded,
+    ContextManager,
+    HistoryInfo,
+    PreparedContext,
+)
 from app.common.api.llm_provider import CompletionRequest, LLMProvider, ModelResponse, ModelToolCall
 from app.common.api.rollback_service import (
     CheckpointStore,
     CheckpointView,
+    CompensationView,
     RollbackResult,
     RollbackService,
 )
@@ -63,13 +69,16 @@ __all__ = [
     "TurnOutcome",
     "AgentsDocument",
     "AgentsMdLoader",
+    "SkillDocument",
     "ApprovalDecision",
     "ApprovalStatus",
     "ApprovalService",
     "ApprovalView",
     "AuditView",
     "AuditService",
+    "ContextBudgetExceeded",
     "ContextManager",
+    "HistoryInfo",
     "PreparedContext",
     "CompletionRequest",
     "LLMProvider",
@@ -77,6 +86,7 @@ __all__ = [
     "ModelToolCall",
     "CheckpointStore",
     "CheckpointView",
+    "CompensationView",
     "RollbackResult",
     "RollbackService",
     "OPEN_TOOL_STATUSES",

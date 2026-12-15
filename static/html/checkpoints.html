@@ -14,7 +14,7 @@
   <div id="sidebar-slot"></div>
   <main id="main" tabindex="-1">
     <header class="masthead">
-      <div><h1 id="page-title" tabindex="-1">检查点与回滚</h1><p>只补偿检查点之后可逆的模拟写入，不删除消息历史。</p></div>
+      <div><h1 id="page-title" tabindex="-1">检查点与回滚</h1><p>只补偿检查点之后的可逆工作区写入，不删除或改写聊天记录。</p></div>
       <div class="header-tools"><label class="workspace" for="session-select"><span class="sr-only">当前会话</span><select id="session-select" disabled><option>加载中…</option></select></label><span class="badge mode">Web 模式</span><span class="avatar" aria-hidden="true">U</span></div>
     </header>
     <div class="content">
@@ -24,37 +24,23 @@
       <p id="loading" class="empty">正在加载 Web 页面…</p>
       <button type="button" id="retry" hidden>重试</button>
       <div id="page" data-page="checkpoints" aria-busy="true" hidden>
-        <div class="grid checkpoint-grid">
+        <p id="checkpoint-empty" class="empty" hidden></p>
+        <div id="checkpoint-content" class="grid checkpoint-grid" hidden>
           <section class="card panel" aria-labelledby="checkpoints-title">
-            <div class="section-head"><div><h2 id="checkpoints-title">会话检查点</h2><p class="meta">按创建时间倒序</p></div><span id="checkpoint-count" class="badge"></span></div>
-            <label class="field scope-field">会话范围<select id="checkpoint-scope"><option value="all">全部会话</option><option value="current">当前会话</option></select></label>
-            <p class="meta">创建于当前会话：<span id="checkpoint-session"></span></p>
+            <div class="section-head"><div><h2 id="checkpoints-title">会话检查点</h2><p class="meta" id="checkpoint-session"></p></div><span id="checkpoint-count" class="badge"></span></div>
+            <div class="actions"><a id="checkpoint-detail-link" href="sessions.html">会话详情</a><a id="checkpoint-chat-link" href="index.html">聊天历史</a></div>
             <form id="checkpoint-form" class="filters">
-              <label class="field grow" for="checkpoint-description">检查点说明<input id="checkpoint-description" maxlength="100" placeholder="例如：变更前（可选）"></label>
-              <button type="submit" class="primary" data-focus="new-checkpoint">创建检查点</button>
+              <label class="field grow" for="checkpoint-description">检查点说明<input id="checkpoint-description" maxlength="200" placeholder="例如：变更前（可选）"></label>
+              <button type="submit" class="primary">创建检查点</button>
             </form>
             <div id="checkpoint-list" class="stack"></div>
           </section>
-          <div class="stack side-panels">
-          <section class="card panel" aria-labelledby="restore-title">
-            <h2 id="restore-title">恢复所选检查点</h2>
-            <p class="meta">审阅目标后确认模拟回滚。</p>
-            <div class="stack">
-              <label class="field" for="rollback-target">目标检查点<select id="rollback-target"></select></label>
-              <button type="button" class="primary" id="rollback-review" data-focus="rollback-review">审阅并恢复检查点</button>
-              <p id="rollback-blocked" class="notice" hidden>目标会话的轮次未结束，暂不能回滚。</p>
-              <div id="rollback-result"></div>
-            </div>
+          <section class="card panel stack" aria-labelledby="restore-title">
+            <h2 id="restore-title" tabindex="-1">回滚预览</h2>
+            <div id="rollback-preview" class="stack"><p class="empty">选择一个检查点以预览回滚范围。</p></div>
+            <button type="button" class="primary" id="rollback-review" disabled>审阅并回滚</button>
+            <div id="rollback-result" class="stack" tabindex="-1" hidden></div>
           </section>
-          <section class="card panel warning-panel" aria-labelledby="workspace-title">
-            <h2 id="workspace-title">当前会话的模拟便笺与调用</h2>
-            <div class="stack">
-              <p class="notice">当前 Web 服务未提供便笺写入或回滚接口。</p>
-              <pre id="note"></pre>
-              <h3>工具调用历史</h3><div id="tool-call-list" class="stack"></div>
-            </div>
-          </section>
-          </div>
         </div>
       </div>
       <noscript><p class="notice error">此 Web 页面需要启用 JavaScript。</p></noscript>
