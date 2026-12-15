@@ -365,12 +365,39 @@ function renderSessionDetail(session, detail = null) {
   const cwd = detail?.session?.cwd ?? session.cwd;
   const turns = detail ? (detail.turns?.length ?? 0) : (session.turns?.length ?? 0);
   const status = session.server ? (detail?.session?.status ?? session.status) : '浏览器本地历史';
+  const recovery = !session.server ? '仅服务端会话可恢复'
+    : !detail ? '恢复状态未加载'
+      : detail.resumable ? '可继续未完成轮次'
+        : detail.active ? '轮次运行中' : '没有可恢复的轮次';
+  const approvals = detail?.resumable ? detail.approvals ?? [] : [];
+  const approval = approvals.find((row) => row.resume_required && row.status === 'pending')
+    ?? approvals.findLast((row) => row.resume_required && row.status === 'approved');
+  const recoveryLink = approval && operationLink({ id: approval.call_id ?? approval.id,
+    session_id: session.id, approvals: [approval], turn_id: approval.run_id });
+  const context = detail?.project_context;
+  const contextEmpty = detail ? '无记录' : '未加载';
+  const skills = context?.selected_skills;
+  const contextRows = [
+    ['AGENTS.md 版本', context?.agents_md_version || contextEmpty],
+    ['稳定前缀哈希', context?.prefix_hash || contextEmpty],
+    ['技能所属轮次', context?.turn_id || contextEmpty],
+    ['本轮技能', skills == null ? contextEmpty : (skills.join('、') || '未选择技能')],
+  ];
+  const usage = detail?.usage;
+  const usageRows = !usage ? [['模型用量', '未加载']]
+    : [
+      ['模型调用', `${usage.call_count} 次（${usage.unknown_calls} 次未报告用量）`],
+      ['已报告 Tokens', usage.known_calls > 0 ? usage.total_tokens : '—'],
+    ];
   $('session-summary')?.replaceChildren(...[
     ['会话 ID', session.id], ['会话名称', session.title],
     ['名称来源', titleSourceLabel(session, detail)], ['消息轮次', turns], ['状态', status],
     ['工作区', workspace ? `${workspace.name}${workspace.default ? '（默认）' : ''}`
       : (session.server ? '未登记工作区' : '—')],
     ['实际目录', cwd ?? '—'],
+    ['恢复状态', recoveryLink ? el('span', {}, recovery, ' · ',
+      el('a', { href: recoveryLink }, '查看审批并继续')) : recovery],
+    ...(session.server ? [...contextRows, ...usageRows] : []),
     ['最近更新', new Date(session.updated_at || Date.now()).toLocaleString()],
   ].flatMap(([key, value]) => [el('dt', {}, key), el('dd', {}, value)]));
   const form = $('session-rename-form');

@@ -540,19 +540,13 @@ def _resume_provider(runtime, tools, profile, selected_tools, has_assistant):
 
 def _project_document(runtime, session_id, directory):
     loader = DefaultAgentsMdLoader()
-    cache = None
     try:
-        cache = ProjectContextCache(runtime.state.path)
-    except Exception:  # noqa: BLE001 - locked prefix is still usable if load works
-        cache = None
-    try:
-        if cache is not None:
-            document, _ = cache.load_or_lock(session_id, directory, loader)
-        else:
-            document = loader.load(Path(directory))
-    except Exception:
-        document = loader.load(Path(directory))
-    return document, cache
+        document = ProjectContextCache(runtime.state.path).get(session_id, directory)
+    except Exception:  # noqa: BLE001 - legacy/unavailable snapshot
+        document = None
+    # A legacy turn can still resume, but a fallback is not evidence of what
+    # it originally used. Do not replace the session's snapshot on recovery.
+    return document if document is not None else loader.load(Path(directory))
 
 
 def _turn_prompt(runtime, session_id, run_id):
@@ -593,6 +587,7 @@ def restore_durable_run(runtime, run_id, *, on_event=None):
         RunNotFound,
         WEB_PROMPT,
         WebRun,
+        _merge_private,
     )
 
     turn = runtime.state.find_turn(run_id)
@@ -673,22 +668,13 @@ def restore_durable_run(runtime, run_id, *, on_event=None):
         has_assistant=bool(getattr(open_state, "iteration", 0)),
     )
     try:
-        session_values = runtime._remember_private_values(session_id, private_values)
+        session_values = _merge_private(runtime._private_values_for(session_id), private_values)
         tools.private_values = session_values
-        project_document, cache = _project_document(runtime, session_id, directory)
+        project_document = _project_document(runtime, session_id, directory)
         prefix = build_project_prefix(WEB_PROMPT, project_document)
+        # This digest describes the reconstructed engine only. Never write it
+        # back over the original turn's context or the session/cache summary.
         prefix_hash = prefix_digest(prefix, tools.schemas)
-        if cache is not None:
-            try:
-                cache.record_prefix(session_id, prefix_hash)
-            except Exception:  # noqa: BLE001 - locked snapshot still runs
-                pass
-        try:
-            runtime.state.update_session(
-                session_id, agents_md_version=project_document.version,
-                prefix_hash=prefix_hash)
-        except (StateError, ConflictError, NotFoundError):
-            pass
         if prompt is None:
             prompt = _turn_prompt(runtime, session_id, run_id)
         if meta is None:
@@ -825,6 +811,7 @@ def restore_durable_run(runtime, run_id, *, on_event=None):
                 if active is not None and active.status in {"running", "waiting_approval"}:
                     runtime._discard_client(client)
                     raise RunConflict("session already has an active turn")
+            runtime._remember_private_values(session_id, session_values, run_id=run_id)
             runtime._runs[run_id] = run
             runtime._active[session_id] = run_id
         return run
