@@ -1,15 +1,20 @@
-"""子代理：受限并发/深度/迭代的执行器 + 独立上下文 + 结果回流。
+"""子代理：与主会话一致权限的执行器 + 独立上下文 + 结果回流。
 
-边界：子代理不落主会话的消息表，只落进程内 ``subagent_runs`` 记录；工具来自父轮本轮
-的授权，禁止递归委派；敏感工具复用父轮审批，不能自我批准；
-同一规范化工作区路径的读写由 ``WorkspaceClaims`` 串行化。Web 进程重启后这些记录清空，
-不做跨进程恢复。
+边界：子代理不落主会话的 transcript，只落 ``subagent_runs``；权限与主会话一致——
+继承父会话/父轮当前启用的工具（含写工具）；需要审批的调用走父轮审批链路，禁止自我
+批准；目标路径必须在工作区内；不能递归委派（工具视图不含 ``delegate_task``，并受
+``max_depth`` 限制）。
+
+本包同时导出两种调度实现：
+- ``DefaultSubagentScheduler``：异步端口实现（PR3 / main，供容器装配）；
+- ``ProcessSubagentScheduler`` + ``ScopedTools``：Web 后台线程实现（供 Web 运行时）。
 """
 
 from app.core.subagent.default_subagent_scheduler import (
     SUBAGENT_FINISHED,
     SUBAGENT_STARTED,
     SUBAGENT_WAITING_APPROVAL,
+    DefaultSubagentScheduler,
     ProcessSubagentScheduler,
     ScopedTools,
 )
@@ -32,6 +37,7 @@ from app.core.subagent.workspace_claims import WorkspaceClaims
 __all__ = [
     "DEFAULT_ALLOWED_TOOLS",
     "DELEGATE_TOOL",
+    "DefaultSubagentScheduler",
     "MAX_OBSERVATION_CHARS",
     "ProcessSubagentRun",
     "ProcessSubagentRunStore",

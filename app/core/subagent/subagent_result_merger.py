@@ -1,7 +1,7 @@
 """子代理结果 → 父会话可用的观察文本。
 
-父 loop 只会看到一段 system/tool 观察结果，所以这里要把「状态 / 摘要 / 用量 / 步数」压成
-一段**有界、可 JSON 解析**的文本：太长会吃掉父会话预算，太散会让模型读不懂。
+父 loop 只会看到一段 system/tool 观察结果，所以这里要把「状态 / 摘要 / 用量 / 步数」
+压成一段**有界、可 JSON 解析**的文本：太长会吃掉父会话预算，太散会让模型读不懂。
 
 「有界」是**序列化之后的长度**：JSON 转义会让 ``"``/``\\``/控制字符膨胀，所以不能先
 截 summary 再序列化，必须按最终文本长度迭代收缩（见 ``merge_subagent_result``）。
@@ -63,7 +63,6 @@ def merge_subagent_result(result: SubagentResult, *, max_chars: int = MAX_OBSERV
 
 def result_json(result: SubagentResult) -> str:
     """落 ``subagent_runs.result_json`` 的完整结果（含 detail，形状统一）。"""
-
     return json.dumps(
         {
             "status": result.status,

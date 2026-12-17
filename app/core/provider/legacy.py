@@ -1,6 +1,12 @@
-# 来源：D:/Programs/Python/OOAD/Assignment1/agent.py:normalize_base_url/create_client 及响应解析（227–299 行）。
-# 功能：保留 OpenAI-compatible 调用、超时、usage 和 reasoning_content，增加独立适配器与假 Provider。
-# 后续：异步/流式响应、输出预算和其他供应商；代理沿用进程环境，不硬编码课程地址。
+"""Legacy OpenAI-compatible / scripted providers kept by the Web runtime.
+
+The canonical async adapters live in :mod:`app.core.provider` (PR2 / main).
+The Web runtime is synchronous and builds scripted/offline providers and a
+``SyncProviderAdapter`` bridge; these compatibility pieces are kept here so
+``from app.core.provider import FakeProvider, ...`` keeps working without the
+old ``provider.py`` module (whose name is now owned by this package).
+"""
+
 import asyncio
 import inspect
 import os
@@ -36,7 +42,7 @@ def create_client(env_file=None, *, append_default=True):
     from dotenv import load_dotenv
     from openai import OpenAI
 
-    load_dotenv(env_file or Path(__file__).resolve().parents[2] / ".env", override=False)
+    load_dotenv(env_file or Path(__file__).resolve().parents[3] / ".env", override=False)
     api_key, base_url = os.getenv("OPENAI_API_KEY"), os.getenv("BASE_URL")
     if not api_key or api_key == "replace-with-your-own-key" or not base_url:
         raise ValueError("Configure OPENAI_API_KEY and BASE_URL in the process environment or Project/.env")

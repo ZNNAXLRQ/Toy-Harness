@@ -1,13 +1,14 @@
-"""子代理端口：独立上下文、受限工具集、结果汇总回父会话。
+"""子代理端口：独立上下文、与主会话一致的工具权限、结果汇总回父会话。
 
 三条边界，避免子代理变成「第二个不受控的主循环」：
 
-1. **工具白名单**：子代理只能拿到 ``allowed_tools``（父轮本次已启用且服务端开放的后台
-   工具）；写操作仍走同一个 ``ApprovalService``（禁止子代理自我批准），并且目标路径
-   必须能规范化到工作区内。
+1. **权限与主会话完全一致且同步**：子代理继承父会话/父轮当前启用的工具与权限策略，
+   主会话能调用的工具（含写工具）子代理也能调用；需要审批的调用与主会话走同一条
+   审批链路（由父轮审批队列决定，禁止子代理自我批准），目标路径仍必须能规范化到
+   工作区内。子代理不能递归委派（工具视图不含 ``delegate_task``，并受 ``max_depth``
+   限制——这是结构性限制，不是权限收窄）。
 2. **深度限制**：``max_depth`` 防止子代理再生成子代理形成递归炸弹。
-3. **独立运行**：并发上限、迭代上限、取消与超时保证任务可结束；用量如实统计，
-   不设固定 token 中止条件。
+3. **独立运行**：并发上限、迭代上限、取消与超时保证任务可结束；用量如实统计。
 
 ## 运行记录与恢复
 
@@ -116,10 +117,11 @@ class SubagentScheduler(Protocol):
     async def spawn(self, task: SubagentTask) -> SubagentResult:
         """执行一个子任务并等它结束；超并发/深度限制抛 ``SubagentError``。
 
-        实现需要：``LLMProvider``、受父轮授权约束的工具视图、``ApprovalService``
-        （仍需人工批准敏感操作）以及 ``SubagentRunStore``（先落运行记录再执行，
-        结束后更新状态；崩溃时把它留在 unknowns 里由人工处理）。Web 的进程内实现
-        采用后台线程：``start`` 立即返回，``spawn`` 仅作为同步兼容入口。
+        实现需要：``LLMProvider``、与父轮同步的工具视图（继承主会话权限）、同一条
+        ``ApprovalService`` 审批链路（需要审批的调用必须经父轮审批，禁止自我批准）
+        以及 ``SubagentRunStore``（先落运行记录再执行，结束后更新状态）。崩溃遗留的
+        ``running`` 由 ``recover_unknown`` 处理。Web 的进程内实现采用后台线程：
+        ``start`` 立即返回，``spawn`` 仅作为同步兼容入口。
         """
         ...
 
@@ -130,9 +132,17 @@ class SubagentScheduler(Protocol):
     async def cancel(self, run_id: str) -> None:
         """请求取消一个运行。
 
-        语义：``cancel`` 只置取消标志并把 run 记为 ``cancelled``（若尚未终态）；
-        正在等待的 ``spawn`` 以 ``SubagentResult(status="cancelled")`` **正常返回**
-        （不抛 ``asyncio.CancelledError``），便于父循环把结果写回父会话。
-        已终态的 run 调 ``cancel`` 是空操作。
+        语义：正在执行（本进程持有）的 run 会被取消，``spawn`` 以
+        ``SubagentResult(status="cancelled")`` **正常返回**（不抛 ``CancelledError``）；
+        未终态的遗留 ``running`` 行（非本进程持有）标记为 ``cancelled``；
+        已终态的 run 调 ``cancel`` 是空操作；不存在的 run 抛 ``NotFoundError``。
+        """
+        ...
+
+    async def recover_unknown(self, session_id: str) -> int:
+        """把该会话崩溃遗留的 ``running`` 行判为 ``unknown``，返回处理条数。
+
+        实现必须**跳过当前进程里仍在执行的 run**；已终态的行不动；不重试（子代理可能
+        已有外部副作用）。D 在启动/重连恢复时对每个 open 会话调用一次即可。
         """
         ...
