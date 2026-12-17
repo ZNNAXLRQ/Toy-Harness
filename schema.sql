@@ -12,6 +12,16 @@
 --    审批决策必须与 audit_logs 的 approval_decided 记录同事务。
 
 CREATE TABLE IF NOT EXISTS sessions (
+    workspace_id TEXT,
+    parent_session_id TEXT,
+    origin TEXT,
+    agent_preset TEXT,
+    default_model TEXT,
+    is_pinned INTEGER,
+    archived_at INTEGER,
+    last_opened_at INTEGER,
+    settings_json TEXT,
+    approval_policy TEXT,
     cwd TEXT,
     id TEXT PRIMARY KEY,
     title TEXT,
@@ -23,6 +33,8 @@ CREATE TABLE IF NOT EXISTS sessions (
 );
 
 CREATE TABLE IF NOT EXISTS messages (
+    content_type TEXT,
+    metadata_json TEXT,
     turn_id TEXT,
     step_id TEXT,
     model_call_id TEXT,
@@ -36,6 +48,8 @@ CREATE TABLE IF NOT EXISTS messages (
 );
 
 CREATE TABLE IF NOT EXISTS tool_calls (
+    error_message TEXT,
+    risk_level TEXT,
     turn_id TEXT,
     step_id TEXT,
     cwd TEXT,
@@ -53,6 +67,10 @@ CREATE TABLE IF NOT EXISTS tool_calls (
 );
 
 CREATE TABLE IF NOT EXISTS observations (
+    content_type TEXT,
+    exit_code INTEGER,
+    is_truncated INTEGER,
+    duration_ms INTEGER,
     id TEXT PRIMARY KEY,
     tool_call_id TEXT NOT NULL,
     content TEXT,
@@ -60,6 +78,8 @@ CREATE TABLE IF NOT EXISTS observations (
 );
 
 CREATE TABLE IF NOT EXISTS checkpoints (
+    workspace_id TEXT,
+    context_snapshot_id TEXT,
     turn_id TEXT,
     cwd TEXT,
     event_seq INTEGER,
@@ -74,6 +94,9 @@ CREATE TABLE IF NOT EXISTS checkpoints (
 );
 
 CREATE TABLE IF NOT EXISTS audit_logs (
+    resource_type TEXT,
+    resource_id TEXT,
+    result TEXT,
     turn_id TEXT,
     step_id TEXT,
     id TEXT PRIMARY KEY,
@@ -85,6 +108,12 @@ CREATE TABLE IF NOT EXISTS audit_logs (
 );
 
 CREATE TABLE IF NOT EXISTS subagent_runs (
+    agent_name TEXT,
+    description TEXT,
+    provider TEXT,
+    model TEXT,
+    error_message TEXT,
+    cwd TEXT,
     turn_id TEXT,
     parent_call_id TEXT,
     finished_at INTEGER,
@@ -99,6 +128,10 @@ CREATE TABLE IF NOT EXISTS subagent_runs (
 
 -- 新增：审批记录（偏离 Java 版 schema 的唯一一处）
 CREATE TABLE IF NOT EXISTS approvals (
+    policy TEXT,
+    risk_level TEXT,
+    decision_reason TEXT,
+    expires_at INTEGER,
     turn_id TEXT,
     step_id TEXT,
     id TEXT PRIMARY KEY,
@@ -124,6 +157,8 @@ CREATE INDEX IF NOT EXISTS idx_approvals_session ON approvals(session_id, status
 -- Each revision keeps the complete reviewed snapshot so a checkpoint can refer
 -- to an immutable version. Sessions created before this table start at version 0.
 CREATE TABLE IF NOT EXISTS requirement_revisions (
+    actor TEXT,
+    change_reason TEXT,
     turn_id TEXT,
     created_at INTEGER,
     session_id TEXT NOT NULL,
@@ -134,6 +169,9 @@ CREATE TABLE IF NOT EXISTS requirement_revisions (
 );
 
 CREATE TABLE IF NOT EXISTS turns (
+    workspace_id TEXT,
+    provider TEXT,
+    model TEXT,
     id TEXT PRIMARY KEY, session_id TEXT NOT NULL, turn_no INTEGER NOT NULL,
     user_message_id TEXT UNIQUE, cwd TEXT, status TEXT NOT NULL,
     started_at INTEGER, finished_at INTEGER, finish_reason TEXT,
@@ -144,6 +182,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS one_active_turn ON turns(session_id)
     WHERE status IN ('running','waiting_approval','paused','queued');
 
 CREATE TABLE IF NOT EXISTS turn_steps (
+    parent_step_id TEXT,
     id TEXT PRIMARY KEY, turn_id TEXT NOT NULL, step_no INTEGER NOT NULL,
     step_type TEXT NOT NULL, status TEXT NOT NULL, started_at INTEGER,
     finished_at INTEGER, error_code TEXT, UNIQUE(turn_id,step_no)
@@ -193,10 +232,44 @@ SELECT s.*,count(m.id) AS call_count,sum(m.total_tokens) AS total_tokens,
 FROM subagent_runs s LEFT JOIN model_calls m ON m.subagent_run_id=s.id GROUP BY s.id;
 
 CREATE VIEW IF NOT EXISTS v_tool_history AS
-SELECT c.*,a.id AS approval_id,a.status AS approval_status,o.id AS observation_id,
+SELECT c.*,a.id AS approval_id,a.status AS approval_status,a.policy,a.decision_reason,
+       o.id AS observation_id,o.exit_code,o.is_truncated,o.content_type,
+       CASE WHEN json_valid(o.content) THEN json_extract(o.content,'$.result') END AS result,
        c.finished_at-c.started_at AS duration_ms
 FROM tool_calls c LEFT JOIN approvals a ON a.call_id=c.id
 LEFT JOIN observations o ON o.tool_call_id=c.id;
 
--- Last statement so opening a directly initialized database does not backfill it again.
-PRAGMA user_version=2;
+CREATE TABLE IF NOT EXISTS workspaces (
+    id TEXT PRIMARY KEY, root_path TEXT UNIQUE NOT NULL, name TEXT NOT NULL,
+    description TEXT, git_remote TEXT, settings_json TEXT, is_archived INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, last_opened_at INTEGER
+);
+CREATE TABLE IF NOT EXISTS context_snapshots (
+    id TEXT PRIMARY KEY, session_id TEXT NOT NULL, turn_id TEXT, model_call_id TEXT UNIQUE,
+    subagent_run_id TEXT, created_at INTEGER NOT NULL, token_budget INTEGER,
+    estimated_tokens INTEGER, reserved_output_tokens INTEGER, prefix_hash TEXT,
+    requirements_version INTEGER, active_requirement_ids_json TEXT,
+    included_ranges_json TEXT, excluded_ranges_json TEXT, summary_message_id TEXT,
+    summary_included INTEGER, strategy TEXT, coverage_passed INTEGER,
+    missing_requirements_json TEXT, blocked_reason TEXT, selection_json TEXT
+);
+CREATE INDEX IF NOT EXISTS snapshots_by_session ON context_snapshots(session_id,created_at);
+CREATE INDEX IF NOT EXISTS snapshots_by_turn ON context_snapshots(turn_id);
+CREATE INDEX IF NOT EXISTS sessions_by_workspace ON sessions(workspace_id,updated_at);
+CREATE INDEX IF NOT EXISTS calls_by_session ON tool_calls(session_id);
+
+CREATE VIEW IF NOT EXISTS v_session_overview AS
+SELECT s.*,w.name AS workspace_name,w.root_path,
+    (SELECT count(*) FROM tool_calls c WHERE c.session_id=s.id) AS tool_count,
+    (SELECT sum(total_tokens) FROM model_calls WHERE session_id=s.id) AS total_tokens,
+    (SELECT status FROM turns WHERE session_id=s.id ORDER BY turn_no DESC LIMIT 1) AS latest_turn_status,
+    (SELECT max(event_seq) FROM session_events WHERE session_id=s.id) AS last_event_seq,
+    s.updated_at AS last_activity_at
+FROM sessions s LEFT JOIN workspaces w ON s.workspace_id=w.id;
+
+CREATE VIEW IF NOT EXISTS v_context_history AS
+SELECT c.*,m.content AS summary,mc.provider,mc.model,mc.input_tokens
+FROM context_snapshots c LEFT JOIN messages m ON m.id=c.summary_message_id
+LEFT JOIN model_calls mc ON mc.id=c.model_call_id;
+
+PRAGMA user_version=3;

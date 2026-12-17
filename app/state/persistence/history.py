@@ -6,6 +6,7 @@ from uuid import uuid4
 from app.common.exception import ConflictError, StateError
 from app.common.security import redact_values
 
+from .catalog import select_workspace, workspace
 from .database import operation
 from .records import active_session, insert, message_seq, now, require
 
@@ -109,6 +110,12 @@ def set_turn(db, sid, status, reason=None):
 
 def checkpoint(db, sid, seq, phase, *, state_json=None, description=None):
     turn = active_turn(db, sid)
+    if phase is None:
+        turn = db.execute(
+            """SELECT t.* FROM messages m JOIN turns t ON t.id=m.turn_id
+            WHERE m.session_id=? AND m.seq<=? ORDER BY m.seq DESC LIMIT 1""",
+            (sid, seq),
+        ).fetchone()
     session = require(db, "sessions", sid)
     version = (
         db.execute(
@@ -123,6 +130,7 @@ def checkpoint(db, sid, seq, phase, *, state_json=None, description=None):
         db,
         sid,
         "checkpoint_created",
+        turn_id=turn.id if turn else None,
         message_seq=seq,
         payload={"checkpoint_id": identifier, "phase": phase},
     )
@@ -139,9 +147,19 @@ def checkpoint(db, sid, seq, phase, *, state_json=None, description=None):
                 "next_phase": phase,
             }
         )
+    snapshot = db.execute(
+        "SELECT id,excluded_ranges_json FROM context_snapshots WHERE session_id=? AND turn_id IS ? AND subagent_run_id IS NULL ORDER BY rowid DESC LIMIT 1",
+        (sid, event.turn_id),
+    ).fetchone()
+    if snapshot and phase:
+        details = json.loads(state_json or "{}")
+        details["summary_coverage"] = json.loads(snapshot.excluded_ranges_json or "[]")
+        state_json = json.dumps(details)
     return insert(
         db,
         "checkpoints",
+        context_snapshot_id=snapshot.id if snapshot else None,
+        workspace_id=turn.workspace_id if turn else session.workspace_id,
         id=identifier,
         session_id=sid,
         seq=seq,
@@ -175,6 +193,24 @@ class HistoryStore:
             .fetchone()
             .n
         )
+        if not session.workspace_id and not session.cwd and self.workspace:
+            default = workspace(db, self.workspace)
+            db.execute(
+                "UPDATE sessions SET workspace_id=?,cwd=? WHERE id=?",
+                (default.id, default.root_path, session_id),
+            )
+            session = require(db, "sessions", session_id)
+            emit(
+                db,
+                session_id,
+                "workspace_changed",
+                payload={"workspace_id": default.id, "cwd": default.root_path},
+            )
+        if session.workspace_id and (
+            session.cwd != self.workspace
+            or require(db, "workspaces", session.workspace_id).is_archived
+        ):
+            select_workspace(db, session.workspace_id, session.cwd)
         tid = uuid4().hex
         msg = insert(
             db,
@@ -186,8 +222,8 @@ class HistoryStore:
             seq=message_seq(db, session_id) + 1,
         )
         db.execute(
-            """INSERT INTO turns(id,session_id,turn_no,user_message_id,status,started_at,cwd,requirements_version)
-           VALUES(?,?,?,?,'running',?,?,?)""",
+            """INSERT INTO turns(id,session_id,turn_no,user_message_id,status,started_at,cwd,requirements_version,workspace_id)
+           VALUES(?,?,?,?,'running',?,?,?,?)""",
             (
                 tid,
                 session_id,
@@ -196,6 +232,7 @@ class HistoryStore:
                 msg.created_at,
                 session.cwd,
                 self._requirements(db, session_id)["version"],
+                session.workspace_id,
             ),
         )
         db.execute("UPDATE sessions SET status='open' WHERE id=?", (session_id,))
@@ -210,7 +247,26 @@ class HistoryStore:
         return msg
 
     @operation(write=True)
-    def pause_turn(self, db, session_id, reason):
+    def pause_turn(self, db, session_id, reason, *, snapshot=None):
+        turn = active_turn(db, session_id)
+        if snapshot is not None:
+            saved = insert(
+                db,
+                "context_snapshots",
+                session_id=session_id,
+                turn_id=turn.id if turn else None,
+                prefix_hash=require(db, "sessions", session_id).prefix_hash,
+                blocked_reason=reason,
+                **snapshot,
+            )
+            emit(
+                db,
+                session_id,
+                "coverage_failed"
+                if snapshot["coverage_passed"] is False
+                else "context_blocked",
+                payload={"snapshot_id": saved.id, "reason": reason},
+            )
         set_turn(db, session_id, "paused", reason)
         checkpoint(db, session_id, message_seq(db, session_id), "paused")
 
@@ -230,8 +286,14 @@ class HistoryStore:
         ).fetchall():
             self._finish_model(db, call, None, "interrupted")
 
+    @operation()
+    def current_turn_id(self, db, session_id):
+        return getattr(active_turn(db, session_id), "id", None)
+
     @operation(write=True)
-    def begin_model(self, db, session_id, provider, model, *, run_id=None):
+    def begin_model(
+        self, db, session_id, provider, model, *, run_id=None, snapshot=None
+    ):
         turn = active_turn(db, session_id)
         tid = turn.id if turn else None
         if run_id:
@@ -249,6 +311,16 @@ class HistoryStore:
             if previous and previous.status == "interrupted"
             else 1
         )
+        if snapshot is not None and not run_id:
+            if (
+                snapshot["requirements_version"]
+                != self._requirements(db, session_id)["version"]
+            ):
+                raise ConflictError(
+                    "Requirements changed during request preparation; resume to rebuild"
+                )
+            context_step = step(db, tid, "context")
+            end_step(db, context_step, "completed")
         step_id = step(db, tid, "model")
         call = insert(
             db,
@@ -263,6 +335,35 @@ class HistoryStore:
             status="running",
             attempt_no=attempt,
         )
+        if snapshot is not None:
+            saved = insert(
+                db,
+                "context_snapshots",
+                session_id=session_id,
+                turn_id=tid,
+                model_call_id=call.id,
+                subagent_run_id=run_id,
+                prefix_hash=None
+                if run_id
+                else require(db, "sessions", session_id).prefix_hash,
+                **snapshot,
+            )
+            emit(
+                db,
+                session_id,
+                "context_prepared",
+                turn_id=tid,
+                step_id=step_id if run_id else context_step,
+                model_call_id=call.id,
+                subagent_run_id=run_id,
+                payload={
+                    "snapshot_id": saved.id,
+                    "summary_message_id": snapshot.get("summary_message_id"),
+                    "trimmed": bool(
+                        json.loads(snapshot.get("excluded_ranges_json") or "[]")
+                    ),
+                },
+            )
         emit(
             db,
             session_id,
@@ -312,6 +413,24 @@ class HistoryStore:
                 call.id,
             ),
         )
+        if call.subagent_run_id:
+            db.execute(
+                "UPDATE subagent_runs SET provider=?,model=? WHERE id=?",
+                (
+                    getattr(response, "provider", None) or call.provider,
+                    getattr(response, "model", None) or call.model,
+                    call.subagent_run_id,
+                ),
+            )
+        else:
+            db.execute(
+                "UPDATE turns SET provider=?,model=? WHERE id=?",
+                (
+                    getattr(response, "provider", None) or call.provider,
+                    getattr(response, "model", None) or call.model,
+                    call.turn_id,
+                ),
+            )
         end_step(db, call.step_id, status, error)
         emit(
             db,
@@ -324,11 +443,26 @@ class HistoryStore:
             payload={"total_tokens": total, "error_code": error},
         )
 
+    @operation(write=True)
+    def subagent_tool_event(self, db, run_id, call_id, name, status):
+        run = require(db, "subagent_runs", run_id)
+        emit(
+            db,
+            run.session_id,
+            "subagent_tool_" + status,
+            turn_id=run.turn_id,
+            subagent_run_id=run_id,
+            tool_call_id=call_id,
+            payload={"name": name},
+        )
+
     @operation()
-    def list_events(self, db, session_id, after_event_seq=0, limit=100):
+    def list_events(
+        self, db, session_id, after_event_seq=0, limit=100, *, turn_id=None
+    ):
         return db.execute(
-            "SELECT * FROM session_events WHERE session_id=? AND event_seq>? ORDER BY event_seq LIMIT ?",
-            (session_id, after_event_seq, page(limit)),
+            "SELECT * FROM session_events WHERE session_id=? AND event_seq>? AND (? IS NULL OR turn_id=?) ORDER BY event_seq LIMIT ?",
+            (session_id, after_event_seq, turn_id, turn_id, page(limit)),
         ).fetchall()
 
     @operation()
@@ -366,10 +500,10 @@ class HistoryStore:
         ).fetchone()
 
     @operation()
-    def list_tool_history(self, db, session_id):
+    def list_tool_history(self, db, session_id, *, turn_id=None):
         return db.execute(
-            "SELECT * FROM v_tool_history WHERE session_id=? ORDER BY created_at,id",
-            (session_id,),
+            "SELECT * FROM v_tool_history WHERE session_id=? AND (? IS NULL OR turn_id=?) ORDER BY created_at,id",
+            (session_id, turn_id, turn_id),
         ).fetchall()
 
     @operation()

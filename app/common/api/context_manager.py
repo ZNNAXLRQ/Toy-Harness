@@ -25,6 +25,7 @@ class HistoryInfo:
     sources: Sequence[tuple[int, str, str]]
     requirements: Mapping[str, Any] = field(default_factory=dict)
     tools: Sequence[Mapping[str, Any]] = ()
+    turn_id: str | None = None
 
 
 class ContextBudgetExceeded(Exception):
@@ -41,6 +42,9 @@ class PreparedContext:
     trimmed_messages: int = 0
     needs_summary: bool = False
     summary: str | None = None
+    excluded_seqs: tuple[int, ...] = ()
+    summary_included: bool = False
+    selection: Mapping[str, Any] = field(default_factory=dict)
 
 
 class ContextManager(Protocol):

@@ -14,7 +14,9 @@ from app.common.api.state_store import (
     TurnStatus,
 )
 from app.common.exception import ApprovalError, ConflictError, NotFoundError, StateError
+from app.common.security import redact
 
+from .catalog import Catalog, encode_settings, select_workspace, workspace
 from .database import Database, operation
 from .history import (
     HistoryStore,
@@ -61,13 +63,47 @@ def transition(current, target):
         raise StateError(f"illegal tool transition {current} -> {target}")
 
 
-class SqliteStore(HistoryStore, Database):
+class SqliteStore(Catalog, HistoryStore, Database):
     @operation(write=True)
-    def create_session(self, db, *, title=None, agents_md_version=None):
+    def create_session(
+        self,
+        db,
+        *,
+        title=None,
+        agents_md_version=None,
+        workspace_id=None,
+        cwd=None,
+        parent_session_id=None,
+        origin="local",
+        agent_preset=None,
+        default_model=None,
+        settings=None,
+    ):
+        if parent_session_id:
+            require(db, "sessions", parent_session_id)
+        if workspace_id or cwd:
+            if not workspace_id and not self.workspace:
+                raise StateError("Register a workspace first")
+            workspace_id = workspace_id or workspace(db, self.workspace).id
+            cwd = select_workspace(db, workspace_id, cwd)
+        elif self.workspace:
+            default = workspace(db, self.workspace)
+            if default.is_archived:
+                raise ConflictError("Workspace is archived")
+            workspace_id, cwd = default.id, default.root_path
         row = insert(
             db,
             "sessions",
-            cwd=self.workspace,
+            workspace_id=workspace_id,
+            cwd=cwd,
+            parent_session_id=parent_session_id,
+            origin=origin,
+            agent_preset=agent_preset,
+            default_model=default_model,
+            is_pinned=False,
+            last_opened_at=now(),
+            settings_json=encode_settings(settings),
+            approval_policy="default",
             title=title,
             agents_md_version=agents_md_version,
             status="idle",
@@ -78,7 +114,14 @@ class SqliteStore(HistoryStore, Database):
             db,
             row.id,
             "session_created",
-            payload={"title": title, "cwd": self.workspace},
+            payload={
+                "title": title,
+                "cwd": cwd,
+                "workspace_id": workspace_id,
+                "parent_session_id": parent_session_id,
+                "origin": origin,
+                "agent_preset": agent_preset,
+            },
         )
         return row
 
@@ -90,7 +133,48 @@ class SqliteStore(HistoryStore, Database):
     def update_session(self, db, session_id, **fields):
         previous = active_session(db, session_id, StateError)
         reason = fields.pop("finish_reason", None)
-        if fields.keys() - {"title", "status", "agents_md_version", "prefix_hash"}:
+        if "workspace_id" in fields or "cwd" in fields:
+            wid = fields.get("workspace_id", previous.workspace_id)
+            fields["cwd"] = select_workspace(db, wid, fields.get("cwd"))
+            emit(
+                db,
+                session_id,
+                "workspace_changed",
+                turn_id=None,
+                payload={
+                    "workspace_id": wid,
+                    "cwd": fields["cwd"],
+                    "previous_cwd": previous.cwd,
+                },
+            )
+        if "approval_policy" in fields:
+            policy = fields["approval_policy"]
+            if policy not in ("default", "always"):
+                raise StateError("Unknown approval policy")
+            if policy != previous.approval_policy:
+                emit(
+                    db,
+                    session_id,
+                    "approval_policy_changed",
+                    payload={
+                        "old": previous.approval_policy or "default",
+                        "new": policy,
+                    },
+                )
+        if fields.keys() - {
+            "title",
+            "status",
+            "agents_md_version",
+            "prefix_hash",
+            "workspace_id",
+            "cwd",
+            "approval_policy",
+            "is_pinned",
+            "archived_at",
+            "last_opened_at",
+            "agent_preset",
+            "default_model",
+        }:
             raise StateError("unknown or immutable session field")
         if "status" in fields:
             try:
@@ -158,6 +242,10 @@ class SqliteStore(HistoryStore, Database):
                 session_id=session_id,
                 message_id=message.id,
                 tool_name=c.name,
+                risk_level="sensitive"
+                if c.name
+                in {"write_file", "replace_text", "execute_command", "run_python"}
+                else None,
                 arguments=c.arguments,
                 status="pending",
             )
@@ -268,16 +356,35 @@ class SqliteStore(HistoryStore, Database):
             )
         except (ValueError, TypeError) as exc:
             raise StateError("unserializable tool result") from exc
-        insert(db, "observations", tool_call_id=call_id, content=content)
+        data = result.data if isinstance(result.data, dict) else {}
+        finished = now()
+        insert(
+            db,
+            "observations",
+            tool_call_id=call_id,
+            content=content,
+            content_type="text" if isinstance(result.data, str) else "json",
+            exit_code=data.get("returncode")
+            if isinstance(data.get("returncode"), int)
+            else None,
+            is_truncated=bool(data.get("clipped") or data.get("truncated")),
+            duration_ms=max(0, finished - call.started_at) if call.started_at else None,
+        )
         message = append(db, call.session_id, "tool", content, call_id)
         db.execute(
             "UPDATE tool_calls SET status=?, reversible=? WHERE id=?",
             (status, bool(result.receipt), call_id),
         )
-        code = "tool_error" if result.status == "error" else None
+        error = result.status == "error"
+        code = redact(data.get("error_code") or "tool_error") if error else None
+        detail = (
+            redact(data.get("error") or data.get("stderr") or result.data)[:1024]
+            if error
+            else None
+        )
         db.execute(
-            "UPDATE tool_calls SET finished_at=?,error_code=? WHERE id=?",
-            (now(), code, call_id),
+            "UPDATE tool_calls SET finished_at=?,error_code=?,error_message=? WHERE id=?",
+            (finished, code, detail, call_id),
         )
         end_step(db, call.step_id, status, code)
         emit(
@@ -301,9 +408,18 @@ class SqliteStore(HistoryStore, Database):
 
     @operation(write=True)
     def record_approval_request(
-        self, db, session_id, call_id, tool_name, arguments, description
+        self,
+        db,
+        session_id,
+        call_id,
+        tool_name,
+        arguments,
+        description,
+        *,
+        risk_level=None,
+        expires_at=None,
     ):
-        active_session(db, session_id)
+        session = active_session(db, session_id)
         call = require(db, "tool_calls", call_id)
         if (call.session_id, call.tool_name, call.arguments) != (
             session_id,
@@ -322,6 +438,9 @@ class SqliteStore(HistoryStore, Database):
         approval = insert(
             db,
             "approvals",
+            policy=session.approval_policy or "default",
+            risk_level=risk_level or call.risk_level,
+            expires_at=expires_at,
             turn_id=call.turn_id,
             step_id=step(db, call.turn_id, "approval"),
             session_id=session_id,
@@ -350,17 +469,23 @@ class SqliteStore(HistoryStore, Database):
         return approval
 
     @operation(write=True)
-    def decide_approval(self, db, approval_id, decision, *, actor):
+    def decide_approval(self, db, approval_id, decision, *, actor, reason=None):
         approval = require(db, "approvals", approval_id)
         if approval.status != "pending":
             raise ApprovalError("approval already decided")
         active_session(db, approval.session_id)
         if require(db, "tool_calls", approval.call_id).status != "awaiting_approval":
             raise ConflictError("call no longer awaiting approval")
+        if (
+            approval.expires_at is not None
+            and approval.expires_at <= now()
+            and decision == "approved"
+        ):
+            raise ApprovalError("Approval expired")
         decision = ApprovalDecision(decision)
         db.execute(
-            "UPDATE approvals SET status=?,decided_by=?,decided_at=? WHERE id=?",
-            (decision, actor, now(), approval_id),
+            "UPDATE approvals SET status=?,decided_by=?,decided_at=?,decision_reason=? WHERE id=?",
+            (decision, actor, now(), redact(reason) if reason else None, approval_id),
         )
         insert(
             db,
@@ -370,6 +495,9 @@ class SqliteStore(HistoryStore, Database):
             step_id=approval.step_id,
             actor=actor,
             action="approval_decided",
+            resource_type="approval",
+            resource_id=approval_id,
+            result=decision,
             detail=json.dumps(
                 {
                     "approval_id": approval_id,
@@ -437,15 +565,31 @@ class SqliteStore(HistoryStore, Database):
         return [get(db, "approvals", row.id) for row in rows]
 
     @operation(write=True)
-    def record_audit(self, db, *, action, actor, session_id=None, detail=None):
+    def record_audit(
+        self,
+        db,
+        *,
+        action,
+        actor,
+        session_id=None,
+        detail=None,
+        resource_type=None,
+        resource_id=None,
+        result=None,
+        step_id=None,
+    ):
         return insert(
             db,
             "audit_logs",
             turn_id=getattr(active_turn(db, session_id), "id", None),
             action=action,
+            resource_type=resource_type,
+            resource_id=resource_id,
+            result=result,
+            step_id=step_id,
             actor=actor,
             session_id=session_id,
-            detail=detail,
+            detail=redact(detail) if detail else detail,
         )
 
     @operation()
@@ -570,9 +714,24 @@ class SqliteStore(HistoryStore, Database):
         if parent and parent.session_id != session_id:
             raise ConflictError("subagent parent belongs to another session")
         turn = active_turn(db, session_id)
+        try:
+            info = json.loads(context_json or "{}")
+        except ValueError:
+            info = {}
+        if not isinstance(info, dict):
+            info = {}
         run = insert(
             db,
             "subagent_runs",
+            description=redact(info.get("prompt", "")),
+            agent_name=info.get("agent_name") or run_id,
+            cwd=parent.cwd
+            if parent
+            else (
+                turn.cwd
+                if turn
+                else getattr(get(db, "sessions", session_id), "cwd", None)
+            ),
             parent_call_id=parent_task_id,
             turn_id=parent.turn_id if parent else (turn.id if turn else None),
             id=run_id,
@@ -607,6 +766,16 @@ class SqliteStore(HistoryStore, Database):
             db.execute(
                 "UPDATE subagent_runs SET finished_at=? WHERE id=?", (now(), run_id)
             )
+        if status in ("failed", "unknown", "cancelled") and result_json:
+            try:
+                result = json.loads(result_json)
+            except ValueError:
+                result = {}
+            if isinstance(result, dict):
+                db.execute(
+                    "UPDATE subagent_runs SET error_message=? WHERE id=?",
+                    (redact(result.get("summary", ""))[:1024], run_id),
+                )
         run = get(db, "subagent_runs", run_id)
         emit(
             db,
@@ -671,7 +840,15 @@ class SqliteStore(HistoryStore, Database):
 
     @operation(write=True)
     def review_requirements(
-        self, db, session_id, *, base_version, reviewed_seqs, changes
+        self,
+        db,
+        session_id,
+        *,
+        base_version,
+        reviewed_seqs,
+        changes,
+        actor="user",
+        change_reason=None,
     ):
         """Commit a user review. A revision can supersede one previously active rule."""
         active_session(db, session_id)
@@ -703,6 +880,18 @@ class SqliteStore(HistoryStore, Database):
             task_id = change.get("task_id")
             if (change["scope"] == "task") != bool(task_id):
                 raise StateError("task scope requires a task id")
+            if task_id:
+                task = db.execute(
+                    "SELECT id FROM turns WHERE session_id=? AND (id=? OR user_message_id=?)",
+                    (session_id, task_id, task_id),
+                ).fetchone()
+                if task:
+                    task_id = task.id
+                elif not db.execute(
+                    "SELECT 1 FROM messages WHERE session_id=? AND id=? AND role='user'",
+                    (session_id, task_id),
+                ).fetchone():
+                    raise StateError("Unknown task in session")
             previous = change.get("supersedes")
             if previous is not None:
                 if previous not in rules or rules[previous]["status"] != "active":
@@ -722,7 +911,7 @@ class SqliteStore(HistoryStore, Database):
         version = base_version + 1
         sequences = sorted(reviewed.union(snapshot["reviewed_seqs"]))
         db.execute(
-            "INSERT INTO requirement_revisions(session_id,version,requirements_json,reviewed_seqs_json,created_at,turn_id) VALUES (?,?,?,?,?,?)",
+            "INSERT INTO requirement_revisions(session_id,version,requirements_json,reviewed_seqs_json,created_at,turn_id,actor,change_reason) VALUES (?,?,?,?,?,?,?,?)",
             (
                 session_id,
                 version,
@@ -730,6 +919,8 @@ class SqliteStore(HistoryStore, Database):
                 json.dumps(sequences),
                 now(),
                 getattr(active_turn(db, session_id), "id", None),
+                actor,
+                redact(change_reason) if change_reason else None,
             ),
         )
         emit(db, session_id, "requirement_updated", payload={"version": version})

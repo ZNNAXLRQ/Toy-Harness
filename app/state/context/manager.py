@@ -20,7 +20,8 @@ def encoded_size(value):
 def referenced_terms(text):
     # Scan each token once, even when a long message has no file references.
     return {
-        term for term in re.findall(r"[\w./-]+", text)
+        term
+        for term in re.findall(r"[\w./-]+", text)
         if re.fullmatch(r"[\w./-]+\.[A-Za-z0-9]+|[\w.-]+/[\w./-]+", term)
     }
 
@@ -61,7 +62,10 @@ class BudgetedContext:
             r
             for r in history.requirements.get("requirements", ())
             if r["status"] == "active"
-            and (r["scope"] == "session" or (current and r["task_id"] == current[2]))
+            and (
+                r["scope"] == "session"
+                or (current and r["task_id"] in (current[2], history.turn_id))
+            )
         ]
         header = []
         if rules:
@@ -96,6 +100,7 @@ class BudgetedContext:
                 for seq, role, _, _ in group
             ):
                 selected.add(index)
+        protected = selected.copy()
         # Explicit file references can identify old evidence even after many turns.
         for index, group in enumerate(groups):
             if terms and any(
@@ -103,6 +108,7 @@ class BudgetedContext:
                 for r in group
             ):
                 selected.add(index)
+        referenced = selected - protected
         remaining = room - sum(sizes[i] for i in selected)
         if remaining < 0:
             raise ContextBudgetExceeded(
@@ -157,4 +163,10 @@ class BudgetedContext:
             window - max(1, window // 8) - remaining,
             trimmed_messages=len(dropped),
             summary=summary,
+            excluded_seqs=tuple(row[0] for row in dropped),
+            summary_included=bool(notes),
+            selection={
+                "protected": [groups[i][0][0] for i in sorted(protected)],
+                "referenced": [groups[i][0][0] for i in sorted(referenced)],
+            },
         )

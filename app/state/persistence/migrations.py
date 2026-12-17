@@ -31,9 +31,9 @@ def backfill(db):
 
 def migrate(db, path, schema):
     version = db.execute("PRAGMA user_version").fetchone()[0]
-    if version == 2:
+    if version == 3:
         return
-    if version not in (0, 1):
+    if version not in (0, 1, 2):
         raise StateError(f"Unsupported database version {version}")
     existing = {
         r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")
@@ -41,13 +41,13 @@ def migrate(db, path, schema):
     if existing:
         if not {"sessions", "messages", "tool_calls", "approvals"} <= existing:
             raise StateError("Unrecognized database")
-        backup = path.with_name(f"{path.name}.{uuid4().hex}.pre-v2.bak")
+        backup = path.with_name(f"{path.name}.{uuid4().hex}.pre-v3.bak")
         with closing(sqlite3.connect(backup)) as target:
             db.backup(target)
     # executescript implicitly commits pending transactions. Execute complete statements separately.
     with db:
         db.execute("BEGIN IMMEDIATE")
-        if db.execute("PRAGMA user_version").fetchone()[0] == 2:
+        if db.execute("PRAGMA user_version").fetchone()[0] == 3:
             return
         if existing:
             with closing(sqlite3.connect(":memory:")) as template:
@@ -63,11 +63,27 @@ def migrate(db, path, schema):
                     ):
                         if name not in columns:
                             db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {kind}")
+        db.execute("DROP VIEW IF EXISTS v_tool_history")
         statement = ""
         for line in schema.splitlines(keepends=True):
             statement += line
             if sqlite3.complete_statement(statement):
                 db.execute(statement)
                 statement = ""
-        if existing:
+        if existing and "turns" not in existing:
             backfill(db)
+        db.execute("UPDATE sessions SET is_pinned=0 WHERE is_pinned IS NULL")
+        db.execute(
+            "UPDATE sessions SET approval_policy='default' WHERE approval_policy IS NULL"
+        )
+        for (cwd,) in db.execute("""SELECT cwd FROM sessions WHERE cwd IS NOT NULL
+            UNION SELECT cwd FROM turns WHERE cwd IS NOT NULL
+            UNION SELECT cwd FROM checkpoints WHERE cwd IS NOT NULL""").fetchall():
+            db.execute(
+                """INSERT OR IGNORE INTO workspaces(id,root_path,name,created_at,updated_at)
+                VALUES (?,?,?,unixepoch()*1000,unixepoch()*1000)""",
+                (uuid4().hex, cwd, cwd),
+            )
+        for table in ("sessions", "turns", "checkpoints"):
+            db.execute(f"""UPDATE {table} SET workspace_id=(SELECT id FROM workspaces WHERE root_path={table}.cwd)
+                          WHERE workspace_id IS NULL AND cwd IS NOT NULL""")

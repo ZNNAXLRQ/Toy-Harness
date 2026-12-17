@@ -31,11 +31,11 @@ from app.common.api.agents_md_loader import AgentsMdLoader
 from app.common.api.approval_service import ApprovalService
 from app.common.api.audit_service import AuditService
 from app.common.api.context_manager import ContextManager
-from app.common.event.event_publisher import EventPublisher
 from app.common.api.llm_provider import CompletionRequest, LLMProvider, ModelResponse
 from app.common.api.state_store import StateStore
 from app.common.api.subagent_scheduler import SubagentRunStore
 from app.common.api.tool_registry import ToolRegistry
+from app.common.event.event_publisher import EventPublisher
 from app.common.exception import ConfigError
 from app.core.config.settings import HarnessSettings, load_settings
 from app.core.loop import DefaultAgentLoop, LoopConfig, TurnEngine
@@ -162,7 +162,9 @@ def build_container(
         if profile:
             effective_provider.provider_name = profile.adapter
             effective_provider.model = profile.model
-    engine = build_engine(settings, components, provider=effective_provider, policy=policy)
+    engine = build_engine(
+        settings, components, provider=effective_provider, policy=policy
+    )
     loop = DefaultAgentLoop(engine, state=components.state, audit=components.audit)
     subagents = build_subagents(
         settings, components, provider=effective_provider, policy=policy
@@ -181,11 +183,11 @@ def build_container(
 # 默认组件探测：把「谁还没交付 / 哪一步装配失败」说清楚，而不是给一个裸异常
 # ---------------------------------------------------------------------------
 
-STATE_STORES_ENTRY = (
-    "app.state.persistence.factory.create_stores(settings) -> (state, subagent_run_store)"
-)
+STATE_STORES_ENTRY = "app.state.persistence.factory.create_stores(settings) -> (state, subagent_run_store)"
 CONTEXT_ENTRY = "app.state.context.factory.create_context_manager(settings)"
-TOOLS_ENTRY = "app.tools.registry.create_async_builtin_registry(workspace) -> ToolRegistry"
+TOOLS_ENTRY = (
+    "app.tools.registry.create_async_builtin_registry(workspace) -> ToolRegistry"
+)
 APPROVAL_ENTRY = "app.tools.approval.DefaultApprovalService(state)"
 AUDIT_ENTRY = "app.tools.audit.DefaultAuditService(state)"
 EVENTS_ENTRY = "app.web.sse.sse_event_publisher.SseEventPublisher()"
@@ -218,7 +220,9 @@ def _probe(name: str, who: str, entry: str, loader: Callable[[], Any]) -> Any:
 
 # 下面这些函数是**可被测试替换**的探测点（tests/test_container.py 用 monkeypatch 模拟
 # 缺 C / 缺 B / 缺 D，而不是假设"当前全部未交付"）。
-def _load_state_stores(settings: HarnessSettings) -> tuple[StateStore, SubagentRunStore]:
+def _load_state_stores(
+    settings: HarnessSettings,
+) -> tuple[StateStore, SubagentRunStore]:
     from app.state.persistence.factory import create_stores  # type: ignore[import-not-found]
 
     return create_stores(settings)
@@ -231,9 +235,10 @@ def _load_context(settings: HarnessSettings) -> ContextManager:
 
 
 def _load_tools(settings: HarnessSettings) -> ToolRegistry:
+    from app.core.workspace_tools import WorkspaceTools
     from app.tools.registry import create_async_builtin_registry  # type: ignore[attr-defined]
 
-    return create_async_builtin_registry(settings.workspace_path())
+    return WorkspaceTools(settings.workspace_path(), create_async_builtin_registry)
 
 
 def _load_approval(state: StateStore) -> ApprovalService:
@@ -302,7 +307,8 @@ def default_components(settings: HarnessSettings) -> Components:
 
     if errors:
         raise ConfigError(
-            "容器无法装配：以下实现未就绪 —— " + "；".join(error.message for error in errors),
+            "容器无法装配：以下实现未就绪 —— "
+            + "；".join(error.message for error in errors),
             detail={"missing": [error.detail for error in errors]},
         )
 

@@ -3,7 +3,9 @@
 import asyncio
 
 
-async def tracked_completion(store, session_id, provider, request, *, run_id=None):
+async def tracked_completion(
+    store, session_id, provider, request, *, run_id=None, snapshot=None
+):
     if not hasattr(store, "begin_model"):
         return await provider.complete(request), None
     call_id = await store.begin_model(
@@ -11,6 +13,7 @@ async def tracked_completion(store, session_id, provider, request, *, run_id=Non
         provider.provider_name,
         getattr(provider, "model", None),
         run_id=run_id,
+        snapshot=snapshot,
     )
     try:
         response = await provider.complete(request)

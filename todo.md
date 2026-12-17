@@ -1,87 +1,82 @@
-# Toy Harness SQLite V2 开发清单
+# 成员 C · SQLite V3 开发与验收清单
 
-基线为 `origin/sqlite` 的 `8aa32bd`。成员 C 负责存储、上下文和查询接口。目标是让用户在刷新页面或重启程序后，能查到每轮任务在哪个目录执行、发生过什么、消耗了多少 Token，以及当时保留了哪些用户要求。
+目标是让用户刷新页面或重启后，能查清每次任务在哪里运行、执行了哪些操作、花费多少 Token，以及压缩后哪些要求仍然生效。
 
-现有九张表见 [schema.sql](schema.sql)。计划新增六张业务表和六个查询视图。按下列顺序实施，完成每项时记录对应的测试或演示证据。P0 先打通主流程，P1 补齐追溯与展示。
+截图基线为 `8aa32bd`。V2（`1d6f898`）已交付轮次、步骤、逐次用量、事件回放和迁移。本轮补齐工作区、上下文快照及执行详情，最终有 **15 张业务表、6 个查询视图**。字段定义见 [schema.sql](schema.sql)，参考 [DSH 的 SQLite 结构](https://github.com/deepseek-ai/deepseek-harness/blob/841f76d/packages/session/session-persistence-sqlite/resources/sql/schema/v3.sql)。
 
-## 当前交付范围与复验
+勾选项表示本分支已实现。最后一节列出完整应用仍需验证的部分。
 
-本轮优先实现轮次、模型用量与事件回放。带勾项目已有实现或验证记录。旧库可推导的轮次标记为 inferred，升级前的模型用量与精确事件顺序保持未知。尚未接入的工作区切换、上下文快照、完整网页交互等继续保留在清单中。
+## 1. 会话与工作区
 
-- [x] 主循环新任务、暂停、审批恢复、中断重试和完成都保留轮次身份。已验证十轮任务、并发提交和事务回滚。
-- [x] 通过 HTTP 历史接口和 SSE 验证分页回放、断线续读及同消息多事件。浏览器页面联调另计。
-- [x] 旧版九表数据库实测，含 10,000 条 4 KiB 消息，升级耗时 0.463 秒，库文件约 45.71 MiB。在本机通过进程内 HTTP 请求读取末尾 100 条消息，五次耗时 13.68–20.53 毫秒，不含浏览器和网络传输。
+- [x] 在 [目录管理模块](app/state/persistence/catalog.py) 注册、列出、归档工作区。保存名称、根目录、说明、去凭据的 Git 地址、设置和时间。拒绝越界路径和切入已归档目录。
+- [x] [会话存储](app/state/persistence/store.py) 保存工作区、cwd、来源、父会话、代理预设、默认模型、置顶和归档信息。记录改名、目录切换、审批策略变化。
+- [x] 新轮次固定执行目录。主工具、子代理和项目指令按目录加载。审批中切换工作区后重启，恢复时读到旧目录的同名文件，下一轮读到新文件。
 
-从仓库根目录运行 `.venv/bin/pytest tests/test_run_history.py -q` 复验。运行 `.venv/bin/python -m uvicorn app.web.history:create_history_app --factory --host 127.0.0.1 --port 8081` 启动独立历史查询服务，在 http://127.0.0.1:8081/docs 查看接口。已有 Web 应用可用 `app.include_router(history_router(store))` 挂载 [history_router](app/web/history.py)。
+## 2. 轮次与步骤
 
-从 GET /api/sessions 选择会话，以下路径均接在 /api/sessions/{session_id} 后。
+- [x] [主循环](app/core/loop/agent_loop_engine.py) 分配稳定的 turn_id，保存用户消息、会话内轮次号、目录、需求版本、模型、状态、起止时间及结束原因。并发提交只允许一个活动轮次。
+- [x] [执行历史](app/state/persistence/history.py) 按 step_no 关联上下文、模型、工具、审批。等待审批、预算暂停、恢复和中断重试沿用原轮次。结果未知的工具调用停止自动重放。
+- [x] 验证连续十轮、并发提交、事务回滚、重启恢复及同轮多次模型请求。
 
-| 路径 | 用途 |
+## 3. 模型调用与用量
+
+- [x] [统一计量入口](app/core/model_tracking.py) 在请求前创建 model_calls，记录供应商、模型、请求 ID、尝试次数、轮次、步骤、子任务、起止时间、错误及结束原因。
+- [x] 保存输入、输出、总量、缓存读写及推理用量。按调用汇总主代理和子代理，缓存与推理子项不重复累加。未返回的值保留 NULL，使用 unknown_calls 标明总量未知的调用数。仅能追踪适配器对外暴露的重试。
+
+## 4. 工具与审批
+
+- [x] 工具请求、派发、结果和审批分别产生事件。按轮次查询参数、目录、执行状态、耗时、错误码、错误内容、退出码和截断标记。回滚凭据保留在存储层，消息与工具结果接口隐藏凭据。
+- [x] 审批保存当时策略、风险等级、可选过期时间、决定人、时间和理由。决定与审计记录同事务提交。验证 always 策略触发审批，切回 default 后旧审批仍保留原策略。
+- [x] 验证失败工具返回的结构化错误、退出码和截断标记可以读回。
+
+## 5. 子代理
+
+- [x] [子代理调度器](app/core/subagent/default_subagent_scheduler.py) 记录父轮次、触发调用、代理名、任务描述、目录、供应商、模型、结果、结束时间和失败信息。
+- [x] 子任务开始、工具执行、模型请求和结束事件可通过 subagent_run_id 串联。验证子任务可独立核算用量，会话合计只计一次。子代理使用独立上下文，单独记录消息数量。
+
+## 6. 上下文与检查点
+
+- [x] [上下文管理器](app/state/context/manager.py) 优先保留生效约束、未审阅用户原文、当前任务及明确引用的文件相关记录。按完整工具调用与结果分组，用剩余预算选入近期内容。其余历史保留在数据库中。
+- [x] [发送前核对](app/core/context_history.py) 对比已确认要求的 ID、原文、范围和状态。会话要求跨轮生效，任务要求按轮次匹配，兼容旧用户消息 ID。记录修订人、原因和版本。未审阅内容保留原文，关键约束由用户审阅确认。
+- [x] context_snapshots 记录预算、预留输出、估算用量、前缀哈希、选入与裁剪区间、选择依据、摘要引用及是否送入模型、约束版本和检查结果。区间为闭区间，序号来自 messages.seq。
+- [x] 缺失约束或受保护内容超预算时暂停，保留失败原因，禁止发送。验证连续两次压缩后早期约束及旧文件引用仍可追溯。故意移除要求时模型请求数为零，恢复后重新核对。
+- [x] 检查点关联轮次、工作区、目录、事件游标、需求版本与主代理快照。自动检查点保存后续阶段、待处理调用和摘要范围。手动检查点可定位已结束轮次。
+
+## 7. 前端查询与时间线回放
+
+- [x] session_events 在写事务内分配会话内递增的 event_seq。大段正文和工具结果通过关联 ID 读取。message_seq 仅定位消息，同一条消息可产生多个事件。
+- [x] 六个查询视图覆盖会话概览、轮次、用量、工具、子代理、上下文。概览提供最近活动、工具次数、累计 Token 和最近轮次状态。搜索返回匹配消息的位置。
+- [x] 用 [历史路由](app/web/history.py) 验证 HTTP 分页和 SSE 断线续读。Chrome 临时测试页刷新前后 16 条事件一致，用倒数第二条的游标重连只收到最后一条。
+
+以下路径相对于 `/api/sessions`，其中 `{sid}` 是会话 ID。
+
+| GET 路径 | 读取方式 |
 | --- | --- |
-| /turns、/turns/{turn_id}/steps | 轮次和执行步骤，轮次按 after_turn_no 翻页 |
-| /usage、/model-calls?turn_id=… | 已知用量合计、未知次数和逐次调用，子代理计入一次。SDK 内部未暴露的重试无法拆分 |
-| /messages?after_seq=0&limit=100 | 按消息序号读取原文，工具结果隐藏回滚凭据 |
-| /events/history?after_event_seq=0&limit=100 | 按事件序号升序补取，保存最后一个 event_seq |
-| /events | SSE 的 Last-Event-ID 使用 event_seq，follow=false 时读完即断开。message_seq 仅定位关联消息 |
+| /workspaces、/overview、/search?q=文件名 | 工作区、可按 workspace_id 与 archived 筛选的会话、消息位置 |
+| /{sid}/turns、/{sid}/turns/{turn_id}/steps | 按 after_turn_no 分页，再按轮次读取步骤 |
+| /{sid}/usage、/{sid}/model-calls | 统计与明细，明细可传 turn_id |
+| /{sid}/tools、/{sid}/approvals、/{sid}/audits、/{sid}/subagents | 工具与审批可传 turn_id，审计与子任务按会话查询 |
+| /{sid}/contexts、/{sid}/requirements、/{sid}/checkpoints | 快照可传 turn_id，需求可传 version |
+| /{sid}/messages、/{sid}/events/history | 分别传 after_seq、after_event_seq 和 limit，历史事件可按 turn_id 筛选 |
+| /{sid}/events | SSE 重连传 Last-Event-ID，值为已处理的 event_seq。follow=false 读完即停 |
 
-## 1. P0　升级旧库并保存工作目录
+独立服务提供只读查询。已有应用可挂载 `history_router(store)`。需要改名、置顶、归档或切换已注册工作区时，在已有访问控制下另挂 `session_edit_router(store)`，使用 `PATCH /api/sessions/{sid}`。注册根目录由本地应用调用 `store.create_workspace(path)`。
 
-- [x] 在 [数据库初始化入口](app/state/persistence/database.py) 增加版本迁移。识别空库、已有九表的旧库和 V2 库。升级前备份，事务成功后写入 PRAGMA user_version，重复启动保持幂等。
-- [ ] 新增 workspaces，保存 id、name、root_path、description、git_remote、settings_json、归档状态及创建、更新、最近打开时间。远端地址去掉凭据。
-- [ ] 扩展 sessions，增加 workspace_id、cwd、parent_session_id、origin、agent_preset、default_model、is_pinned、archived_at、last_opened_at 和 settings_json。
-- [ ] 提供工作区创建、查询、切换和归档接口。新建会话使用配置里的默认工作区，切换目录仅影响之后发起的轮次。实际执行路径由工具层校验。
-- [x] 用旧库副本验证迁移和故障回滚。保留消息、审批、检查点和需求版本，旧数据中无法还原的 cwd、用量和耗时保留 NULL。
+## 8. 迁移与复验
 
-## 2. P0　保存轮次、步骤与事件
-
-- [x] 新增 turns，记录会话内轮次号、用户消息、父轮次、工作区、实际 cwd、模型、状态、起止时间、结束原因、错误和需求版本。为 (session_id, turn_no) 建唯一索引，另用部分唯一索引限制每会话至多一个活动轮次。
-- [x] 新增 turn_steps，记录 turn_id、step_no、parent_step_id、类型、状态、起止时间和错误。按轮次和步骤号唯一排序。
-- [x] 扩展 messages，关联 turn_id、step_id、model_call_id，补充 content_type 和 metadata_json。旧消息按可识别的用户输入边界回填轮次，标明推导来源。
-- [ ] 在 [主循环](app/core/loop/agent_loop_engine.py) 接入轮次生命周期。新任务生成 ID，审批、恢复、重试及同轮追加输入沿用原 ID。压缩暂停可恢复，结束时保存原因。
-- [x] 新增 session_events，包含 id、session_id、event_seq、message_seq、turn_id、step_id、event_type、工具调用、审批及子代理引用、payload_json、schema_version 和 created_at。
-- [x] 在同一写事务中分配会话内递增的 event_seq 并写入事件，建立 (session_id, event_seq) 唯一索引。保留 [AgentEvent.seq](app/common/event/agent_event.py) 的消息锚点语义，允许多个事件共享同一锚点。
-- [ ] 覆盖改名、目录切换、轮次、模型、工具、审批、压缩、子代理、检查点和恢复事件。大段正文引用原表，详情脱敏。提交后推送 SSE，断线后从最后确认的 event_seq 补读并去重。
-
-## 3. P0　记录每次模型调用及上下文
-
-- [x] 新增 model_calls，关联会话、轮次、步骤和可选子代理，记录实际 provider、model、request_id、attempt_no、起止时间、状态、结束原因和错误。
-- [x] 扩展 [模型响应协议](app/common/api/llm_provider.py) 和三个供应商适配器。分列保存输入、输出、总量、缓存读写、推理用量和 usage_json。未知值留 NULL，缓存与推理子项避免重复累加。
-- [x] 在调用前写入请求记录，成功、失败和可观测重试分别落库。主代理与子代理共用计量逻辑，部分用量未知时标明统计覆盖范围。
-- [ ] 新增 context_snapshots，保存预算、预留输出、估算用量、前缀哈希、策略版本、选入和裁剪的消息区间、摘要引用、需求版本、有效 ID、覆盖结果及缺失项。被阻止的请求允许缺少 model_call_id。
-- [ ] 扩展 [上下文管理器](app/state/context/manager.py)，输出实际选择的范围与依据。发送前独立核对最终请求中的有效要求 ID、原文和适用范围。缺项或超预算时记录原因并暂停。
-- [ ] 扩展 requirement_revisions，记录时间、操作者、变更原因和轮次。任务级规则按稳定轮次关联，兼容旧版以用户消息 ID 标识任务的记录。
-
-## 4. P0 / P1　补齐检查点与执行详情
-
-- [ ] P0　扩展 checkpoints，记录 turn_id、workspace_id、cwd、next_phase、requirements_version 和 event_seq。快照保存待处理调用和摘要覆盖范围。结果、对应检查点和事件同事务提交。
-- [ ] P0　扩展 tool_calls 和 observations，保存轮次、步骤、实际目录、起止时间、耗时、风险等级、结构化错误、退出码、输出类型和截断标记。保留补偿凭据。
-- [ ] P1　扩展 approvals 和 audit_logs，保存轮次、步骤、策略快照、决策理由、风险等级、过期时间、资源引用和处理结果。记录策略变更事件。
-- [ ] P1　扩展 subagent_runs，保存父轮次、触发调用、代理名称、供应商、模型、结束时间和错误，按关联的 model_calls 汇总用量。
-
-## 5. P1　给前端提供稳定查询接口
-
-- [ ] v_session_overview 支持按工作区、置顶、归档和最近活动查询会话。
-- [x] v_turn_history 提供轮次状态、目录、起止时间、耗时与结束原因。
-- [x] v_session_usage 汇总模型调用次数、用量和缓存统计。先按调用聚合，避免关联多条工具记录后重复计数。
-- [ ] v_tool_history 提供工具参数、结果、审批、错误和耗时。
-- [x] v_subagent_overview 提供父子关联、运行状态和用量。
-- [ ] v_context_history 提供预算、摘要来源、约束版本与覆盖检查结果。
-- [ ] 在 Python 查询层提供上述六类读取方法、消息搜索、按消息序号分页及 list_events(session_id, after_event_seq, limit)。给 D 提供字段样例和空值约定。
-
-## 6. 验收与交付
-
-- [ ] 连续发送十个任务产生十个轮次。并发发送两个任务仅一个进入执行。切换工作目录后，旧轮次保留原目录。
-- [ ] 在等待审批、已派发未保存结果、结果已保存三个位置分别重启。验证原审批和轮次 ID、UNKNOWN 停止重放、已完成结果复用。
-- [ ] 模拟事务中途失败及提交后 SSE 发送前中断。验证业务记录与事件同时回滚，重连后按序补齐，刷新页面可还原时间线。
-- [x] 对同轮多次模型请求、重试、子代理和缺失用量分别核账。重启前后汇总一致。
-- [ ] 小预算连续压缩两次，检查第一轮约束、旧文件引用、近期重复日志、用户修订与未审阅原文。注入缺失约束，验证模型调用次数为零且能查到失败快照。
-- [x] 在一万条消息中分页取一百条，记录演示机耗时和数据库大小。非模型接口目标为一秒内返回。
-- [ ] 运行下列回归命令，并补充迁移、并发、事件回放、用量和上下文快照的 V2 集成测试。记录提交号、通过数、跳过原因和剩余问题。
+- [x] [迁移程序](app/state/persistence/migrations.py) 支持空库、旧九表库和 V2 库。升级前备份，失败回滚，重复初始化保持幂等。旧消息推导的轮次标记 inferred，已存在的轮次和事件保留原 ID。无法恢复的目录、用量及事件顺序不补造。
+- [x] 用两个基线的真实建表脚本分别生成 10,000 条 4 KiB 消息。旧九表库升级约 0.43 秒，V2 约 0.12 秒。两库均保留全部消息，通过 SQLite 完整性检查和六视图读取。耗时来自本机临时库。
+- [x] [历史回归](tests/test_run_history.py) 和 [V3 集成测试](tests/test_sqlite_v3.py) 覆盖以上关键流程。全量通过 308 项，另有 19 个子测试通过。132 项契约测试已包含在全量结果中。
 
 ```sh
 uv sync --locked
+uv run --no-sync pytest tests/test_run_history.py tests/test_sqlite_v3.py -q
 uv run --no-sync pytest tests/contracts -q -rs
 uv run --no-sync pytest -q -rs
+uv run --no-sync python -m uvicorn app.web.history:create_history_app --factory --host 127.0.0.1 --port 8081
 ```
 
-相关文档：[成员 C 验收目标](docs/member-c-goals.md) · [现有执行步骤](docs/member-c-execution.md) · [DSH SQLite 参考结构](https://github.com/deepseek-ai/deepseek-harness/blob/841f76d/packages/session/session-persistence-sqlite/resources/sql/schema/v3.sql)
+## 9. 完整应用联调
+
+- [ ] 合入成员 B 的异步工具注册、审批和审计实现后，用正式启动入口和真实模型重跑跨目录审批流程。本次集成测试使用脚本模型、测试注册表和实际文件读取工具。
+- [ ] 成员 D 的正式页面接入后，验证工作区选择、操作队列、刷新恢复、断线补读和 Token 展示。临时测试页已验证接口回放，正式页面尚未验收。

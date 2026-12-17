@@ -35,7 +35,6 @@ from app.common.api.approval_service import ApprovalService
 from app.common.api.context_manager import (
     ContextBudgetExceeded,
     ContextManager,
-    HistoryInfo,
 )
 from app.common.api.llm_provider import CompletionRequest, LLMProvider
 from app.common.api.state_store import (
@@ -61,11 +60,14 @@ from app.common.exception import (
     ToolError,
 )
 from app.common.security import redact
-from app.core.model_tracking import tracked_completion
+from app.core.context_history import prepare_request
 from app.core.loop.prompt import SYSTEM_PROMPT
 from app.core.loop.turn_state import TurnProgress
+from app.core.model_tracking import tracked_completion
 
-_DENIED_TURN_MESSAGE = "Operation refused; the turn was stopped without using another tool."
+_DENIED_TURN_MESSAGE = (
+    "Operation refused; the turn was stopped without using another tool."
+)
 _TERMINAL = {status.value for status in TERMINAL_SESSION_STATUSES}
 
 
@@ -106,7 +108,7 @@ class TurnEngine:
         self.events = events
         self.agents = agents
         self.config = config or LoopConfig()
-        self._agent_documents: dict[str, Any] = {}
+        self._agent_documents: dict[tuple[str, Path], Any] = {}
 
     # ------------------------------------------------------------------ public
 
@@ -137,7 +139,9 @@ class TurnEngine:
             if hasattr(self.state, "start_turn"):
                 message = await self.state.start_turn(session_id, user_content)
             else:
-                message = await self.state.append_message(session_id, MessageRole.USER, user_content)
+                message = await self.state.append_message(
+                    session_id, MessageRole.USER, user_content
+                )
                 await self._set_status(session_id, SessionStatus.OPEN)
             await self.publish(
                 EventType.USER_MESSAGE,
@@ -147,7 +151,7 @@ class TurnEngine:
                 content=user_content,
             )
             return await self._drive(
-                session_id, progress, self._load_agents_once(session_id)
+                session_id, progress, await self._load_agents_once(session_id)
             )
 
         turn = await self.state.load_open_turn(session_id)
@@ -161,17 +165,19 @@ class TurnEngine:
         if hasattr(self.state, "resume_history"):
             await self.state.resume_history(session_id)
         return await self._drive(
-            session_id, progress, self._load_agents_once(session_id)
+            session_id, progress, await self._load_agents_once(session_id)
         )
 
-    async def resume(self, session_id: str, *, approval_id: str | None = None) -> TurnOutcome:
+    async def resume(
+        self, session_id: str, *, approval_id: str | None = None
+    ) -> TurnOutcome:
         """消费已落库的审批决定并继续（要求决策已存在）。"""
         await self._load_active_session(session_id)
         turn = await self.state.load_open_turn(session_id)
         if turn is None:
             raise ConflictError(f"session {session_id} has no open turn to resume")
         progress = TurnProgress(session_id=session_id, iteration=turn.iteration)
-        document = self._load_agents_once(session_id)
+        document = await self._load_agents_once(session_id)
         if turn.status == TurnStatus.FAILED:
             return await self._fail_unknown(session_id, progress, turn)
         if turn.status == TurnStatus.WAITING_APPROVAL:
@@ -202,7 +208,7 @@ class TurnEngine:
             session_id,
             turn,
             progress,
-            self._load_agents_once(session_id),
+            await self._load_agents_once(session_id),
             approval_id=None,
             approval=approval,
         )
@@ -263,7 +269,9 @@ class TurnEngine:
             )
         return approval
 
-    async def publish(self, event_type: EventType, session_id: str, *, seq: int = 0, **payload: Any) -> None:
+    async def publish(
+        self, event_type: EventType, session_id: str, *, seq: int = 0, **payload: Any
+    ) -> None:
         """构造并发布事件；**只吞发布失败**，构造期的契约错误照常抛出。"""
         event = AgentEvent(
             type=event_type, session_id=session_id, seq=seq, payload=payload
@@ -293,21 +301,32 @@ class TurnEngine:
                     continue
                 if progress.iteration >= self.config.max_iterations:
                     return await self._fail(
-                        session_id, progress, "Maximum iterations reached without completion"
+                        session_id,
+                        progress,
+                        "Maximum iterations reached without completion",
                     )
                 outcome = await self._model_step(session_id, progress, document)
                 if outcome is not None:
                     return outcome
         except ContextBudgetExceeded as error:
             if hasattr(self.state, "pause_turn"):
-                await self.state.pause_turn(session_id, str(error))
-            return TurnOutcome(session_id, TurnStatus.OPEN, error=str(error),
-                               iterations=progress.iteration, tokens=progress.tokens)
+                await self.state.pause_turn(
+                    session_id, str(error), snapshot=getattr(error, "snapshot", None)
+                )
+            return TurnOutcome(
+                session_id,
+                TurnStatus.OPEN,
+                error=str(error),
+                iterations=progress.iteration,
+                tokens=progress.tokens,
+            )
         except (ConflictError, EventContractError):
             # 并发争用 → 交给调用方（409）；事件 payload 错 → 代码 bug，不能被吞。
             raise
         except ProviderError as error:
-            return await self._fail(session_id, progress, f"ProviderError: {error.message}")
+            return await self._fail(
+                session_id, progress, f"ProviderError: {error.message}"
+            )
         except HarnessError as error:
             return await self._fail(
                 session_id, progress, f"{type(error).__name__}: {error.message}"
@@ -327,25 +346,27 @@ class TurnEngine:
         if self.context.should_compact():
             summary = await self.context.build_summary(session_id, wire_messages)
             if summary:
-                await self.state.append_message(session_id, MessageRole.SUMMARY, summary)
+                await self.state.append_message(
+                    session_id, MessageRole.SUMMARY, summary
+                )
                 wire_messages, sources = await self._wire_messages(session_id)
 
         load_requirements = getattr(self.state, "load_requirements", None)
         requirements = await load_requirements(session_id) if load_requirements else {}
         tools = list(self.tools.schemas)
-        prepared = await self.context.prepare(
-            session_id, prefix, wire_messages, budget=self.config.token_budget,
-            history=HistoryInfo(sources, requirements, tools),
+        prepared, snapshot = await prepare_request(
+            self, session_id, prefix, wire_messages, sources, requirements, tools
         )
-        if prepared.summary:
-            await self.state.append_message(session_id, MessageRole.SUMMARY, prepared.summary)
         response, model_call_id = await tracked_completion(
-            self.state, session_id, self.provider,
+            self.state,
+            session_id,
+            self.provider,
             CompletionRequest(
                 prefix=prepared.prefix,
                 messages=prepared.messages,
                 tools=tools,
-            )
+            ),
+            snapshot=snapshot,
         )
         progress.record_response(response)
         self.context.record_usage(response.tokens)
@@ -357,11 +378,17 @@ class TurnEngine:
 
         try:
             links = {"model_call_id": model_call_id} if model_call_id else {}
-            assistant = await self.state.record_assistant_turn(session_id, response, **links)
+            assistant = await self.state.record_assistant_turn(
+                session_id, response, **links
+            )
         except StateError as error:
             if model_call_id:
-                await self.state.finish_model(model_call_id,response,"persistence_error")
-            return await self._fail(session_id, progress, f"StateError: {error.message}")
+                await self.state.finish_model(
+                    model_call_id, response, "persistence_error"
+                )
+            return await self._fail(
+                session_id, progress, f"StateError: {error.message}"
+            )
 
         # 先落库再发事件：这样 seq 对得上真实消息，前端时间线不会错位。
         await self.publish(
@@ -378,7 +405,9 @@ class TurnEngine:
         )
 
         if not response.tool_calls:
-            return await self._complete(session_id, progress, response.content, committed=bool(model_call_id))
+            return await self._complete(
+                session_id, progress, response.content, committed=bool(model_call_id)
+            )
         return None
 
     async def _run_open_calls(
@@ -419,10 +448,14 @@ class TurnEngine:
                     from_status=ToolCallStatus.APPROVED,
                     to_status=ToolCallStatus.DISPATCHED,
                 ):
-                    raise ConflictError(f"tool call {call_id} was already dispatched elsewhere")
+                    raise ConflictError(
+                        f"tool call {call_id} was already dispatched elsewhere"
+                    )
                 arguments = self._parse_arguments(call.arguments)
                 if isinstance(arguments, ToolResult):
-                    await self._finish_and_publish(session_id, call, arguments, started=time.monotonic())
+                    await self._finish_and_publish(
+                        session_id, call, arguments, started=time.monotonic()
+                    )
                     continue
                 outcome = await self._execute(session_id, call, arguments, progress)
                 if outcome is not None:
@@ -432,7 +465,9 @@ class TurnEngine:
             # PENDING：先解析参数、校验工具，再决定要不要审批
             arguments = self._parse_arguments(call.arguments)
             if isinstance(arguments, ToolResult):
-                await self._finish_and_publish(session_id, call, arguments, started=time.monotonic())
+                await self._finish_and_publish(
+                    session_id, call, arguments, started=time.monotonic()
+                )
                 continue
             try:
                 self.tools.get(call.tool_name)
@@ -440,12 +475,17 @@ class TurnEngine:
                 await self._finish_and_publish(
                     session_id,
                     call,
-                    ToolResult("error", f"Tool error ({type(error).__name__}): {error.message}"),
+                    ToolResult(
+                        "error", f"Tool error ({type(error).__name__}): {error.message}"
+                    ),
                     started=time.monotonic(),
                 )
                 continue
 
-            if self.approval.requires_approval(call.tool_name, arguments):
+            session = await self.state.load_session(session_id)
+            if getattr(
+                session, "approval_policy", None
+            ) == "always" or self.approval.requires_approval(call.tool_name, arguments):
                 # 审批记录由 ApprovalService 负责（B 的策略/描述扩展点在这里生效）。
                 approval = await self.approval.request(call)
                 await self._set_status(session_id, SessionStatus.WAITING_APPROVAL)
@@ -480,7 +520,11 @@ class TurnEngine:
         return None
 
     async def _execute(
-        self, session_id: str, call: Any, arguments: dict[str, Any], progress: TurnProgress
+        self,
+        session_id: str,
+        call: Any,
+        arguments: dict[str, Any],
+        progress: TurnProgress,
     ) -> TurnOutcome | None:
         started = time.monotonic()
         await self.publish(
@@ -493,11 +537,21 @@ class TurnEngine:
             arguments=arguments,
         )
         try:
-            result = await self.tools.execute(call.id, call.tool_name, arguments)
+            registry = self.tools
+            if getattr(call, "cwd", None) and hasattr(registry, "for_workspace"):
+                cwd = await self.state.execution_directory(session_id)
+                if cwd != call.cwd:
+                    raise ToolError("Workspace changed after tool dispatch")
+                registry = registry.for_workspace(cwd)
+            result = await registry.execute(call.id, call.tool_name, arguments)
         except ToolError as error:
-            result = ToolResult("error", f"Tool error ({type(error).__name__}): {error.message}")
+            result = ToolResult(
+                "error", f"Tool error ({type(error).__name__}): {error.message}"
+            )
         except Exception as error:  # noqa: BLE001 - 工具异常折叠成观察结果
-            result = ToolResult("error", redact(f"Tool error ({type(error).__name__}): {error}"))
+            result = ToolResult(
+                "error", redact(f"Tool error ({type(error).__name__}): {error}")
+            )
 
         await self._finish_and_publish(session_id, call, result, started=started)
         if result.status == "denied":
@@ -522,7 +576,12 @@ class TurnEngine:
     # ------------------------------------------------------------- termination
 
     async def _complete(
-        self, session_id: str, progress: TurnProgress, content: str | None = None, *, committed: bool = False
+        self,
+        session_id: str,
+        progress: TurnProgress,
+        content: str | None = None,
+        *,
+        committed: bool = False,
     ) -> TurnOutcome:
         # 不要用上一次模型调用的中间内容兜底：最后一条 assistant 消息才是权威的最终答复，
         # 否则 outcome/事件/数据库三处内容会不一致。
@@ -571,10 +630,14 @@ class TurnEngine:
     ) -> TurnOutcome:
         unknown = list(turn.notes.get("unknown_calls") or [])
         error = (
-            "Tool result unknown after restart: "
-            + ", ".join(unknown)
-            + "; manual confirmation required"
-        ) if unknown else "Turn is in a failed state; manual confirmation required"
+            (
+                "Tool result unknown after restart: "
+                + ", ".join(unknown)
+                + "; manual confirmation required"
+            )
+            if unknown
+            else "Turn is in a failed state; manual confirmation required"
+        )
         await self.publish(
             EventType.TURN_FAILED,
             session_id,
@@ -654,15 +717,21 @@ class TurnEngine:
             )
         return session
 
-    async def _set_status(self, session_id: str, status: SessionStatus, reason=None) -> None:
+    async def _set_status(
+        self, session_id: str, status: SessionStatus, reason=None
+    ) -> None:
         try:
-            fields = {"finish_reason":reason} if reason and hasattr(self.state,"start_turn") else {}
+            fields = (
+                {"finish_reason": reason}
+                if reason and hasattr(self.state, "start_turn")
+                else {}
+            )
             await self.state.update_session(session_id, status=status.value, **fields)
         except StateError:
             # 会话已经进入硬终态（例如并发恢复把它判了 failed）：不再覆盖。
             return
 
-    def _load_agents_once(self, session_id: str) -> Any | None:
+    async def _load_agents_once(self, session_id: str) -> Any | None:
         """每个会话只读一次 AGENTS.md（进程内缓存）。
 
         每轮/每步重读会把"可能变化的文件内容"拼进 system prefix，直接击穿 prefix
@@ -671,13 +740,19 @@ class TurnEngine:
         """
         if self.agents is None or self.config.workspace is None:
             return None
-        document = self._agent_documents.get(session_id)
+        cwd = self.config.workspace
+        if hasattr(self.state, "execution_directory"):
+            cwd = Path(await self.state.execution_directory(session_id) or cwd)
+        key = (session_id, cwd)
+        document = self._agent_documents.get(key)
         if document is None:
-            document = self.agents.load(self.config.workspace)
-            self._agent_documents[session_id] = document
+            document = self.agents.load(cwd)
+            self._agent_documents[key] = document
         return document
 
-    def _build_prefix(self, document: Any | None) -> tuple[list[dict[str, Any]], str | None]:
+    def _build_prefix(
+        self, document: Any | None
+    ) -> tuple[list[dict[str, Any]], str | None]:
         system = self.config.system_prompt
         version = getattr(document, "version", None)
         content = getattr(document, "content", None)
@@ -690,7 +765,9 @@ class TurnEngine:
     ) -> None:
         """记录前缀哈希：prefix 变了（system 提示/AGENTS.md/工具集）缓存就失效。"""
         digest = hashlib.sha256()
-        digest.update(json.dumps(prefix, ensure_ascii=False, sort_keys=True).encode("utf-8"))
+        digest.update(
+            json.dumps(prefix, ensure_ascii=False, sort_keys=True).encode("utf-8")
+        )
         digest.update(
             json.dumps(
                 [dict(tool) for tool in self.tools.schemas],
@@ -722,7 +799,9 @@ class TurnEngine:
                 return await self._message_seq(session_id, call.message_id)
         return 0
 
-    async def _wire_messages(self, session_id: str) -> tuple[list[dict[str, Any]], list[tuple[int, str, str]]]:
+    async def _wire_messages(
+        self, session_id: str
+    ) -> tuple[list[dict[str, Any]], list[tuple[int, str, str]]]:
         messages = await self.state.list_messages(session_id)
         calls_by_message: dict[str, list[Any]] = defaultdict(list)
         for call in await self.state.list_tool_calls(session_id):
@@ -776,5 +855,7 @@ class TurnEngine:
         except (TypeError, ValueError) as error:
             return ToolResult("error", f"Tool error ({type(error).__name__}): {error}")
         if not isinstance(arguments, dict):
-            return ToolResult("error", "Tool error (TypeError): Tool arguments must be a JSON object")
+            return ToolResult(
+                "error", "Tool error (TypeError): Tool arguments must be a JSON object"
+            )
         return arguments

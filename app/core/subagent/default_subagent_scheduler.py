@@ -24,14 +24,12 @@ import asyncio
 import json
 from typing import Any, Mapping, Sequence
 
-from app.core.model_tracking import tracked_completion
 from app.common.api.llm_provider import CompletionRequest, LLMProvider
 from app.common.api.subagent_scheduler import (
     SubagentResult,
     SubagentRunStatus,
     SubagentRunStore,
     SubagentRunView,
-    SubagentScheduler,
     SubagentTask,
 )
 from app.common.api.tool import Tool, ToolResult
@@ -40,6 +38,7 @@ from app.common.event.agent_event import AgentEvent
 from app.common.event.event_publisher import EventPublisher
 from app.common.event.event_type import EventType
 from app.common.exception import NotFoundError, ToolError
+from app.core.model_tracking import tracked_completion
 from app.core.subagent.delegation_policy import DelegationPolicy
 from app.core.subagent.subagent_context import SubagentContext
 from app.core.subagent.subagent_result_merger import result_json
@@ -52,7 +51,9 @@ claim approval, and do not invent results. When finished, reply with a short sum
 grounded in the tool results.
 """
 
-_SENSITIVE_DENIED = "Subagent cannot perform this operation: only read-only tools are permitted."
+_SENSITIVE_DENIED = (
+    "Subagent cannot perform this operation: only read-only tools are permitted."
+)
 
 
 class _ScopedToolRegistry:
@@ -114,7 +115,6 @@ class DefaultSubagentScheduler:
             task.allowed_tools,
             [schema["function"]["name"] for schema in self.tools.schemas],
         )
-        scoped = _ScopedToolRegistry(self.tools, allowed)
 
         async with self._semaphore:
             view = await self.run_store.save_run(
@@ -123,7 +123,12 @@ class DefaultSubagentScheduler:
                 parent_task_id=task.parent_call_id,
                 status=SubagentRunStatus.RUNNING.value,
                 context_json=json.dumps(
-                    {"prompt": task.prompt, "allowed_tools": list(allowed), "depth": task.depth},
+                    {
+                        "prompt": task.prompt,
+                        "allowed_tools": list(allowed),
+                        "depth": task.depth,
+                        "agent_name": task.context.get("agent_name", task.id),
+                    },
                     ensure_ascii=False,
                 ),
             )
@@ -137,7 +142,12 @@ class DefaultSubagentScheduler:
                     task_id=task.id,
                     prompt=task.prompt,
                 )
-                result = await self._run(task, scoped, view.id)
+                registry = self.tools
+                if getattr(view, "cwd", None) and hasattr(registry, "for_workspace"):
+                    registry = registry.for_workspace(view.cwd)
+                result = await self._run(
+                    task, _ScopedToolRegistry(registry, allowed), view.id
+                )
             except asyncio.CancelledError:
                 # 取消可能发生在 started 事件发布期间：必须在这里收敛，否则 store 行
                 # 会永久停在 running（只能靠 recover_unknown 事后清理）。
@@ -248,12 +258,22 @@ class DefaultSubagentScheduler:
 
         while not context.iteration_exhausted():
             response, _ = await tracked_completion(
-                self.run_store, task.parent_session_id, self.provider,
+                self.run_store,
+                task.parent_session_id,
+                self.provider,
                 CompletionRequest(
                     prefix=prefix,
                     messages=context.to_wire(),
                     tools=tools.schemas,
-                ), run_id=run_id,
+                ),
+                run_id=run_id,
+                snapshot={
+                    "token_budget": context.token_budget,
+                    "strategy": "subagent-read-only-v1",
+                    "selection_json": json.dumps(
+                        {"subagent_messages": len(context.messages)}
+                    ),
+                },
             )
             context.add_model_response(response)
             if self.policy.budget_exceeded(context.tokens):
@@ -270,14 +290,23 @@ class DefaultSubagentScheduler:
                 )
 
             for call in response.tool_calls:
+                trace = getattr(self.run_store, "subagent_tool_event", None)
+                if trace:
+                    await trace(run_id, call.id, call.name, "started")
                 arguments = self._parse_arguments(call.arguments)
                 if isinstance(arguments, ToolResult):
+                    if trace:
+                        await trace(run_id, call.id, call.name, "error")
                     context.add_tool_result(call.id, arguments)
                     continue
                 try:
                     result = await tools.execute(call.id, call.name, arguments)
                 except ToolError as error:
-                    result = ToolResult("error", f"Tool error ({type(error).__name__}): {error.message}")
+                    result = ToolResult(
+                        "error", f"Tool error ({type(error).__name__}): {error.message}"
+                    )
+                if trace:
+                    await trace(run_id, call.id, call.name, result.status)
                 context.add_tool_result(call.id, result)
                 if result.status == "denied":
                     return self._failed(run_id, context, "subagent tool denied")
@@ -301,10 +330,14 @@ class DefaultSubagentScheduler:
         except (TypeError, ValueError) as error:
             return ToolResult("error", f"Tool error ({type(error).__name__}): {error}")
         if not isinstance(value, dict):
-            return ToolResult("error", "Tool error (TypeError): arguments must be a JSON object")
+            return ToolResult(
+                "error", "Tool error (TypeError): arguments must be a JSON object"
+            )
         return value
 
-    async def _publish(self, event_type: EventType, session_id: str, **payload: Any) -> None:
+    async def _publish(
+        self, event_type: EventType, session_id: str, **payload: Any
+    ) -> None:
         event = AgentEvent(type=event_type, session_id=session_id, payload=payload)
         try:
             await self.events.publish(event)
