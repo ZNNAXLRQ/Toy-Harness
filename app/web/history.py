@@ -311,6 +311,7 @@ def public_turn(row, private_values: Sequence[str] = ()) -> dict[str, Any]:
         "id": row.id,
         "session_id": row.session_id,
         "turn_no": row.turn_no,
+        "workspace_id": getattr(row, "workspace_id", None),
         "status": row.status,
         "started_at": row.started_at,
         "finished_at": row.finished_at,
@@ -355,6 +356,10 @@ def public_tool_call(row, private_values: Sequence[str] = ()) -> dict[str, Any]:
         "approval_id": getattr(row, "approval_id", None),
         "approval_status": getattr(row, "approval_status", None),
         "error_code": getattr(row, "error_code", None),
+        "error_message": public_text(row.error_message, private_values) if getattr(row, "error_message", None) else None,
+        "exit_code": getattr(row, "exit_code", None),
+        "risk_level": getattr(row, "risk_level", None),
+        "is_truncated": getattr(row, "is_truncated", None),
         "created_at": row.created_at,
         "finished_at": getattr(row, "finished_at", None),
         "duration_ms": getattr(row, "duration_ms", None),
@@ -534,10 +539,10 @@ class WebState:
     def default_workspace(self):
         return self.call("default_workspace")
 
-    def register_workspace(self, path, name=None):
+    def register_workspace(self, path, name=None, *, create=False):
         """Register one directory below the launch root (repeat is idempotent)."""
 
-        return self.call("register_workspace", path, name=name)
+        return self.call("register_workspace", path, name=name, create=create)
 
     def rename_workspace(self, workspace_id, name):
         return self.call("rename_workspace", workspace_id, name)
@@ -782,8 +787,8 @@ class WebState:
     def tool_history(self, session_id):
         return self.call("list_tool_history", session_id)
 
-    def events(self, session_id, *, after_event_seq=0, limit=DEFAULT_PAGE):
-        return self.call("list_events", session_id, after_event_seq, _page(limit))
+    def events(self, session_id, *, after_event_seq=0, limit=DEFAULT_PAGE, turn_id=None):
+        return self.call("list_events", session_id, after_event_seq, _page(limit), turn_id=turn_id)
 
     def turns(self, session_id, *, after_turn_no=0, limit=DEFAULT_PAGE):
         return self.call("list_turns", session_id, after_turn_no=after_turn_no,
@@ -838,12 +843,26 @@ class WebState:
         skills = _json(getattr(resume, "skills_json", None))
         # Session-level values cannot establish which turn produced the hash.
         # Legacy/incomplete records remain browsable without inventing context.
+        automatic = []
+        for write in self.call("automatic_writes", session_id):
+            info = _json(write.detail)
+            if not isinstance(info, dict) or not isinstance(info.get("public_call_id"), str):
+                continue
+            automatic.append({
+                "checkpoint_id": write.checkpoint_id, "turn_id": write.turn_id,
+                "call_id": info["public_call_id"], "permission": write.permission,
+                "target": info.get("public_file_path"), "created_at": write.created_at,
+            })
+        restored = {item.call_id for item in self.list_compensations(session_id)
+                    if item.status == "reverted"}
         recorded = (getattr(resume, "session_id", None) == session_id
                     and isinstance(version, str) and bool(version)
                     and isinstance(prefix_hash, str) and bool(prefix_hash)
                     and isinstance(skills, list)
                     and all(isinstance(name, str) for name in skills))
+        latest = self.call("latest_context", session_id)
         return {
+            "latest_context": vars(latest) if latest else None,
             "project_context": {
                 "agents_md_version": public_data(version, private_values) if recorded else None,
                 "prefix_hash": public_data(prefix_hash, private_values) if recorded else None,
@@ -859,7 +878,9 @@ class WebState:
             "turns": [public_turn(item, private_values) for item in self.turns(session_id)],
             "messages": [public_message(item, private_values)
                          for item in self.messages(session_id)],
-            "tool_calls": [public_tool_call(item, private_values)
+            "automatic_writes": automatic,
+            "tool_calls": [{**public_tool_call(item, private_values),
+                            **({"reverted": True} if item.id in restored else {})}
                            for item in self.tool_history(session_id)],
             "events": [public_event(item, private_values)
                        for item in self.events(session_id, limit=MAX_PAGE)],
@@ -882,8 +903,16 @@ class PersistentTurnRecorder:
         self.last_finish_reason = None
         self._finished = False
 
-    def begin_model(self):
-        return self.state.begin_model(self.session_id, self.provider, self.model)
+    def requirements(self):
+        turn = self.state.find_turn(self.run_id)
+        return self.state.call("load_requirements", self.session_id, version=turn.requirements_version)
+
+    def blocked_context(self, snapshot):
+        self.state.call("record_blocked_context", self.session_id, self.run_id, snapshot)
+
+    def begin_model(self, snapshot=None):
+        return self.state.call("begin_model", self.session_id, self.provider, self.model,
+                               snapshot=snapshot)
 
     def fail_model(self, model_call_id: str) -> None:
         try:
@@ -1107,6 +1136,9 @@ class SqliteSubagentRunStore:
             created_at=row.created_at,
             updated_at=getattr(row, "finished_at", None) or row.created_at,
         )
+
+    def tool_event(self, run_id, call_id, name, status):
+        self.state.call("subagent_tool_event", run_id, call_id, name, status)
 
     def save_run(self, run_id, session_id, *, parent_task_id=None, status="running",
                  context_json=None):

@@ -28,6 +28,29 @@ function ensureProjectEnvironment() {
 
 ensureProjectEnvironment();
 
+test('parent replies stay ordered and searchable within one turn across approval and reload', async () => {
+  const { turnsFromServerDetail, mergeTurnViews } = await import('../../static/js/session-history.js');
+  const { sessionTurnMatches } = await import('../../static/js/session-search.js');
+  const detail = {
+    turns: [{ id: 'parent', status: 'waiting_approval' }],
+    messages: [
+      ['user', '测试工具'], ['assistant', '第一份报告'], ['tool', '内部结果'],
+      ['assistant', '  '], ['assistant', '第二份报告'], ['summary', '内部摘要'],
+    ].map(([role, content]) => ({ turn_id: 'parent', role, content })),
+  };
+  const [paused] = turnsFromServerDetail(detail);
+  assert.deepEqual(paused.earlierResponses, ['第一份报告', '第二份报告']);
+  assert.match(paused.response, /等待审批/);
+  detail.turns[0].status = 'completed';
+  detail.messages.push({ turn_id: 'parent', role: 'assistant', content: '最终汇总' });
+  const turns = mergeTurnViews(turnsFromServerDetail(detail), [paused]);
+  assert.equal(turns.length, 1);
+  assert.deepEqual(turns[0].earlierResponses, paused.earlierResponses);
+  assert.equal(turns[0].response, '最终汇总');
+  assert.ok(sessionTurnMatches(turns[0], '第一份报告'));
+  assert.ok(!sessionTurnMatches(turns[0], '内部摘要'));
+});
+
 test('each HTML document owns one stylesheet and works as a static navigation target', async () => {
   for (const [dir, ext] of [['html', 'html'], ['css', 'css']]) {
     assert.deepEqual((await readdir(new URL(`${dir}/`, root))).filter((name) => name.endsWith(`.${ext}`)).sort(),
@@ -36,6 +59,7 @@ test('each HTML document owns one stylesheet and works as a static navigation ta
   for (const page of pages) {
     const html = await readFile(new URL(`html/${page}.html`, root), 'utf8');
     const css = await readFile(new URL(`css/${page}.css`, root), 'utf8');
+    assert.doesNotMatch(html, /id="session-select"|<header class="masthead">(?:(?!<\/header>)[\s\S])*<select\b/, page);
     assert.match(html, /<main\b[^>]*>[\s\S]*<h1\b[^>]*>[^<]+<\/h1>[\s\S]*<section\b/);
     assert.doesNotMatch(html, /<style\b|\s(?:style|on[\w-]+)\s*=|javascript\s*:/i);
     assert.ok(css.startsWith('@import "sidebar.css";'));
@@ -129,7 +153,7 @@ test('session detail keeps the history switcher, one title-row chat link and no 
   assert.equal((html.match(/class="card panel/g) ?? []).length, 2, 'current session and workspace cards only');
 });
 
-test('session detail and settings manage the server workspace registry', async () => {
+test('session detail manages the server workspace registry', async () => {
   const sessionsHtml = await readFile(new URL('html/sessions.html', root), 'utf8');
   const settingsHtml = await readFile(new URL('html/settings.html', root), 'utf8');
   for (const id of ['workspace-runtime', 'workspace-precedence', 'workspace-source-badge']) {
@@ -141,10 +165,11 @@ test('session detail and settings manage the server workspace registry', async (
     'workspace-select', 'workspace-rename-form', 'workspace-rename',
     'workspace-set-default', 'workspace-clear-default', 'workspace-list',
     'workspace-status', 'workspace-runtime', 'workspace-precedence']) {
-    assert.match(settingsHtml, new RegExp(`id="${id}"`), `settings.html exposes ${id}`);
+    assert.match(sessionsHtml, new RegExp(`id="${id}"`), `sessions.html exposes ${id}`);
+    assert.doesNotMatch(settingsHtml, new RegExp(`id="${id}"`));
   }
-  assert.match(settingsHtml, /服务端/);
-  assert.match(settingsHtml, /默认工作区/);
+  assert.match(sessionsHtml, /服务端/);
+  assert.match(sessionsHtml, /默认工作区/);
 
   const js = await readFile(new URL('js/web-app.js', root), 'utf8');
   const service = await readFile(new URL('js/web-service.js', root), 'utf8');
@@ -222,6 +247,24 @@ test('server history is authoritative while tab history stays view-only', async 
   assert.equal(merged[2].id, 'turn-live');
   assert.equal(serverTitleSource('Plan release checklist', detail), 'auto');
   assert.equal(serverTitleSource('Manual name', detail), 'manual');
+});
+
+test('durable history keeps the latest operation and identifies the denied subagent tool', async () => {
+  const { mergeTurnViews, turnsFromServerDetail } = await import('../../static/js/session-history.js');
+  const { projectTurnOperations } = await import('../../static/js/operation-model.js');
+  const turns = turnsFromServerDetail({
+    turns: [{ id: 'r', started_at: 1000, status: 'failed', finish_reason: 'Tool approval denied' }],
+    messages: [{ role: 'user', turn_id: 'r', content: 'check files' },
+      { role: 'tool', turn_id: 'r', tool_call_id: 'a', content: JSON.stringify({status:'error',
+        result:'Subagent can only use tools enabled in this turn.'}) }],
+    tool_calls: [{ id: 'a', turn_id: 'r', tool_name: 'delegate_task', status: 'failed',
+      arguments: { tools: ['list_files', 'search_files'] } }],
+    events: [{ run_id: 'r', kind: 'tool_failed', tool_call_id: 'a', seq: 1 }],
+  });
+  const merged = mergeTurnViews(turns, [{ id: 'temp', status: 'running', prompt: 'check files', created_at: 990 }]);
+  assert.equal(merged.length, 1);
+  assert.match(merged[0].failure, /search_files/);
+  assert.match(projectTurnOperations('s', merged[0])[0].failure, /search_files/);
 });
 
 test('first-prompt summary is deterministic, single-line and bounded', async () => {

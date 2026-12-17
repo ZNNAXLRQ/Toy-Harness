@@ -1,5 +1,6 @@
 """Install the canonical schema and backfill only facts recoverable from old history."""
 
+import os
 import sqlite3
 from contextlib import closing
 from uuid import uuid4
@@ -87,51 +88,29 @@ def migrate(db, path, schema):
                 yield statement
                 statement = ""
 
-    def additive_statements():
-        """The additive part of the schema introduced after database version 2.
+    def upgraded():
+        # Upstream v3 and Web v3 share a version but only Web has path keys.
+        return (db.execute("PRAGMA user_version").fetchone()[0] == 3
+                and db.execute("SELECT 1 FROM sqlite_master WHERE name='workspace_keys_v3'").fetchone())
 
-        Version 2 databases predate the workspace registry and the write
-        compensation ledger.  Keep their version and history untouched, but
-        apply the idempotent DDL so manually initialised and upgraded
-        databases converge on the same tables.
-        """
-
-        tokens = ("workspaces", "one_default_workspace", "compensations",
-                  "rollback_actions")
-        for statement in statements():
-            lowered = statement.lower()
-            if any(token in lowered for token in tokens):
-                yield statement
-
-    def ensure_additive():
-        with db:
-            db.execute("BEGIN IMMEDIATE")
-            if db.execute("PRAGMA user_version").fetchone()[0] != 2:
-                return
-            for statement in additive_statements():
-                db.execute(statement)
-
+    if upgraded():
+        return
     version = db.execute("PRAGMA user_version").fetchone()[0]
     existing = {
         r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")
     }
-    if version == 2:
-        if existing and not {"sessions", "messages", "tool_calls", "approvals"} <= existing:
-            raise StateError("Unrecognized database")
-        ensure_additive()
-        return
-    if version not in (0, 1):
+    if version not in (0, 1, 2, 3):
         raise StateError(f"Unsupported database version {version}")
     if existing:
         if not {"sessions", "messages", "tool_calls", "approvals"} <= existing:
             raise StateError("Unrecognized database")
-        backup = path.with_name(f"{path.name}.{uuid4().hex}.pre-v2.bak")
+        backup = path.with_name(f"{path.name}.{uuid4().hex}.pre-v3.bak")
         with closing(sqlite3.connect(backup)) as target:
             db.backup(target)
     # executescript implicitly commits pending transactions. Execute complete statements separately.
     with db:
         db.execute("BEGIN IMMEDIATE")
-        if db.execute("PRAGMA user_version").fetchone()[0] == 2:
+        if upgraded():
             return
         if existing:
             with closing(sqlite3.connect(":memory:")) as template:
@@ -147,7 +126,20 @@ def migrate(db, path, schema):
                     ):
                         if name not in columns:
                             db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {kind}")
+            db.execute("DROP VIEW IF EXISTS v_tool_history")
         for statement in statements():
             db.execute(statement)
-        if existing:
+        if existing and "turns" not in existing and version < 2:
             backfill(db)
+        db.execute("UPDATE workspaces SET path=coalesce(path,root_path), "
+                   "root_path=coalesce(root_path,path), is_default=coalesce(is_default,0)")
+        keys = {}
+        for wid, path in db.execute("SELECT id,path FROM workspaces").fetchall():
+            key = os.path.normcase(os.path.normpath(path))
+            db.execute("UPDATE workspaces SET path_key=? WHERE id=?", (key, wid))
+            keys[key] = wid
+        for table in ("sessions", "turns", "checkpoints"):
+            for (cwd,) in db.execute(f"SELECT DISTINCT cwd FROM {table} WHERE workspace_id IS NULL AND cwd IS NOT NULL").fetchall():
+                wid = keys.get(os.path.normcase(os.path.normpath(cwd)))
+                if wid:
+                    db.execute(f"UPDATE {table} SET workspace_id=? WHERE cwd=? AND workspace_id IS NULL", (wid, cwd))

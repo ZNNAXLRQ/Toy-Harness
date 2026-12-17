@@ -16,11 +16,7 @@
   --warn: #fff0da;
   --risk: #fae5e6;
 }
-.delegation-grid { grid-template-columns: minmax(0, 1.67fr) minmax(0, 1fr); }
-.stack.side-panels { align-content: stretch; grid-template-rows: minmax(min-content, 1.42fr) minmax(min-content, 1fr); gap: 16px; }
-#subagent-list { position: relative; margin: 0 0 0 30px; border-left: 2px solid var(--line); padding: 24px 0 6px 22px; }
-#subagent-list .item { position: relative; }
-#subagent-list .item::before { content: ''; width: 23px; border-top: 2px solid var(--line); position: absolute; top: 26px; left: -24px; }
+.delegation-grid { grid-template-columns: minmax(0, 1.05fr) minmax(0, 1fr); align-items: start; }
 #subagent-list .actions { justify-content: flex-end; }
 *, *::before, *::after { box-sizing: border-box; }
 [hidden] { display: none !important; }
@@ -181,3 +177,19 @@ label.field:has(> select:empty) { display: none; }
   .panel, .chat-panel { padding: 14px; }
   .actions > a:not(.button), #session-list a, .operation-item .row-head > a { min-height: 34px; }
 }
+
+.delegation-grid .stack.side-panels { grid-template-rows: auto auto; align-content: start; }
+#subagent-detail { margin-top: 12px; }
+#subagent-list:has(> .empty) { margin: 0; padding: 0; border: 0; }
+.side-panels section:has(#subagent-results > .empty) { display: none; }
+
+#subagent-list .row-target { text-align: left; line-height: 1.55; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+#page #subagent-list article:has([aria-pressed=true]) { background: #eff5fc; box-shadow: inset 3px 0 #57799d; }
+.agent-meta { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 6px; }
+#subagent-detail { display: grid; gap: 10px; }
+#subagent-detail > .row-head strong { flex: 1 1 180px; overflow-wrap: anywhere; }
+#subagent-results { margin-top: 12px; overflow-wrap: anywhere; }
+@media (min-width: 1050px) {
+  .delegation-grid .side-panels { position: sticky; top: 16px; max-height: calc(100dvh - 32px); overflow: auto; }
+}
+@media (max-width: 1049px) { .delegation-grid { grid-template-columns: minmax(0, 1fr); } }

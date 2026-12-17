@@ -531,17 +531,17 @@ test('browser: real Web lifecycle, search navigation, current-session settings a
 
 
   await navigate(`/html/settings.html?mode=web&session=${encodeURIComponent(sessionId)}`, 'settings');
-  assert.match(await text('#current-session-summary'), new RegExp(sessionId));
+  assert.doesNotMatch(await text('#current-session-summary'), /会话名称|名称来源|会话 ID/);
   assert.match(await text('#current-session-summary'), /2/);
   await evaluate('document.querySelector("#current-session-name").value = "renamed session"; document.querySelector("#current-session-form").requestSubmit()');
-  await until(() => text('#current-session-summary').then((value) => value.includes('renamed session')), 'session renamed');
-  assert.match(await text('#current-session-summary'), /手动重命名/);
+  await until(() => text('#current-session-status').then((value) => value.includes('已保存')), 'session renamed');
+  assert.doesNotMatch(await text('#current-session-summary'), /名称来源|renamed session/);
   assert.equal(await evaluate('JSON.parse(sessionStorage.getItem("toy-harness.web.sessions.v3")).web[0].title_source'), 'manual');
   assert.equal(await evaluate('JSON.parse(sessionStorage.getItem("toy-harness.web.sessions.v3")).web[0].title'), 'renamed session');
   await run('Page.reload');
   await ready('settings');
-  assert.match(await text('#current-session-summary'), /renamed session/);
-  assert.match(await text('#current-session-summary'), /手动重命名/);
+  assert.equal(await evaluate('document.querySelector("#current-session-name").value'), 'renamed session');
+  assert.doesNotMatch(await text('#current-session-summary'), /名称来源|renamed session/);
 
   // Global workspace search uses the compact operation-style result capsule:
   // name, type, status and owning session in one focusable link.
@@ -587,7 +587,7 @@ test('browser: real Web lifecycle, search navigation, current-session settings a
   await evaluate('document.querySelector(".sidebar-foot").click()');
   await ready('settings');
   assert.match(await evaluate('location.search'), new RegExp(`session=${encodeURIComponent(sessionId)}`));
-  assert.match(await text('#current-session-summary'), /renamed session/);
+  assert.equal(await evaluate('document.querySelector("#current-session-name").value'), 'renamed session');
   assert.equal(await evaluate('JSON.parse(sessionStorage.getItem("toy-harness.web.sessions.v3")).web[0].title'), 'second real message');
   assert.equal(await evaluate('JSON.parse(sessionStorage.getItem("toy-harness.web.sessions.v3")).web[1].title'), 'renamed session');
   assert.doesNotMatch(await text('body'), /demo|演示/i);
@@ -932,16 +932,22 @@ test('browser: workspace registry, default and explicit roots decide session dir
   const beta = join(launchWorkspace, 'beta');
   await mkdir(alpha, { recursive: true });
   await mkdir(beta, { recursive: true });
-  await navigate(`/html/settings.html?mode=web&session=${encodeURIComponent(firstId)}`, 'settings');
-  await evaluate('document.querySelector("#runtime-tab").click()');
-  await until(() => evaluate('document.querySelector("#runtime-panel").checkVisibility()'), 'runtime tab');
-  assert.match(await text('#workspace-runtime'), /服务端/);
+  await navigate(`/html/sessions.html?mode=web&session=${encodeURIComponent(firstId)}`, 'sessions');
+  assert.equal(await evaluate('document.querySelector("#workspace-register-form").checkVisibility()'), true);
+  assert.match(await text('#workspace-runtime'), /实际运行目录/);
+  assert.doesNotMatch(await text('#workspace-runtime'), /登记路径/);
+  assert.match(await text('#workspace-source-badge'), /服务端/);
+  assert.equal(await evaluate('document.querySelector("#session-summary").checkVisibility()'), true);
   assert.match(await text('#workspace-precedence'), /默认工作区/);
   const registerWorkspace = async (path, name) => evaluate(`(() => {
     document.querySelector('#workspace-path').value = ${json(path)};
     document.querySelector('#workspace-name').value = ${json(name)};
     document.querySelector('#workspace-register-form').requestSubmit();
   })()`);
+  await evaluate(`document.querySelector('#workspace-path').value = 'Project';
+    document.querySelector('#workspace-create').click()`);
+  await until(() => text('#workspace-list').then((value) => value.includes('Project')), 'new folder registered');
+  assert.ok((await api('/api/workspaces')).workspaces.some(row => row.name === 'Project' && row.available));
   await registerWorkspace('alpha', 'Alpha workspace');
   await until(() => text('#workspace-list').then((value) => value.includes('Alpha workspace')), 'alpha registered');
   await registerWorkspace('beta', 'Beta workspace');
@@ -1061,9 +1067,9 @@ test('browser: workspace registry, default and explicit roots decide session dir
 
   // Clearing the server default changes only new sessions; existing sessions
   // keep the directory fixed at creation.
-  await navigate('/html/settings.html?mode=web&session=__none__', 'settings');
-  await evaluate('document.querySelector("#runtime-tab").click()');
-  await until(() => evaluate('document.querySelector("#runtime-panel").checkVisibility()'), 'runtime tab');
+  await navigate('/html/sessions.html?mode=web', 'sessions');
+  assert.equal(await evaluate('document.querySelector("#session-empty").checkVisibility()'), true);
+  assert.equal(await evaluate('document.querySelector("#workspace-register-form").checkVisibility()'), true);
   await evaluate('document.querySelector("#workspace-clear-default").click()');
   await until(async () => (await api('/api/workspaces')).workspaces
     .every((row) => row.default === false), 'default workspace cleared');
@@ -1158,6 +1164,13 @@ test('browser: real approval queue survives refresh, resumes once and records de
   await navigate(`/html/approvals.html?mode=web&session=${encodeURIComponent(sessionId)}`, 'approvals');
   await until(() => evaluate(`document.querySelectorAll('#approval-list [data-approval-id]').length === 1`), 'approval row');
   assert.match(await text('#approval-list'), /write_file/);
+  assert.equal(await evaluate(`(() => {
+    const card = document.querySelector('#approval-list article');
+    card.scrollIntoView({ block: 'center' });
+    const r = card.getBoundingClientRect();
+    const hit = document.elementFromPoint(r.right - 8, r.top + r.height / 2);
+    return hit === card.querySelector('a.row-target') && hit.href.includes('approvals.html');
+  })()`), true, 'approval card padding opens details, never approves');
   assert.equal(await evaluate('document.querySelector("#approval-list [data-approval-id]").dataset.status'), 'pending');
 
   // Refresh is a new page load; the real process queue must still be there.
@@ -1240,6 +1253,9 @@ test('browser: real subagent delegation streams, shows the summary and re-querie
   await until(() => evaluate('document.querySelector(\'input[aria-label="delegate_task 工具开关"]\') !== null'), 'delegate toggle');
   assert.match(await text('#tool-list'), /可委派/);
   assert.match(await text('#tool-list'), /仅父轮/);
+  assert.doesNotMatch(await text('#tool-list'), /服务端已关闭/);
+  assert.match(await text('#unavailable-list'), /服务端已关闭网络访问/);
+  assert.match(await text('#unavailable-list'), /服务端已关闭本机命令执行/);
   await evaluate('document.querySelector(\'input[aria-label="delegate_task 工具开关"]\').click()');
   assert.equal(await evaluate(`JSON.parse(localStorage.getItem('toy-harness.web.tools.v1')).includes('delegate_task')`), true);
 
@@ -1251,6 +1267,10 @@ test('browser: real subagent delegation streams, shows the summary and re-querie
     'subagent summary in operations');
   const sessionId = await evaluate('document.querySelector("#session-history a").dataset.sessionId');
   assert.ok(sessionId);
+  const detail = await (await fetch(`${origin}/api/sessions/${encodeURIComponent(sessionId)}`)).json();
+  const expectedReplies = detail.messages.filter(m => m.role === 'assistant' && m.content.trim()).map(m => m.content);
+  const parentReplies = () => evaluate(`[...document.querySelectorAll('#chat-stream .update .message-text')].map(n => n.textContent.trim())`);
+  assert.deepEqual(await parentReplies(), expectedReplies);
 
   await navigate(`/html/subagents.html?mode=web&session=${encodeURIComponent(sessionId)}`, 'subagents');
   await until(() => evaluate('document.querySelectorAll("#subagent-list [data-subagent-run-id]").length === 1'),
@@ -1259,7 +1279,8 @@ test('browser: real subagent delegation streams, shows the summary and re-querie
   assert.ok(runId);
   assert.equal(await evaluate('document.querySelector("#subagent-list [data-subagent-run-id]").dataset.status'), 'success');
   assert.match(await text('#subagent-list'), /Review the workspace/);
-  assert.match(await text('#subagent-list'), /授权工具：read_file、list_files/);
+  assert.match(await text('#subagent-detail'), /read_file、list_files/);
+  assert.ok(await evaluate('document.querySelector("#subagent-list .queue-workspace .queue-session .queue-group .queue-heading h3").textContent.includes("delegate a background review")'));
   assert.match(await text('#subagent-list'), /12 tokens · 2 步/);
   assert.match(await text('#subagent-results'), /Offline subagent review complete\./);
   await until(() => text('#subagent-detail').then((value) => value.includes('授权工具')), 'selected subagent detail');
@@ -1276,6 +1297,10 @@ test('browser: real subagent delegation streams, shows the summary and re-querie
     'subagent row after refresh');
   assert.equal(await evaluate('document.querySelector("#subagent-list [data-subagent-run-id]").dataset.subagentRunId'), runId);
   assert.equal(await evaluate('document.querySelector("#subagent-list [data-subagent-run-id]").dataset.status'), 'success');
+  await navigate(`/html/index.html?mode=web&session=${encodeURIComponent(sessionId)}`, 'chat');
+  assert.match(await text('#operation-stream .agent-report .markdown'), /Offline subagent review complete/);
+  assert.deepEqual(await parentReplies(), expectedReplies);
+  assert.equal(await evaluate('document.querySelectorAll("#chat-stream .message:not(.update)").length'), 1);
   // A second session that never delegates must not inherit session A's run when
   // the scope is switched to the current session: list, results and detail are
   // all rendered from the same filtered rows.
@@ -1464,7 +1489,7 @@ uvicorn.run(create_app(a.workspace, offline=True, fake_provider_factory=provider
   const next = await offlineServer(t, { database: first.database, workspace: first.workspace, port: first.port });
   await look(successHref, 'checkpoints', next.origin);
   assert.match(await text('#rollback-result'), /回滚成功/);
-  assert.equal(await current(), secondWrite);
+  assert.equal(await evaluate(`document.querySelector('${points}[data-checkpoint-id="${secondWrite}"]')`), null);
   await look(auditHref, 'audit', next.origin);
   assert.match(await text('#audit-list'), new RegExp(rollback));
   assert.equal(await href('#audit-list a'), partialHref);
@@ -1676,6 +1701,10 @@ uvicorn.run(create_app(a.workspace, offline=True, fake_provider_factory=lambda: 
   assert.ok((await text('#audit-list')).includes(rollbackId));
   assert.equal(new URL(await href('#audit-list a'), first.origin).searchParams.get('checkpoint'), pointId);
 
+  await look(scoped('approvals'), 'approvals');
+  assert.equal(await evaluate(`document.querySelectorAll('${approvalRow}').length`), 0);
+  await look(scoped('checkpoints'), 'checkpoints');
+  assert.equal(await evaluate(`document.querySelectorAll('[data-checkpoint-id="${pointId}"]').length`), 0);
   await look(scoped('tools'), 'tools');
   await click(tool('write_file'));
   await click(tool('delegate_task'));
@@ -1826,6 +1855,9 @@ test('browser: refresh restores the latest round and queue deep links target ope
     turns: new Set([...document.querySelectorAll('#chat-stream [data-turn-id]')].map((node) => node.dataset.turnId)).size,
   })`);
   assert.equal(chatLayout.turns, 2);
+  assert.deepEqual(await evaluate(`[...document.querySelectorAll('#chat-stream .message')].map(node => node.dataset.turnRegion)`),
+    ['history', 'history', 'current', 'current']);
+  assert.equal(await evaluate("document.querySelectorAll('#chat-stream .turn-label').length"), 0);
   assert.equal(chatLayout.history, 2, 'previous round has a prompt and an answer in its history region');
   assert.equal(chatLayout.current, 2, 'the waiting round keeps its prompt and status answer in the current region');
 
@@ -1889,6 +1921,10 @@ test('browser: refresh restores the latest round and queue deep links target ope
     .filter((row) => row.dataset.requiresApproval !== 'false').length`), 0,
   'every ordinary row is a plain operation');
 
+  assert.deepEqual(await evaluate(`[...document.querySelectorAll('#operation-list .queue-heading h3')]
+    .map(node => node.textContent).sort()`), ['first ordinary round', 'second approval round']);
+  assert.ok(await evaluate(`[...document.querySelectorAll('#operation-list .queue-group')].every(group =>
+    new Set([...group.querySelectorAll('article')].map(item => item.dataset.turnId)).size === 1)`));
   const ordinary = await evaluate(`(() => {
     const row = [...document.querySelectorAll('#operation-list [data-operation-id]')]
       .find((item) => item.dataset.requiresApproval === 'false');
@@ -1941,13 +1977,23 @@ test('browser: refresh restores the latest round and queue deep links target ope
   assert.equal(liveLink.id, pending.id);
   assert.equal(liveLink.approval, pending.approval);
   assert.match(liveLink.href, /approvals\.html/);
-  await evaluate(`document.querySelector('#operation-stream a.operation-link[href*="approvals.html"]').click()`);
+  // Click the card padding, away from the title, to exercise the full hit area.
+  const point = await evaluate(`(() => {
+    const row = document.querySelector('#operation-stream a.operation-link[href*="approvals.html"]').closest('article');
+    row.scrollIntoView({ block: 'center' });
+    const r = row.getBoundingClientRect();
+    return { x: r.right - 8, y: r.top + r.height / 2 };
+  })()`);
+  for (const type of ['mousePressed', 'mouseReleased']) {
+    await run('Input.dispatchMouseEvent', { type, ...point, button: 'left', clickCount: 1 });
+  }
   await ready('approvals');
   await until(() => evaluate(`document.activeElement?.dataset.approvalId === ${JSON.stringify(pending.approval)}`), 'approval focused');
   assert.match(await evaluate('location.search'), new RegExp(`approval=${encodeURIComponent(pending.approval)}`));
   assert.equal(await evaluate('document.querySelector("#approval-filter").value'), '');
   assert.equal(await evaluate('document.querySelectorAll("#approval-list [data-approval-id]").length'), 1);
   assert.equal(await text('#approval-notice').then((value) => value.includes(pending.approval)), true);
+  assert.equal(await text('#approval-list .queue-heading h3'), 'second approval round');
   // Approving continues the original run and writes the result back into the
   // same persisted turn, preserving the session and turn boundary.
   await evaluate('document.querySelector(\'#approval-list [data-decision="approved"]\').click()');
@@ -2021,6 +2067,10 @@ test('browser: refresh restores the latest round and queue deep links target ope
   assert.match(await text('#operation-stream'), /Offline demonstration finished|list_files/);
   await navigate(`/html/tasks.html?mode=web&session=${encodeURIComponent(otherSessionId)}`, 'tasks');
   await until(() => evaluate('document.querySelectorAll("#operation-list [data-operation-id]").length > 0'), 'second session rows');
+  assert.equal(await evaluate('document.querySelector("#session-select")'), null);
+  assert.equal(await evaluate('document.querySelector("#operation-scope").value'), 'all');
+  assert.ok(await evaluate(`[...document.querySelectorAll('#operation-list [data-operation-id]')]
+    .some(row => row.dataset.sessionId === ${JSON.stringify(sessionId)})`));
   await evaluate('document.querySelector("#operation-scope").value = "current"; ' +
     'document.querySelector("#operation-scope").dispatchEvent(new Event("change"))');
   assert.equal(await evaluate(`[...document.querySelectorAll('#operation-list [data-operation-id]')]
@@ -2131,13 +2181,13 @@ test('browser: shared rounded selects keep labels, change events, keyboard, disa
     disabled: select.disabled,
   }))`);
   assert.ok(rounded.length >= 3, JSON.stringify(rounded));
-  assert.ok(rounded.every((row) => row.enhanced && row.wrapped && row.radius === '999px' && row.menu),
+  assert.ok(rounded.every((row) => row.enhanced && row.wrapped && row.radius === '10px' && row.menu),
     JSON.stringify(rounded));
 
   const providerMenu = await openMenu('[name="provider"]');
   assert.equal(providerMenu.hidden, false);
   assert.equal(providerMenu.radius, '16px');
-  assert.equal(providerMenu.optionRadius, '999px');
+  assert.equal(providerMenu.optionRadius, '8px');
   assert.equal(providerMenu.name, '提供商');
   assert.deepEqual(providerMenu.selected, ['OpenAI-compatible']);
   await clickOption('[name="provider"]', '自定义兼容网关');
@@ -2187,19 +2237,19 @@ test('browser: shared rounded selects keep labels, change events, keyboard, disa
   assert.equal(await evaluate('document.querySelector(\'[name="custom_model"]\').hidden'), false,
     'the select change event still drives the form');
 
-  // No browser session history in this tab, so the header session selector is
+  // No browser session history in this tab, so the session filter is
   // really disabled: neither pointer nor keyboard may open or change it.
   await navigate('/html/approvals.html?mode=web', 'approvals');
-  assert.equal(await evaluate('document.querySelector("#session-select").disabled'), true);
-  const disabledValue = await evaluate('document.querySelector("#session-select").value');
-  await click('#session-select');
-  assert.equal(await expanded('#session-select'), false);
-  assert.equal(await evaluate('document.querySelector("#session-select").value'), disabledValue);
-  await evaluate('document.querySelector("#session-select").focus()');
+  assert.equal(await evaluate('document.querySelector("#approval-scope").disabled'), true);
+  const disabledValue = await evaluate('document.querySelector("#approval-scope").value');
+  await click('#approval-scope');
+  assert.equal(await expanded('#approval-scope'), false);
+  assert.equal(await evaluate('document.querySelector("#approval-scope").value'), disabledValue);
+  await evaluate('document.querySelector("#approval-scope").focus()');
   await pressKey('ArrowDown', 'ArrowDown', 40);
   await pressKey('Enter', 'Enter', 13);
-  assert.equal(await expanded('#session-select'), false);
-  assert.equal(await evaluate('document.querySelector("#session-select").value'), disabledValue);
+  assert.equal(await expanded('#approval-scope'), false);
+  assert.equal(await evaluate('document.querySelector("#approval-scope").value'), disabledValue);
 
   // The shared menu owns letter typeahead: a real text key must not commit the
   // native select, so Escape can cancel, while Enter commits exactly once.
@@ -2298,14 +2348,15 @@ test('browser: shared rounded selects keep labels, change events, keyboard, disa
   // pointer, updates the native value, and closes the popup.
   const approvalMenu = await openMenu('#approval-filter');
   assert.equal(approvalMenu.name, '审批状态');
-  assert.equal(approvalMenu.options, 6);
+  assert.equal(approvalMenu.options, 7);
   await clickOption('#approval-filter', '待决定');
   assert.equal(await evaluate('document.querySelector("#approval-filter").value'), 'pending');
   assert.equal(await expanded('#approval-filter'), false);
 
   // Outside click closes the popup without changing the value.
   await openMenu('#approval-filter');
-  await click('#page-title');
+  // Stay outside the popup even when the browser positions it above the field.
+  await clickPoint({ x: 3, y: 3 });
   assert.equal(await expanded('#approval-filter'), false);
   assert.equal(await evaluate('document.querySelector("#approval-filter").value'), 'pending');
 
@@ -2331,19 +2382,20 @@ test('browser: shared rounded selects keep labels, change events, keyboard, disa
   await clickOption('#operation-status', '全部状态');
   assert.equal(await expanded('#operation-status'), false);
 
-  // The header session select sits at the right edge; its popup is clamped too.
+  // The queue session picker also fits long titles on narrow screens.
   await evaluate(`sessionStorage.setItem('toy-harness.web.sessions.v3', JSON.stringify({ web: [
     { id: 'web-rounded-narrow', title: 'Narrow viewport session with a long title',
       created_at: Date.now(), updated_at: Date.now(), turns: [] }] }))`);
   await run('Page.reload');
   await ready('tasks');
-  const headerMenu = await openMenu('#session-select');
+  const headerMenu = await openMenu('#operation-scope');
+  assert.ok(headerMenu.rect.right - headerMenu.rect.left >= 183);
   assert.ok(headerMenu.rect.left >= 0 && headerMenu.rect.right <= headerMenu.viewport.width + 0.5,
     JSON.stringify(headerMenu));
   assert.ok(headerMenu.rect.top >= 0 && headerMenu.rect.bottom <= headerMenu.viewport.height + 0.5,
     JSON.stringify(headerMenu));
   await pressKey('Escape', 'Escape', 27);
-  assert.equal(await expanded('#session-select'), false);
+  assert.equal(await expanded('#operation-scope'), false);
   await run('Emulation.clearDeviceMetricsOverride');
 
   assert.deepEqual(exceptions, []);
@@ -2630,7 +2682,7 @@ test('browser: model profile add/edit/select and permission choice with narrow t
   })()`);
   const note = await text('#permission-note');
   assert.match(note, /完全权限/);
-  assert.match(note, /不会打开 execute_command/);
+  assert.match(note, /运行命令、Python 和读取网页仍需逐次审批/);
   assert.match(note, /区外路径始终拒绝/);
   await evaluate(`document.querySelector('#message').value = 'selected model and permission';
     document.querySelector('#composer').requestSubmit()`);
@@ -2687,5 +2739,66 @@ test('browser: model profile add/edit/select and permission choice with narrow t
   assert.ok(remaining.profiles.some((profile) => profile.id === seeded.id &&
     profile.model === 'fake-existing-model'), 'the pre-existing user profile survives');
 
+  assert.deepEqual(exceptions, []);
+});
+
+test('browser: workspace queue layouts and session search', {timeout: 240000}, async t => {
+  const {run, navigate, evaluate, send, exceptions} = await detailBrowserCase(t);
+  await navigate('/html/index.html?mode=web#new-session', 'chat');
+  await evaluate(`localStorage.setItem('toy-harness.web.tools.v1', JSON.stringify(['write_file','list_files']));
+    const permission = document.querySelector('#permission-select');
+    permission.value = 'workspace_write';
+    permission.dispatchEvent(new Event('change', {bubbles:true}));`);
+  await send('第一条布局消息 测试较长的会话名称能否在较窄的屏幕下显示内容');
+  const sid = await evaluate('document.querySelector("#session-history a").dataset.sessionId');
+  const issues = [];
+  for (const page of ['chat','tasks','approvals','sessions','checkpoints','subagents','tools','audit','settings']) {
+    await navigate('/html/' + (page === 'chat' ? 'index' : page) + '.html?mode=web&session=' + sid, page);
+    if (page === 'approvals') {
+      assert.equal(await evaluate(`document.querySelector('#approval-list [data-auto-write] .badge')?.textContent`), '自动放行');
+      assert.equal(await evaluate(`document.querySelectorAll('#approval-list [data-auto-write] button').length`), 0);
+    }
+    for (const width of [1440, 820, 320]) {
+      await run('Emulation.setDeviceMetricsOverride', {width,height:900,deviceScaleFactor:1,mobile:false});
+      await run('Runtime.evaluate', {expression:'new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))', awaitPromise:true});
+      const result = await evaluate(`(() => {
+        const overflow = document.documentElement.scrollWidth - innerWidth;
+        const controls = [...document.querySelectorAll('#page .filters > label :is(input,select)')].map(el=>el.getBoundingClientRect()).filter(r=>r.height);
+        const offenders = [...document.querySelectorAll('#page :is(input,select,button,.card,.item,.filters,.field)')].filter(el => el.getBoundingClientRect().right > innerWidth+1).map(el=>el.id||el.className);
+        const top = selector => document.querySelector(selector).getBoundingClientRect().top;
+        const aligned = (a,b) => Math.abs(top(a)-top(b)) <= 1;
+        if (innerWidth >= 1200) {
+          const pairs = [
+            ['#conversation-search','#operation-search'], ['.session-detail','#workspace-card'],
+            ['#workspace-path','#workspace-name'], ['#workspace-select','#workspace-rename'],
+            ['#workspace-set-default','#workspace-clear-default']
+          ];
+          for (const [a,b] of pairs) {
+            if (document.querySelector(a) && document.querySelector(b) && !aligned(a,b)) offenders.push([a,top(a),b,top(b)]);
+          }
+        }
+        return {overflow, offenders, heights:[...new Set(controls.map(r=>Math.round(r.height)))]};
+      })()`);
+      if (result.overflow > 1 || result.offenders.length || result.heights.length > 1) issues.push({page,width,...result});
+      if (page === 'tasks') {
+        await evaluate('document.querySelector("#operation-scope").click()');
+        const info = await evaluate(`(() => {
+          const input=document.querySelector('.select-menu:not([hidden]) input[type=search]');
+          const menu=input.closest('.select-menu');
+          const first=menu.querySelector('[role=option]');
+          const single=first.offsetHeight < 44;
+          input.value='不存在的会话名字'; input.dispatchEvent(new Event('input'));
+          const empty=!menu.querySelector('.select-no-results').hidden;
+          input.value='布局消息'; input.dispatchEvent(new Event('input'));
+          const count=menu.querySelectorAll('[role=option]:not([hidden])').length;
+          const fits=menu.getBoundingClientRect().right<=innerWidth+1;
+          input.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true}));
+          return {single,empty,count,fits,changed:document.querySelector('#operation-scope').value==='current'};
+        })()`);
+        assert.deepEqual(info,{single:true,empty:true,count:1,fits:true,changed:true});
+      }
+    }
+  }
+  assert.deepEqual(issues, []);
   assert.deepEqual(exceptions, []);
 });

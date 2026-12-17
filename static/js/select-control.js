@@ -31,7 +31,7 @@ function labelText(select) {
 const optionText = (option) => (option.label || option.textContent || '').replace(/\s+/g, ' ').trim();
 const wrap = (value, length) => ((value % length) + length) % length;
 
-function isEnabled(node) { return node?.getAttribute('aria-disabled') !== 'true'; }
+function isEnabled(node) { return !!node && !node.hidden && node.getAttribute('aria-disabled') !== 'true'; }
 
 // A disabled <optgroup> disables every child, even though the child option's
 // own `disabled` property stays false.  Both rendering and commits must agree
@@ -64,8 +64,10 @@ function setActive(instance, index) {
   const active = nodes[index];
   if (active) {
     instance.select.setAttribute('aria-activedescendant', active.id);
+    instance.search?.setAttribute('aria-activedescendant', active.id);
     active.scrollIntoView?.({ block: 'nearest' });
   } else {
+    instance.search?.removeAttribute('aria-activedescendant');
     instance.select.removeAttribute('aria-activedescendant');
   }
 }
@@ -89,6 +91,46 @@ function close(instance, { focus = false } = {}) {
   if (focus) instance.select.focus({ preventScroll: true });
 }
 
+function addSessionSearch(instance, nodes) {
+  const { menu } = instance;
+  const bar = document.createElement('div');
+  bar.className = 'session-search-bar';
+  const input = document.createElement('input');
+  input.type = 'search';
+  input.placeholder = '搜索工作区或会话';
+  input.setAttribute('aria-label', input.placeholder);
+  input.setAttribute('aria-controls', menu.id);
+  input.autocomplete = 'off';
+  instance.search = input;
+  const empty = document.createElement('div');
+  empty.className = 'select-no-results';
+  empty.setAttribute('role', 'status');
+  empty.textContent = '没有匹配的会话';
+  empty.hidden = true;
+  input.oninput = () => {
+    const terms = input.value.trim().toLowerCase().split(/\s+/);
+    for (const node of nodes) node.hidden = !terms.every(term => node.textContent.toLowerCase().includes(term));
+    const index = firstEnabled(menu);
+    empty.hidden = index !== -1;
+    menu.scrollTop = 0;
+    setActive(instance, index);
+  };
+  input.onkeydown = event => {
+    if (event.isComposing) return;
+    if (event.key === 'Tab') return close(instance, { focus: true });
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      if (instance.activeIndex >= 0) commit(instance, instance.activeIndex);
+    } else if (event.key === 'ArrowUp' || event.key === 'ArrowDown') {
+      event.preventDefault();
+      setActive(instance, stepEnabled(menu, instance.activeIndex, event.key === 'ArrowUp' ? -1 : 1));
+    }
+  };
+  bar.append(input);
+  menu.prepend(bar);
+  menu.append(empty);
+}
+
 function renderMenu(instance) {
   const { select, menu } = instance;
   const selected = select.selectedIndex;
@@ -104,6 +146,7 @@ function renderMenu(instance) {
     return node;
   });
   menu.replaceChildren(...nodes);
+  if (select.dataset.sessionSearch) addSessionSearch(instance, nodes);
   const name = labelText(select);
   if (name) menu.setAttribute('aria-label', name);
   else menu.removeAttribute('aria-label');
@@ -117,13 +160,20 @@ function position(instance) {
   const trigger = select.getBoundingClientRect();
   const viewportWidth = document.documentElement.clientWidth || window.innerWidth;
   const viewportHeight = document.documentElement.clientHeight || window.innerHeight;
-  const maxWidth = Math.max(140, viewportWidth - VIEWPORT_MARGIN * 2);
+  const maxWidth = Math.max(1, viewportWidth - VIEWPORT_MARGIN * 2);
   menu.style.visibility = 'hidden';
   menu.style.left = `${VIEWPORT_MARGIN}px`;
   menu.style.top = `${VIEWPORT_MARGIN}px`;
   menu.style.inlineSize = 'max-content';
   menu.style.maxInlineSize = `${maxWidth}px`;
-  const width = Math.min(Math.max(trigger.width, menu.scrollWidth), maxWidth);
+  // Measure unwrapped text independently of the trigger, selected mark and scrollbar.
+  const range = document.createRange();
+  let longest = 0;
+  for (const option of optionNodes(menu)) {
+    range.selectNodeContents(option);
+    longest = Math.max(longest, range.getBoundingClientRect().width);
+  }
+  const width = Math.min(Math.max(instance.search ? 320 : 220, trigger.width, Math.ceil(longest) + 86, menu.scrollWidth + 20), maxWidth);
   menu.style.inlineSize = `${Math.round(width)}px`;
   const height = Math.min(menu.getBoundingClientRect().height, MENU_MAX_HEIGHT);
   let left = trigger.left;
@@ -155,6 +205,10 @@ function open(instance, { startAt = 'selected' } = {}) {
   if (startAt === 'last') setActive(instance, stepEnabled(instance.menu, firstEnabled(instance.menu), -1));
   else if (startAt === 'first') setActive(instance, firstEnabled(instance.menu));
   position(instance);
+  if (instance.search) {
+    instance.search.focus({ preventScroll: true });
+    setActive(instance, instance.activeIndex);
+  }
 }
 
 function commit(instance, index) {
@@ -275,12 +329,13 @@ function enhance(select) {
 
   // The popup lives at document level so a wrapping <label> cannot forward its
   // clicks back to the select (or inherit the label's hidden state).
-  menu.addEventListener('mousedown', (event) => event.preventDefault());
+  menu.addEventListener('mousedown', (event) => { if (event.target !== instance.search) event.preventDefault(); });
   menu.addEventListener('mousemove', (event) => {
     const node = event.target.closest?.('.select-option');
     if (node && isEnabled(node)) setActive(instance, Number(node.dataset.index));
   });
   menu.addEventListener('click', (event) => {
+    if (event.target === instance.search) return;
     event.preventDefault();
     event.stopPropagation();
     const node = event.target.closest?.('.select-option');
@@ -343,10 +398,12 @@ function observePage() {
   }, true);
   document.addEventListener('keydown', (event) => {
     if (event.key !== 'Escape' || !activeInstance || event.target === activeInstance.select) return;
-    close(activeInstance);
+    if (event.isComposing) return;
+    event.preventDefault();
+    close(activeInstance, { focus: true });
   }, true);
   window.addEventListener('resize', () => { if (activeInstance) position(activeInstance); });
-  window.addEventListener('scroll', () => { if (activeInstance) position(activeInstance); }, true);
+  window.addEventListener('scroll', event => { if (activeInstance && event.target !== activeInstance.menu) position(activeInstance); }, true);
 }
 
 // Progressive enhancement: call once per real Web page, after parsing.  The

@@ -405,7 +405,7 @@ async def test_version_two_database_gains_workspace_registry_without_losing_rows
         tables = {row[0] for row in db.execute(
             "SELECT name FROM sqlite_master WHERE type='table'")}
         assert "workspaces" in tables
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 3
         assert db.execute("SELECT title FROM sessions WHERE id='legacy'").fetchone()[0] == "old"
 
     row = await store.register_workspace(root)

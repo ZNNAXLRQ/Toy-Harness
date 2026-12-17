@@ -277,18 +277,33 @@ class RollbackManager:
             "id": row.id,
             "session_id": row.session_id,
             "seq": row.seq,
+            "context_snapshot_id": getattr(row, "context_snapshot_id", None),
             "description": description,
             "created_at": row.created_at,
             "kind": kind,
             "phase": getattr(row, "next_phase", None),
             "target": target,
+            **({"before_exists": state["before_exists"]}
+               if kind == "write" and isinstance(state.get("before_exists"), bool) else {}),
             "call_id": public_call_id,
             "tool_name": state.get("tool_name"),
         }
 
     def list_checkpoints(self, session_id):
-        return [self.checkpoint_view(row)
-                for row in self.storage.list_checkpoints(session_id)]
+        writes = self.storage.list_compensations(session_id)
+        restored = {item.checkpoint_id for item in writes if item.status == "reverted"}
+        used = {action.checkpoint_id for action in self.storage.list_rollback_actions(session_id)
+                if action.status == "reverted"}
+        points = []
+        for row in self.storage.list_checkpoints(session_id):
+            point = self.checkpoint_view(row)
+            if row.id in restored or (
+                    row.id in used and point["kind"] == "manual"
+                    and all(item.status in {"reverted", "not_applied"}
+                            for item in self._selection(row, writes))):
+                point["archived"] = True
+            points.append(point)
+        return points
 
     def create_checkpoint(self, session_id, description=None, *, actor=None):
         row = self.storage.load_session(session_id)
@@ -632,10 +647,10 @@ class RollbackManager:
             )
         return row
 
-    def _selection(self, checkpoint):
+    def _selection(self, checkpoint, writes=None):
         selected = []
         boundary_event = getattr(checkpoint, "event_seq", None)
-        for row in self.storage.list_compensations(checkpoint.session_id):
+        for row in writes if writes is not None else self.storage.list_compensations(checkpoint.session_id):
             if row.checkpoint_id == checkpoint.id:
                 selected.append(row)
                 continue

@@ -14,8 +14,8 @@
   <div id="sidebar-slot"></div>
   <main id="main" tabindex="-1">
     <header class="masthead">
-      <div><h1 id="page-title" tabindex="-1">工具目录</h1><p>检查工具描述与参数 Schema；此处不能运行或注册工具。</p></div>
-      <div class="header-tools"><label class="workspace" for="session-select"><span class="sr-only">当前会话</span><select id="session-select" disabled><option>加载中…</option></select></label><span class="badge mode">Web 模式</span><span class="avatar" aria-hidden="true">U</span></div>
+      <div><h1 id="page-title" tabindex="-1">工具目录</h1><p>管理聊天中可以使用的工具。</p></div>
+      <div class="header-tools"><span class="badge mode">Web 模式</span><span class="avatar" aria-hidden="true">U</span></div>
     </header>
     <div class="content">
       <div id="error" class="notice error" role="alert" hidden></div>
@@ -29,10 +29,14 @@
             <p class="meta">选择本机 Web 请求可使用的工具；偏好保存在浏览器中。写入与委派受审批和父轮范围约束。</p>
        <div class="filters"><label class="field grow" for="tool-search"><span class="sr-only">搜索工具</span><input id="tool-search" type="search" placeholder="搜索工具名称或描述"></label></div>
           <table class="record-table tools-table" aria-labelledby="tools-title">
-           <thead><tr><th scope="col">工具</th><th scope="col">用途</th><th scope="col">审批</th><th scope="col">状态</th><th scope="col">参数</th></tr></thead>
+           <thead><tr><th scope="col">工具</th><th scope="col">用途</th><th scope="col">审批</th><th scope="col">启用状态</th><th scope="col">参数</th></tr></thead>
             <tbody id="tool-list"></tbody>
           </table>
-          <p class="panel-foot meta">Web 服务默认只读；write_file 与 delegate_task 需显式启用。子代理只拿到父轮本次已启用且可委派的后台工具，写入仍需审批。</p>
+          <details id="unavailable-tools" class="meta" hidden>
+            <summary>当前不可用的工具</summary>
+            <ul id="unavailable-list"></ul>
+          </details>
+          <p class="panel-foot meta">Web 服务默认只读；write_file 与 delegate_task 需显式启用。子代理沿用主代理本轮的执行工具与审批规则，不能再次委派。</p>
         </section>
       </div>
       <noscript><p class="notice error">此 Web 页面需要启用 JavaScript。</p></noscript>

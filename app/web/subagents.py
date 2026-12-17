@@ -3,10 +3,8 @@
 与 ``web-approval`` 阶段的边界保持一致：
 
 - 委派只能发生在父轮里（模型调用 ``delegate_task``），没有单独的写入口；
-- 子代理工具集 = 父轮本轮已启用的服务端工具 ∩ 可委派工具（读工具 + ``write_file``），
-  ``delegate_task`` 本身不会进入子代理，``execute_command`` / ``run_python`` 不在
-  Web 的开放范围内；
-- ``write_file`` 可以委派，但复用父轮的审批队列：一次批准只派发一次，拒绝不派发；
+- 默认继承父轮启用的执行工具，可显式指定子集，不得再次委派；
+- 敏感操作复用父轮审批策略，一次批准只派发一次，拒绝不派发；
   取消或审批超时把待审批记录原子地转为 ``cancelled`` / ``expired`` 并写审计，之后
   迟到的决定返回 409，写入不会派发；
 - 运行记录保存在当前 Web 进程（``ProcessSubagentRunStore``），刷新可查，
@@ -37,7 +35,7 @@ from app.core.loop.approval_store import (
     ProcessApprovalStore,
 )
 from app.core.subagent import (
-    DELEGATABLE_TOOLS,
+    DELEGATE_TOOL,
     ProcessSubagentRun,
     ProcessSubagentRunStore,
     ProcessSubagentScheduler,
@@ -47,7 +45,6 @@ from app.core.subagent import (
 )
 from app.web.redaction import public_text
 
-DELEGATE_TOOL = "delegate_task"
 DELEGATION_DEPTH = 1
 MAX_PROMPT_CHARS = 2000
 
@@ -57,9 +54,8 @@ DELEGATE_SCHEMA = {
         "name": DELEGATE_TOOL,
         "description": (
             "Delegate an independently verifiable subtask to a background subagent with its own "
-            "context and iteration limit. The subagent only receives the tools enabled in this "
-            "turn that are safe for background work (read_file, list_files and write_file). "
-            "write_file still needs host approval, the subagent cannot delegate further, and "
+            "context and iteration limit. It inherits this turn's enabled tools and approval "
+            "rules, cannot delegate further, and "
             "independent subtasks may run concurrently. Do not delegate work the main turn needs "
             "immediately, dependent steps, or the same subtask twice."
         ),
@@ -70,10 +66,7 @@ DELEGATE_SCHEMA = {
                 "tools": {
                     "type": ["array", "null"],
                     "items": {"type": "string"},
-                    "description": (
-                        "Optional subset of this turn's readable/writable tools; write_file "
-                        "still requires approval"
-                    ),
+                    "description": "Optional subset of enabled execution tools. Omit to inherit all.",
                 },
             },
             "required": ["prompt"],
@@ -83,7 +76,7 @@ DELEGATE_SCHEMA = {
 }
 
 WEB_DELEGATION_POLICY = DelegationPolicy(
-    allowed_tools=DELEGATABLE_TOOLS,
+    allowed_tools=None,
     max_depth=1,
     max_concurrency=2,
     max_iterations=6,
@@ -185,7 +178,7 @@ class SubagentService:
                                       or not all(isinstance(item, str) and item for item in requested)):
             return _error("Subagent tools must be a list of tool names.")
 
-        available = sorted(set(tools.enabled) & DELEGATABLE_TOOLS)
+        available = sorted(tools.enabled & tools.selectable_names)
         try:
             allowed = self.policy.resolve_tools(requested or (), available)
         except SubagentError as error:
@@ -233,7 +226,7 @@ class SubagentService:
             "allowed_tools": list(row.allowed_tools),
             "message": (
                 "Subagent started in the background. Its result will be merged into "
-                "this turn when it is ready; writes still wait for host approval."
+                "this turn when it is ready; the same approval rules apply."
             ),
         })
 

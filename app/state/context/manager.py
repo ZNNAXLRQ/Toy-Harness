@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from app.core.context_history import active_rules
 import json
 import re
 from concurrent.futures import ThreadPoolExecutor
@@ -195,13 +196,7 @@ class BudgetedContext:
         raw_rows = [row for row in rows if row[1] != "summary"]
         current = next((row for row in reversed(raw_rows) if row[1] == "user"), None)
         reviewed = set(history.requirements.get("reviewed_seqs", ()))
-        rules = [
-            rule
-            for rule in history.requirements.get("requirements", ())
-            if rule["status"] == "active"
-            and (rule["scope"] == "session"
-                 or (current and rule["task_id"] == current[2]))
-        ]
+        rules = active_rules(history)
         header = []
         if rules:
             header.append({
@@ -241,6 +236,7 @@ class BudgetedContext:
                 for seq, role, _, _ in group
             ):
                 selected.add(index)
+        protected = selected.copy()
         # Explicit file references can identify old evidence even after many turns.
         for index, group in enumerate(groups):
             if terms and any(
@@ -249,6 +245,7 @@ class BudgetedContext:
             ):
                 selected.add(index)
 
+        referenced = selected - protected
         required_size = sum(sizes[i] for i in selected)
         available = room - required_size
         if available < 0:
@@ -330,4 +327,9 @@ class BudgetedContext:
             window - reserved - remaining,
             trimmed_messages=len(dropped),
             summary=summary,
+            excluded_seqs=tuple(row[0] for row in dropped),
+            summary_included=bool(notes),
+            selection={key: [row[0] for i in sorted(indices) for row in groups[i]
+                             if row[0] < 1_000_000_000]
+                       for key, indices in (("protected", protected), ("referenced", referenced))},
         )

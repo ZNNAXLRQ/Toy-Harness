@@ -15,7 +15,7 @@
   <main id="main" tabindex="-1">
     <header class="masthead">
       <div><h1 id="page-title" tabindex="-1">聊天与实时事件</h1><p>发送消息，并在同一时间线查看模型、工具与审批事件。</p></div>
-      <div class="header-tools"><label class="workspace" for="session-select"><span class="sr-only">当前会话</span><select id="session-select" disabled><option>加载中…</option></select></label><span class="badge mode">Web 模式</span><span class="avatar" aria-hidden="true">U</span></div>
+      <div class="header-tools"><span class="badge mode">Web 模式</span><span class="avatar" aria-hidden="true">U</span></div>
     </header>
     <div class="content">
       <div id="error" class="notice error" role="alert" hidden></div>
@@ -26,36 +26,35 @@
       <div id="page" data-page="chat" aria-busy="true" hidden>
         <div class="grid split">
           <section class="card chat-panel" aria-labelledby="messages-title">
-            <div class="section-head"><div><h2 id="messages-title">当前对话</h2><p id="chat-session" class="meta"></p><p id="chat-model" class="meta">模型：加载中…</p></div><span id="session-status"></span></div>
+            <div class="section-head"><div><h2 id="messages-title">当前对话</h2><p id="chat-session" class="meta"></p><p id="chat-model" class="sr-only">模型：加载中…</p></div><label class="field compact" for="workspace-select" title="首次发送后，当前会话的工作区固定"><span>工作区</span><select id="workspace-select" aria-describedby="workspace-note" disabled><option>加载中…</option></select></label>
+              <span id="session-status"></span></div>
             <div class="filters conversation-search"><label class="field grow" for="conversation-search"><span class="sr-only">搜索当前会话</span><input id="conversation-search" type="search" placeholder="搜索当前会话内容"></label><span id="conversation-results" class="meta" role="status"></span></div>
             <div id="chat-stream" class="chat-stream" tabindex="0" aria-label="消息历史"></div>
             <div id="recovery" class="composer actions" hidden><span id="recovery-action"></span><a href="sessions.html#context" data-current-session>会话详情与上下文</a></div>
             <form id="composer" class="composer stack">
               <label class="field" for="message"><span class="sr-only">消息</span><textarea id="message" rows="1" maxlength="4000" placeholder="输入消息…" required></textarea></label>
               <div id="attachment-list" class="attachment-list" aria-live="polite"></div>
+              <span id="attachment-hint" class="meta">文本/代码 · 最多 5 个</span>
               <input id="attachment-input" class="sr-only" type="file" multiple tabindex="-1" aria-hidden="true">
               <div class="composer-toolbar" role="toolbar" aria-label="消息工具栏">
-                <button type="button" id="attach" class="button capsule" aria-controls="attachment-input">添加附件</button>
-                <span id="attachment-hint" class="meta">文本/代码 · 最多 5 个</span>
-                <span class="composer-spacer" aria-hidden="true"></span>
-                <label class="field compact" for="workspace-select"><span>工作区</span><select id="workspace-select" disabled><option>加载中…</option></select></label>
-                <label class="field compact" for="model-select"><span>模型</span><select id="model-select" disabled><option>加载中…</option></select></label>
-                <label class="field compact" for="permission-select"><span>权限</span><select id="permission-select"><option value="read_only">只读（默认）</option><option value="workspace_write">工作区内放权</option><option value="full_access">完全权限</option></select></label>
-                <button type="submit" id="send" class="primary" data-focus="send">发送消息</button>
+                <button type="button" id="attach" title="添加文本或代码文件" aria-describedby="attachment-hint" class="button capsule" aria-controls="attachment-input">添加附件</button>
+                <label class="field compact" for="model-select"><span>模型</span><select id="model-select" aria-describedby="chat-model" disabled><option>加载中…</option></select></label>
+                <label class="field compact" for="permission-select"><span>权限</span><select id="permission-select" aria-describedby="permission-note"><option value="read_only">只读（默认）</option><option value="workspace_write">工作区内放权</option><option value="full_access">完全权限</option></select></label>
+                <button type="submit" id="send" class="primary" data-focus="send">发送</button>
               </div>
-              <p id="permission-note" class="meta composer-note">只读：读取直接执行，写入等操作需要审批。当前服务仅授权启动时的工作区根目录，区外路径始终拒绝。</p>
-              <p id="workspace-note" class="meta composer-note">首轮发送会在所选工作区创建服务端会话；旧标签历史不会上传。</p>
+              <details class="permission-help"><summary>权限说明</summary><p id="permission-note" class="meta composer-note">只读：读取直接执行，写入等操作需要审批。当前服务仅授权启动时的工作区根目录，区外路径始终拒绝。</p></details>
+              <p id="workspace-note" class="sr-only">首轮发送会在所选工作区创建服务端会话；旧标签历史不会上传。</p>
             </form>
           </section>
           <section class="card panel event-panel" aria-labelledby="operations-title">
             <section aria-labelledby="operations-title">
-              <div class="section-head"><div><h2 id="operations-title">当前操作</h2><p class="meta">事件、审批、进度与子代理状态 · 最新在前</p></div></div>
+              <div class="section-head"><div><h2 id="operations-title">当前操作</h2><p class="meta">工具调用、审批和子代理进度</p></div></div>
               <div class="filters operation-search"><label class="field grow" for="operation-search"><span class="sr-only">搜索当前操作</span><input id="operation-search" type="search" placeholder="搜索当前会话操作"></label><span id="operation-results" class="meta" role="status"></span></div>
               <div id="operation-stream" class="operation-stream" tabindex="0" aria-label="当前会话操作"></div>
             </section>
             <div class="event-stream" id="event-stream" tabindex="0" aria-label="本轮状态提示"></div>
             <section class="operation-archive" aria-labelledby="operation-history-title">
-              <div class="section-head"><div><h2 id="operation-history-title">历史操作</h2><p class="meta">本轮之前的操作 · 链接定位到对应队列</p></div></div>
+              <div class="section-head"><div><h2 id="operation-history-title">历史操作</h2><p class="meta">查看之前的执行记录</p></div></div>
               <div id="operation-history" class="operation-history" aria-label="历史操作链接"></div>
             </section>
           </section>

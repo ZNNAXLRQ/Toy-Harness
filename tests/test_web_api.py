@@ -80,8 +80,26 @@ def test_static_runtime_and_registry_directory(tmp_path):
                     if item["schema"]["function"]["name"] == DELEGATE_TOOL)["selectable"] is True
         # The catalog marks which tools a background subagent may actually receive.
         assert {item["schema"]["function"]["name"] for item in tools if item["delegatable"]} == {
-            "read_file", "list_files", "write_file",
+            "read_file", "list_files", "write_file", "search_files",
         }
+
+
+def test_workspace_explicit_creation_is_confined_to_root(tmp_path):
+    with client_for(tmp_path) as client:
+        def create(path):
+            return client.post("/api/workspaces", json={"path": path, "create": True})
+
+        assert client.post("/api/workspaces", json={"path": "Project"}).status_code == 422
+        assert not (tmp_path / "Project").exists()
+        for invalid in ("..", "../outside", str(tmp_path.parent), "nested/path", "x:bad"):
+            assert create(invalid).status_code == 422
+        added = create("Project")
+        assert added.status_code == 200
+        assert (tmp_path / "Project").is_dir()
+        assert added.json()["workspace"]["name"] == "Project"
+        assert create("Project").status_code == 409
+        again = client.post("/api/workspaces", json={"path": "Project"})
+        assert again.json()["workspace"]["id"] == added.json()["workspace"]["id"]
 
 
 def test_workspace_registry_routes_register_rename_and_default(tmp_path):

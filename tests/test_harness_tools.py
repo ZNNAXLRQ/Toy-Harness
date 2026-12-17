@@ -111,7 +111,7 @@ def test_disabled_managed_tools_are_not_published_or_dispatched(tmp_path):
         assert tools["search_files"]["selectable"] is True
         assert tools["search_files"]["server_enabled"] is True
         assert tools["search_files"]["approval_required"] is False
-        assert tools["search_files"]["delegatable"] is False
+        assert tools["search_files"]["delegatable"] is True
         managed = client.get("/api/runtime").json()["capabilities"]["managed_tools"]
         assert managed["shell"]["configured"] is False
         assert managed["shell"]["available"] is False
@@ -413,7 +413,7 @@ def test_shell_is_published_only_when_configured_and_requires_approval(tmp_path)
             assert tools[name]["selectable"] is True
             assert tools[name]["server_enabled"] is True
             assert tools[name]["approval_required"] is True
-            assert tools[name]["delegatable"] is False
+            assert tools[name]["delegatable"] is True
         managed = client.get("/api/runtime").json()["capabilities"]["managed_tools"]
         assert managed["shell"]["available"] is True
         assert managed["shell"]["allowed_commands"] == [sys.executable]
@@ -618,7 +618,7 @@ def test_http_is_approved_bounded_and_audited(tmp_path, http_server):
         assert tools["http_get"]["selectable"] is True
         assert tools["http_get"]["server_enabled"] is True
         assert tools["http_get"]["approval_required"] is True
-        assert tools["http_get"]["delegatable"] is False
+        assert tools["http_get"]["delegatable"] is True
         managed = client.get("/api/runtime").json()["capabilities"]["managed_tools"]
         assert managed["http"]["available"] is True
         assert managed["http"]["allowed_hosts"] == [f"127.0.0.1:{port}"]
@@ -737,7 +737,7 @@ def test_local_extensions_are_wired_into_catalog_and_approval(tmp_path):
         assert tools["local_echo"]["selectable"] is True
         assert tools["local_echo"]["server_enabled"] is True
         assert tools["local_echo"]["approval_required"] is False
-        assert tools["local_echo"]["delegatable"] is False
+        assert tools["local_echo"]["delegatable"] is True
         assert tools["local_echo"]["kind"] == "extension"
         response = client.post("/api/runs", json={
             "prompt": "echo", "tools": ["local_echo"], "session_id": "ext-1"})
@@ -778,7 +778,7 @@ def test_local_extensions_are_wired_into_catalog_and_approval(tmp_path):
         assert json.loads(audits[0]["detail"])["approval_id"] == approval["id"]
 
 
-def test_subagents_never_receive_process_or_network_tools(tmp_path):
+def test_subagents_cannot_request_process_or_network_tools_omitted_by_parent(tmp_path):
     config = shell_config(extra=http_config(1))
     parent = FakeProvider([
         ModelResponse(tool_calls=[tool_call(
@@ -797,8 +797,8 @@ def test_subagents_never_receive_process_or_network_tools(tmp_path):
         base_url=BASE_URL,
     ) as client:
         tools = directory_by_name(client)
-        assert tools["execute_command"]["delegatable"] is False
-        assert tools["http_get"]["delegatable"] is False
+        assert tools["execute_command"]["delegatable"] is True
+        assert tools["http_get"]["delegatable"] is True
         assert tools["read_file"]["delegatable"] is True
         response = client.post("/api/runs", json={
             "prompt": "delegate", "tools": ["read_file", DELEGATE_TOOL],
@@ -808,3 +808,89 @@ def test_subagents_never_receive_process_or_network_tools(tmp_path):
         assert len(parent.requests) == 1
 
 
+
+
+def delegated_client(root, config, arguments, calls):
+    parent = FakeProvider([
+        ModelResponse(tool_calls=[tool_call(DELEGATE_TOOL, {"prompt": "check", **arguments})],
+                      finish_reason="tool_calls"),
+        ModelResponse(content="done"), ModelResponse(content="done"),
+    ])
+    child = FakeProvider([
+        ModelResponse(tool_calls=calls, finish_reason="tool_calls"),
+        ModelResponse(content="child done"),
+    ])
+    app = create_app(root, offline=True, tool_config=config, fake_provider_factory=lambda: parent,
+                     fake_subagent_factory=lambda: child)
+    return TestClient(app, base_url=BASE_URL), parent, child
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_child_inherits_enabled_tools_and_can_search(tmp_path, explicit):
+    (tmp_path / "notes.txt").write_text("needle", encoding="utf-8")
+    extension = _FakeExtensionTool()
+    args = {"tools": ["search_files"]} if explicit else {}
+    calls = [tool_call("search_files", {"query": "needle"})]
+    if not explicit:
+        calls.append(tool_call("local_echo", {"value": "hi"}, "call-2"))
+    client, parent, child = delegated_client(tmp_path, {"extensions": [extension]}, args, calls)
+    with client:
+        selected = ["search_files", "local_echo", "list_files"]
+        body = client.post("/api/runs", json={
+            "prompt": "delegate", "tools": [*selected, DELEGATE_TOOL],
+        }).json()
+        assert body["subagents"][0]["status"] == "success"
+        schema = next(t["function"] for t in parent.requests[0]["tools"]
+                      if t["function"]["name"] == DELEGATE_TOOL)
+        assert schema["parameters"]["properties"]["tools"]["items"]["enum"] == sorted(selected)
+        assert {t["function"]["name"] for t in child.requests[0]["tools"]} == set(args.get("tools", selected))
+        result = next(m for m in child.requests[1]["messages"] if m["role"] == "tool")
+        assert "notes.txt" in result["content"]
+        assert extension.calls == ([] if explicit else ["hi"])
+        run = body["subagents"][0]
+        history = client.get(f"/api/sessions/{run['session_id']}/events/history").json()["events"]
+        events = [e for e in history if e.get("subagent_run_id") == run["id"]
+                  and e["kind"].startswith("subagent_tool_")]
+        assert [e["kind"] for e in events] == ["subagent_tool_started", "subagent_tool_success"] * len(calls)
+        assert all(e["turn_id"] == run["parent_run_id"] for e in events)
+
+
+@pytest.mark.parametrize("name", ["execute_command", "run_python", "http_get"])
+@pytest.mark.parametrize("decision", ["approved", "denied"])
+def test_child_sensitive_tools_require_individual_approval(tmp_path, http_server, name, decision):
+    port = http_server.server_address[1]
+    code = "with open('marker.txt', 'a') as f: f.write('ok')"
+    (tmp_path / "test.py").write_text(code, encoding="utf-8")
+    params = {
+        "execute_command": {"command": [sys.executable, "-c", code]},
+        "run_python": {"file_path": "test.py"},
+        "http_get": {"url": f"http://127.0.0.1:{port}/ok"},
+    }
+    config = shell_config(timeout=5, extra=http_config(port))
+    client, _, child = delegated_client(tmp_path, config, {}, [tool_call(name, params[name])])
+    marker = tmp_path / "marker.txt"
+    with client:
+        body = client.post("/api/runs", json={
+            "prompt": "delegate", "tools": [name, DELEGATE_TOOL], "permission": "full_access",
+        }).json()
+        row = body["subagents"][0]
+        assert row["status"] == "waiting_approval"
+        assert not marker.exists() and not http_server.requests
+        assert [t["function"]["name"] for t in child.requests[0]["tools"]] == [name]
+        url = f"/api/approvals/{row['approval_id']}"
+        assert client.post(url, json={"decision": decision}).status_code == 200
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            row = client.get(f"/api/subagents/{row['id']}").json()["subagent"]
+            if row["status"] in {"success", "failed"}:
+                break
+            time.sleep(0.05)
+        if decision == "denied":
+            assert row["status"] == "failed"
+            assert not marker.exists() and not http_server.requests
+        else:
+            assert row["status"] == "success"
+            if name == "http_get":
+                assert http_server.requests == ["/ok"]
+            else:
+                assert marker.read_text() == "ok"

@@ -178,8 +178,7 @@ async function hydratedSession(session) {
  */
 async function hydrateServerSessionViews(ids = null) {
   const wanted = ids ? new Set(ids) : null;
-  const targets = sessions.filter((session) => session.server && (!wanted || wanted.has(session.id)))
-    .slice(0, 25);
+  const targets = sessions.filter((session) => session.server && (!wanted || wanted.has(session.id)));
   await Promise.all(targets.map(async (view) => {
     try {
       const detail = await loadSessionDetail(view);
@@ -269,15 +268,6 @@ function workspaceGroups() {
 }
 
 function renderNavigation() {
-  document.querySelector('.header-tools .workspace')?.toggleAttribute('hidden', route === 'sessions');
-  const selector = $('session-select');
-  if (selector) {
-    selector.replaceChildren(...(sessions.length ? sessions.map((session) => el('option', { value: session.id }, session.title)) :
-      [el('option', {}, '尚未创建会话')]));
-    selector.value = currentSessionId ?? '';
-    selector.disabled = sessions.length === 0;
-    selector.onchange = () => location.assign(sessionHref(selector.value));
-  }
   const history = $('session-history');
   // The detail page keeps the shared history column: it is the only way to jump
   // between sessions without leaving the detail view.
@@ -335,24 +325,20 @@ function renderSessionWorkspace(session, detail = null) {
     ['所属工作区', workspace
       ? `${workspace.name}${workspace.default ? '（默认）' : ''}`
       : (session.server ? '未登记工作区（目录仍按会话固定）' : '—')],
-    ['登记路径', workspace ? code(workspace.path) : '—'],
-    ['目录状态', workspace
-      ? (workspace.available === false ? '不可用：新轮次会被拒绝，历史仍可查看' : '可用')
-      : (session.server ? '未登记' : '—')],
-    ['目录来源', session.server
-      ? '会话首次创建时由服务端固定，之后不会因默认工作区改变。'
-      : '旧标签历史不属于服务端；继续发送会在所选工作区创建服务端会话，旧轮次不会上传。'],
+    ...(workspace?.available === false ? [['目录状态', '目录失效，仍可查看历史']] : []),
   ].flatMap(([key, value]) => [el('dt', {}, key), el('dd', {}, value)]));
   const precedence = $('workspace-precedence');
   if (precedence) {
     precedence.textContent = session.server
-      ? '默认工作区只影响新会话；此会话的实际目录不会改变。'
+      ? '服务端已固定此会话的目录。默认工作区仅影响新会话。'
       : '旧标签历史仍可查看；它不会被隐式上传，也不会覆盖服务端记录。';
   }
 }
 
 function renderSessionDetail(session, detail = null) {
   if (!session) return;
+  $('session-detail-content').hidden = false;
+  $('session-empty').hidden = true;
   const chatLink = $('session-chat-link');
   if (chatLink) {
     chatLink.href = sessionUrl(session.id);
@@ -361,10 +347,9 @@ function renderSessionDetail(session, detail = null) {
   const checkpointLink = $('session-checkpoint-link');
   checkpointLink.hidden = !session.server;
   if (session.server) checkpointLink.href = checkpointUrl(session.id);
-  const workspace = sessionWorkspace(session, detail);
-  const cwd = detail?.session?.cwd ?? session.cwd;
   const turns = detail ? (detail.turns?.length ?? 0) : (session.turns?.length ?? 0);
-  const status = session.server ? (detail?.session?.status ?? session.status) : '浏览器本地历史';
+  const state = detail?.session?.status ?? session.status;
+  const status = session.server ? (operationStatusLabels[state] ?? state) : '浏览器本地历史';
   const recovery = !session.server ? '仅服务端会话可恢复'
     : !detail ? '恢复状态未加载'
       : detail.resumable ? '可继续未完成轮次'
@@ -390,16 +375,24 @@ function renderSessionDetail(session, detail = null) {
       ['已报告 Tokens', usage.known_calls > 0 ? usage.total_tokens : '—'],
     ];
   $('session-summary')?.replaceChildren(...[
-    ['会话 ID', session.id], ['会话名称', session.title],
+    ['会话名称', session.title],
     ['名称来源', titleSourceLabel(session, detail)], ['消息轮次', turns], ['状态', status],
-    ['工作区', workspace ? `${workspace.name}${workspace.default ? '（默认）' : ''}`
-      : (session.server ? '未登记工作区' : '—')],
-    ['实际目录', cwd ?? '—'],
     ['恢复状态', recoveryLink ? el('span', {}, recovery, ' · ',
       el('a', { href: recoveryLink }, '查看审批并继续')) : recovery],
-    ...(session.server ? [...contextRows, ...usageRows] : []),
+    ...(session.server ? [contextRows.at(-1), ...usageRows] : []),
     ['最近更新', new Date(session.updated_at || Date.now()).toLocaleString()],
   ].flatMap(([key, value]) => [el('dt', {}, key), el('dd', {}, value)]));
+  const technical = [['会话 ID', session.id], ...(session.server ? contextRows.slice(0, -1) : [])];
+  const snapshot = detail?.latest_context;
+  if (snapshot) {
+    technical.push(['最近请求预算', `${snapshot.estimated_tokens ?? '未估算'} / ${snapshot.token_budget} tokens`],
+      ['需求版本', String(snapshot.requirements_version)],
+      ['需求检查', snapshot.blocked_reason === 'budget_exceeded' ? '超出预算，未发送'
+        : snapshot.coverage_passed ? '通过' : '缺少有效要求，未发送'] );
+  }
+  $('session-summary').append(el('div', { class: 'technical' },
+    el('dt', { class: 'sr-only' }, '技术信息'),
+    el('dd', {}, el('details', {}, el('summary', {}, '上下文与版本信息'), kv(technical)))));
   const form = $('session-rename-form');
   if (form) {
     form.elements.name.value = session.title;
@@ -410,6 +403,7 @@ function renderSessionDetail(session, detail = null) {
 }
 
 async function initSessionPage() {
+  await initWorkspaceManager();
   const chatLink = $('session-chat-link');
   if (!currentSessionId) {
     $('session-detail-content')?.setAttribute('hidden', '');
@@ -471,7 +465,7 @@ async function initSessionPage() {
 }
 
 /**
- * Server workspace registry controls used by the settings page.
+ * Server workspace registry controls on the session detail page.
  *
  * Registering, renaming and choosing the default all go through the same SQLite
  * registry the Web API uses for new sessions, so the default really decides the
@@ -481,6 +475,10 @@ async function initSessionPage() {
 async function initWorkspaceManager() {
   const registerForm = $('workspace-register-form');
   if (!registerForm) return;
+  const root = serverWorkspaces.find((workspace) => workspace.root);
+  $('workspace-root-hint').textContent = root
+    ? `新建时只需填写文件夹名，位置为 ${root.path}`
+    : '新建时只需填写文件夹名，目录将创建在启动根目录内。';
   const pathInput = $('workspace-path');
   const nameInput = $('workspace-name');
   const select = $('workspace-select');
@@ -494,7 +492,7 @@ async function initWorkspaceManager() {
 
   const render = (selectedId = null) => {
     const options = serverWorkspaces.map((workspace) =>
-      new Option(`${workspace.name} · ${workspace.path}`, workspace.id));
+      new Option(workspace.name, workspace.id));
     select.replaceChildren(...(options.length ? options : [new Option('尚未登记工作区', '')]));
     select.value = options.some((option) => option.value === selectedId)
       ? selectedId : (serverWorkspaces[0]?.id ?? '');
@@ -514,19 +512,20 @@ async function initWorkspaceManager() {
         el('span', { class: `badge ${workspace.available === false ? 'failed' : ''}` },
           workspace.available === false ? '不可用' : '可用'),
         workspace.default && el('span', { class: 'badge default-badge' }, '默认')),
-      el('p', { class: 'meta workspace-path' }, code(workspace.path)),
+      el('details', { class: 'workspace-path' }, el('summary', {}, '目录'), code(workspace.path)),
       el('p', { class: 'meta' },
         `${(workspace.sessions ?? []).length} 个会话 · ${workspace.available === false
           ? '目录不可用：历史仍可查看，新轮次会被拒绝' : '新会话可使用此目录'}`))) : [
       el('li', { class: 'empty' }, '尚未登记工作区；服务端启动根目录会自动登记。')]));
-    $('workspace-runtime')?.replaceChildren(...[
-      ['登记来源', '服务端 SQLite 工作区表（跨标签与重启保留）'],
-      ['默认工作区', serverWorkspaces.find((workspace) => workspace.default)?.name
-        ?? '未设置（新会话回退到服务端启动根目录）'],
-      ['登记数量', String(serverWorkspaces.length)],
-    ].flatMap(([key, value]) => [el('dt', {}, key), el('dd', {}, value)]));
-    const precedence = $('workspace-precedence');
-    if (precedence) precedence.textContent = '默认工作区只决定新会话的初始目录；已创建会话的实际目录由服务端固定，不会随之改变。';
+    if (!$('session-detail-content').hidden) {
+      const active = sessions.find((row) => row.id === currentSessionId);
+      if (active) renderSessionWorkspace(active);
+    } else {
+      $('workspace-source-badge').textContent = '新会话';
+      $('workspace-runtime').replaceChildren(...kv([
+        ['默认工作区', serverWorkspaces.find((row) => row.default)?.name ?? '启动根目录'],
+      ]).childNodes);
+    }
   };
 
   const sync = async (selectedId = null) => {
@@ -542,15 +541,20 @@ async function initWorkspaceManager() {
   registerForm.addEventListener('submit', async (event) => {
     event.preventDefault();
     const path = pathInput.value.trim();
-    if (!path) { say('请输入启动根目录内的目录路径。'); pathInput.focus(); return; }
+    const create = event.submitter?.id === 'workspace-create';
+    if (!path || (create && (/[\\/:]/.test(path) || path === '.' || path === '..'))) {
+      say(create ? '只需输入文件夹名，例如 Project，无需填写完整路径。' : '请输入已有目录。');
+      pathInput.focus();
+      return;
+    }
     try {
       const workspace = await service.registerWorkspace({
-        path, name: nameInput.value.trim() || undefined,
+        path, create, name: nameInput.value.trim() || undefined,
       });
       pathInput.value = '';
       nameInput.value = '';
       await sync(workspace.id);
-      say(`已登记工作区「${workspace.name}」；同名目录会复用原记录。`);
+      say(`已${create ? '新建' : '添加'}工作区「${workspace.name}」，新会话可选择使用。`);
     } catch (error) { say(error.message); }
   });
   renameForm.addEventListener('submit', async (event) => {
@@ -599,9 +603,9 @@ function initChrome() {
   document.body.dataset.mode = 'web';
   mountSelectControls();
   mode.textContent = 'Web 模式';
-  document.querySelector('.header-tools .workspace').hidden = true;
-  intro.textContent = '通过同源 HTTP 连接本机 Harness。';
-  footer.textContent = '本机 Harness Web · 通过同源服务运行';
+
+
+  footer.hidden = true;
   $('loading').textContent = '正在加载 Web 页面…';
   $('skip').onclick = (event) => { event.preventDefault(); $('main').focus(); };
 }
@@ -623,12 +627,12 @@ function initSidebar(sidebar) {
   const settings = sidebar.querySelector('.sidebar-foot');
   settings.setAttribute('aria-label', 'Web 设置');
   settings.querySelector('strong').textContent = 'Web 设置';
-  settings.querySelector('small').textContent = '运行能力';
+  settings.querySelector('small').textContent = '模型与运行环境';
 }
 
 async function initChat(runtimeInfo) {
-  heading.textContent = '聊天与本轮事件';
-  intro.textContent = '新会话历史来自服务端 SQLite；本标签页只缓存显示所需的旧历史。';
+  heading.textContent = '聊天';
+  intro.hidden = true;
   const draft = location.hash === '#new-session';
   const initial = draft ? null : sessions.find((s) => s.id === currentSessionId) ?? null;
   let session = initial;
@@ -638,14 +642,14 @@ async function initChat(runtimeInfo) {
   }
   $('chat-session').textContent = session ? `会话 · ${session.title}` : '尚未创建会话';
   $('operations-title').textContent = '本轮操作';
-  document.querySelector('.event-panel .meta').textContent = '运行中增量显示事件，按操作归并';
+  document.querySelector('.event-panel .meta').textContent = '工具调用、审批和子代理进度';
   const input = $('message');
   const send = $('send');
   const messages = $('chat-stream');
   const operations = $('operation-stream');
   const operationSearch = $('operation-search');
   input.removeAttribute('maxlength'); // The API limits Unicode code points, not UTF-16 units.
-  input.placeholder = '输入单轮问题…';
+  input.placeholder = '输入任务，Enter 发送，Shift + Enter 换行';
   messages.setAttribute('aria-label', '当前页面的聊天记录');
   const attachButton = $('attach');
   const fileInput = $('attachment-input');
@@ -685,6 +689,7 @@ async function initChat(runtimeInfo) {
   // A created session's directory is fixed by the server; only a new (or
   // tab-local legacy) session may choose its workspace for the first server run.
   workspaceSelect.disabled = Boolean(session?.server) || workspaceRows.length === 0;
+  workspaceSelect.closest('label').hidden = Boolean(session?.server);
   if (workspaceNote) {
     workspaceNote.textContent = session?.server
       ? '此会话的实际目录已由服务端固定，默认工作区只影响新会话。'
@@ -712,7 +717,7 @@ async function initChat(runtimeInfo) {
   try { savedProfile = localStorage.getItem(MODEL_PROFILE_PREF); }
   catch { $('storage-warning').hidden = false; }
   modelSelect.replaceChildren(...profiles.map((profile) =>
-    new Option(`${profile.label} · ${profile.model}`, profile.id)));
+    new Option(profile.default ? profile.model : profile.label, profile.id)));
   modelSelect.value = profiles.some((profile) => profile.id === savedProfile) ? savedProfile
     : (profiles.find((profile) => profile.default)?.id ?? profiles[0].id);
   modelSelect.disabled = profiles.length === 0;
@@ -723,9 +728,7 @@ async function initChat(runtimeInfo) {
     const row = permissionRows.find((item) => item.id === permissionSelect.value);
     const description = row?.description ?? '只读：读取直接执行，写入等操作需要审批。';
     const extra = authorization.note ?? '当前服务仅授权启动时的工作区根目录，区外路径始终拒绝。';
-    permissionNote.textContent = `${description}${permissionSelect.value === 'full_access'
-      ? ' 完全权限只作用于本轮已启用、服务端已授权范围内的工具，不会打开 execute_command / run_python。'
-      : ''} ${extra}`;
+    permissionNote.textContent = `${description} ${extra}`;
   };
   modelSelect.onchange = () => {
     try { localStorage.setItem(MODEL_PROFILE_PREF, modelSelect.value); }
@@ -827,12 +830,12 @@ async function initChat(runtimeInfo) {
   // rendered inside their owning operation below.
   const eventStream = $('event-stream');
   const eventNote = (text) => eventStream?.replaceChildren(el('p', { class: 'empty' }, text));
-  eventNote('暂无本轮操作。');
   const renderOperations = (rows) => {
     const term = operationSearch.value.trim().toLowerCase();
-    const visible = rows.filter((row) => `${row.label} ${row.kind} ${row.status} ${row.id} ${row.subagent_summary?.summary ?? ''}`.toLowerCase().includes(term));
+    const visible = rows.filter((row) => `${operationTitle(row)} ${row.label} ${row.kind} ${row.status} ${operationStatusLabels[row.status] ?? ''} ${row.id} ${row.subagent_summary?.summary ?? ''}`.toLowerCase().includes(term));
     $('operation-results').textContent = `${visible.length} 个操作`;
     const items = visible.map((row) => {
+      const displayStatus = operationStatus(row);
       const eventItems = row.events.map((event) => {
         const success = event.success ?? event.payload?.success;
         return el('div', { class: 'event', 'data-event': event.kind ?? event.type },
@@ -847,15 +850,23 @@ async function initChat(runtimeInfo) {
         class: 'operation-item', 'data-operation-id': row.id, 'data-session-id': row.session_id ?? '',
         'data-turn-id': row.turn_id ?? '', 'data-approval-id': approvalId ?? '',
       },
-        el('div', { class: 'row-head' }, href ? el('a', { class: 'operation-link', href }, row.label)
-          : el('strong', {}, row.label), el('span', { class: `badge ${row.status}` }, row.status)),
-        el('p', { class: 'meta' }, `类型：${row.kind} · 事件：${row.events.length} · 审批：${row.approval_status ?? '无'} · 执行：${row.execution_status ?? '未开始'}`),
-        row.subagent_summary?.summary && el('p', {}, `子代理：${row.subagent_summary.summary}`),
-        el('details', {}, el('summary', {}, '展开过程事件'), eventItems));
+        el('div', { class: 'row-head' }, href ? el('a', { class: 'operation-link row-target', href }, operationTitle(row))
+          : el('strong', {}, operationTitle(row)), el('span', { class: `badge ${displayStatus}` }, operationStatusLabels[displayStatus] ?? displayStatus)),
+        decisionNote(row),
+        operationFailure(row),
+        row.subagent_summary?.summary && el('div', { class: 'agent-report' }, el('strong', {}, '子代理'), markdownBody(row.subagent_summary.summary)),
+        el('details', {}, el('summary', {}, `过程记录 · ${row.events.length}`), code(row.label), eventItems));
     });
     operations.replaceChildren(...(items.length ? items : [el('p', { class: 'empty' }, '暂无操作。')]));
   };
-  let currentOperations = session ? projectTurnOperations(session, latestTurn(session)) : [];
+  const latestOperations = () => {
+    for (let i = (session?.turns?.length ?? 0) - 1; i >= 0; i--) {
+      const turn = session.turns[i];
+      if (turn.events?.length) return projectTurnOperations(session, turn, { index: i });
+    }
+    return [];
+  };
+  let currentOperations = latestOperations();
   operationSearch.oninput = () => renderOperations(currentOperations);
   renderOperations(currentOperations);
   // Rounds that are no longer live stay reachable: they are projected from the
@@ -866,10 +877,11 @@ async function initChat(runtimeInfo) {
   const renderOperationHistory = () => {
     if (!operationHistory) return;
     const rows = session ? [...recoveryRows, ...projectArchivedOperations(session)
+      .filter((row) => row.turn_id !== currentOperations[0]?.turn_id)
       .filter((row) => !recoveryRows.some((item) => item.id === row.id))] : [];
     if (!rows.length) {
       operationHistory.replaceChildren(el('p', { class: 'empty' }, session
-        ? '还没有历史操作。开始下一轮后，上一轮的操作会归档到这里。'
+        ? '还没有历史操作。'
         : '还没有会话操作。'));
       return;
     }
@@ -895,7 +907,7 @@ async function initChat(runtimeInfo) {
           class: 'operation-link', href, 'data-operation-id': row.id,
           'data-session-id': row.session_id ?? '', 'data-turn-id': row.turn_id,
           'data-approval-id': operationApprovalId(row) ?? '', 'data-queue': queue,
-        }, row.label, el('span', { class: 'meta' }, queue === 'approval' ? ' · 审批队列' : ' · 操作队列'))
+        }, operationTitle(row), el('span', { class: 'meta' }, queue === 'approval' ? '审批' : '操作'), el('span', { class: 'sr-only' }, row.label))
           : el('span', { class: 'meta' }, `${row.label} · 无可用链接`);
       })))));
   };
@@ -905,22 +917,25 @@ async function initChat(runtimeInfo) {
   const turnNodes = (turn, region) => {
     const attributes = { 'data-turn-id': turn.id, 'data-turn-region': region, tabindex: '-1' };
     const nodes = [el('article', { ...attributes, class: 'message', id: turnAnchor(session.id, turn) },
-      el('strong', {}, '你'), el('p', { class: 'message-text' }, turn.prompt),
-      turn.attachments?.length && el('p', { class: 'meta turn-attachments' },
+      el('strong', {}, '你'), markdownBody(turn.prompt, 'message-text'),
+      turn.attachments?.length > 0 && el('p', { class: 'meta turn-attachments' },
         `附件：${turn.attachments.map((item) => `${item.name}（${item.size} B）`).join('、')}`),
       (turn.model || turn.permission) && el('p', { class: 'meta turn-selection' },
         [turn.model && `模型：${turn.model.label ?? turn.model.profile_id} · ${turn.model.model ?? ''}`,
           turn.permission && `权限：${PERMISSION_LABELS[turn.permission] ?? turn.permission}`]
           .filter(Boolean).join(' · ')))];
-    if (turn.response) {
+    for (const reply of [...(turn.earlierResponses ?? []), turn.response]) {
+      if (!reply) continue;
       const article = el('article', { ...attributes, class: 'message update' }, el('strong', {}, 'Harness'));
-      const body = el('div', { class: 'message-text' });
-      body.append(renderMarkdown(turn.response, document));
+      const body = markdownBody(reply, 'message-text');
       article.append(body); nodes.push(article);
     }
+    if (turn.failure) nodes.push(el('p', { class: 'operation-failure' }, turn.failure));
     return nodes;
   };
-  const renderHistory = () => {
+  const renderHistory = (follow = false) => {
+    const oldTop = messages.scrollTop;
+    const nearBottom = messages.scrollHeight - messages.clientHeight - oldTop < 40;
     if (!session) {
       messages.replaceChildren(el('p', { class: 'empty' }, '还没有发送问题。'));
       return;
@@ -935,28 +950,18 @@ async function initChat(runtimeInfo) {
       if (query) conversationResults.textContent = turns.length ? `${turns.length} 个匹配轮次` : '没有匹配轮次。';
     }
     const blocks = [];
-    if (current.length) blocks.push(el('section', {
-      class: 'turn-current', 'data-turn-region': 'current', 'aria-label': '本轮对话',
-    }, el('h3', { class: 'turn-label' }, '本轮'), ...current.flatMap((turn) => turnNodes(turn, 'current'))));
-    // Once another round starts, the previous round is no longer part of the
-    // live stream.  It stays under the current round as an independent history
-    // region with the same stable turn anchors.
-    if (previous.length) blocks.push(el('section', {
-      class: 'turn-history', 'data-turn-history': '', 'aria-label': '历史轮次',
-    }, el('h3', { class: 'turn-label' }, '历史轮次'), ...previous.flatMap((turn) => turnNodes(turn, 'history'))));
+    if (previous.length) blocks.push(el('div', {
+      class: 'turn-history', 'data-turn-history': '',
+    }, ...previous.flatMap((turn) => turnNodes(turn, 'history'))));
+    if (current.length) blocks.push(el('div', {
+      class: 'turn-current', 'data-turn-region': 'current',
+    }, ...current.flatMap((turn) => turnNodes(turn, 'current'))));
     messages.replaceChildren(...(blocks.length ? blocks
       : [el('p', { class: 'empty' }, query ? '没有匹配轮次。' : '还没有发送问题。')]));
+    messages.scrollTop = query ? 0 : (follow || nearBottom ? messages.scrollHeight : oldTop);
   };
-  conversationSearch?.addEventListener('input', renderHistory);
+  conversationSearch?.addEventListener('input', () => renderHistory(true));
   renderHistory();
-  if (currentOperations.length) eventNote('已恢复最近一轮的操作与事件。');
-  const messageQuery = new URLSearchParams(location.search).get('message');
-  if (messageQuery) queueMicrotask(() => {
-    const target = document.getElementById(messageQuery);
-    if (!target) return;
-    target.scrollIntoView({ block: 'center' });
-    target.focus({ preventScroll: true });
-  });
 
   const renderEvents = (rows, runId = '') => {
     events.replaceChildren(el('p', { class: 'meta' }, runId ? `运行 ID：${runId}` : '本轮事件'),
@@ -980,7 +985,7 @@ async function initChat(runtimeInfo) {
     permissionSelect.disabled = busy;
     modelSelect.disabled = busy || profiles.length === 0;
     workspaceSelect.disabled = busy || Boolean(session?.server) || workspaceRows.length === 0;
-    send.textContent = busy ? '等待结果…' : reading ? '正在读取附件…' : '发送消息';
+    send.textContent = busy ? '等待结果…' : reading ? '正在读取附件…' : '发送';
     attachmentHint.textContent = attachmentSummary();
   };
   const setBusy = (state) => { busy = state; syncComposer(); };
@@ -1016,8 +1021,6 @@ async function initChat(runtimeInfo) {
     attachments = attachments.map((item) => ({ ...item, status: 'sending' }));
     renderAttachments();
     announced('正在运行本轮。');
-    currentOperations = [];
-    renderOperations(currentOperations);
     eventNote('正在运行，等待本轮事件…');
     const wasServerSession = Boolean(session?.server);
     const priorTurnCount = session?.turns?.length ?? 0;
@@ -1050,8 +1053,7 @@ async function initChat(runtimeInfo) {
     session.updated_at = Date.now();
     record.updated_at = session.updated_at;
     saveLocalSessions();
-    renderHistory();
-    // A new round turns the previous one into archived history in both regions.
+    renderHistory(true);
     renderOperationHistory();
     const streamEvents = [];
     const owner = { id: ownerId, title: session.title };
@@ -1062,8 +1064,14 @@ async function initChat(runtimeInfo) {
       await service.runStream(prompt, {
         onEvent: (event) => {
           streamEvents.push(event);
+          if (event.run_id && !turn.run_id) {
+            turn.run_id = event.run_id;
+            turn.id = event.run_id;
+            saveLocalSessions();
+          }
           currentOperations = projectLive(event.run_id);
           renderOperations(currentOperations);
+          if (streamEvents.length === 1) renderOperationHistory();
         },
         onResult: (result, rows) => {
           streamResult = result;
@@ -1120,6 +1128,7 @@ async function initChat(runtimeInfo) {
       }
       if (session.server) {
         workspaceSelect.disabled = true;
+        workspaceSelect.closest('label').hidden = true;
         if (workspaceNote) workspaceNote.textContent = '此会话的实际目录已由服务端固定，默认工作区只影响新会话。';
       }
       $('chat-session').textContent = `会话 · ${session.title}`;
@@ -1139,9 +1148,25 @@ async function initChat(runtimeInfo) {
         attachments = attachments.map((item) => ({ ...item, status: 'ready' }));
         renderAttachments();
       }
-      currentOperations = projectTurnOperations(owner, turn, { turnId: turn.id });
+      // The terminal frame carries only the last answer. Read the same ordered
+      // messages used on reload when a turn includes multiple model calls.
+      if (turn.run_id && (result.iterations > 1 || turn.status !== 'completed' ||
+          rows.some(row => ['tool_requested', 'tool_failed', 'subagent_started'].includes(row.kind) || row.name === 'write_file' || row.status === 'error'))) {
+        try {
+          const durable = turnForRun({ turns: turnsFromServerDetail(await service.getSession(ownerId)) }, turn.run_id);
+          if (durable) {
+            turn.calls = durable.calls;
+            turn.failure = durable.failure;
+            turn.earlierResponses = durable.earlierResponses;
+            if (durable.response || durable.failure) turn.response = durable.response;
+            if (durable.failure) report();
+          }
+        } catch { /* The stream remains available if history cannot be read. */ }
+      }
+      if (turn.events.length) currentOperations = projectTurnOperations(owner, turn, { turnId: turn.id });
       renderOperations(currentOperations);
-      eventNote(waiting ? '本轮已暂停，等待审批。' : '本轮事件已归入对应操作。');
+      renderOperationHistory();
+      eventStream.replaceChildren();
       if (ownerId === currentSessionId) renderHistory();
       announced(result.success ? '已收到本轮答复和事件。'
         : waiting ? '本轮已暂停，等待审批。' : '本轮失败；草稿和附件已保留。');
@@ -1159,9 +1184,7 @@ async function initChat(runtimeInfo) {
         renderOperations(currentOperations);
         eventNote('本轮连接中断；已保留收到的事件。');
       } else {
-        currentOperations = [];
-        renderOperations(currentOperations);
-        eventNote('未收到本轮事件；未收到本轮操作。');
+        eventNote('未收到新操作，保留上次记录。');
       }
       turn.response = cause.message;
       session.updated_at = Date.now();
@@ -1177,11 +1200,71 @@ async function initChat(runtimeInfo) {
   bindChatInput(input, $('composer'));
 }
 
+const sessionName = (id) => sessions.find((row) => row.id === id)?.title || id || '未命名会话';
+function operationStatus(row) {
+  if (row.status === 'error' || row.call?.status === 'failed') return 'failed';
+  if (row.status === 'running') {
+    const terminal = row.events?.findLast((event) => ['tool_completed', 'tool_failed', 'tool_denied'].includes(event.kind));
+    if (terminal) return { tool_completed: 'completed', tool_failed: 'failed', tool_denied: 'denied' }[terminal.kind];
+  }
+  if (row.status === 'running' && row.turn_status === 'waiting_approval'
+      && (row.label === 'turn_started' || operationApprovalId(row))) return 'waiting_approval';
+  return row.status;
+}
+
+function markdownBody(value, className = '') {
+  return el('div', { class: `markdown ${className}`.trim() }, renderMarkdown(value, document));
+}
+
+function operationFailure(row) {
+  if (!['failed', 'error', 'denied'].includes(operationStatus(row)) && row.call?.status !== 'failed') return null;
+  const file = row.call?.arguments?.file_path;
+  const read = row.label === 'read_file' || row.call?.tool_name === 'read_file';
+  const hint = read && /[.](docx|xlsx|pptx|pdf|zip|png|jpg)$/i.test(file ?? '')
+    ? '此工具仅读取 UTF-8 文本，请先将文档导出为文本。'
+    : read ? '无法读取文件，请检查路径、访问权限和 UTF-8 编码。'
+      : row.status === 'denied' ? '审批未通过。' : '执行失败，未记录具体原因。';
+  return el('p', { class: 'operation-failure' }, row.failure || [file, hint].filter(Boolean).join(' · '));
+}
+
+function approvalOrigin(status) {
+  return ({ approved: '人工已批准', denied: '人工已拒绝', automatic: '自动放行' })[status];
+}
+
+function childForWrite(row) {
+  return detailCache.get(row.session_id)?.subagents?.find(agent =>
+    agent.parent_run_id === row.turn_id && row.call_id?.startsWith(agent.id + ':'));
+}
+
+function decisionNote(row) {
+  const label = row.call?.automatic ? '自动放行' : approvalOrigin(row.call?.decision ?? row.approval_status);
+  if (label) return el('span', { class: 'meta decision-note' }, label);
+  if (row.call?.tool_name === 'write_file' && ['success', 'completed'].includes(row.call.status)) {
+    return el('span', { class: 'meta decision-note' }, '审批来源未知');
+  }
+  return null;
+}
+
+function operationTitle(row) {
+  if (row.kind === 'checkpoint' && row.checkpoint?.kind === 'write' && row.checkpoint.target) {
+    return pointTitle(row.checkpoint);
+  }
+  if (row.kind === 'checkpoint' && row.label?.startsWith('before write ')) return `写入 ${row.label.slice(13)} 前`;
+  if (row.kind === 'checkpoint' && row.label === row.id) {
+    const phase = row.events?.find((event) => event.kind === 'checkpoint_created')?.phase;
+    return phase ? '保存会话进度' : '创建检查点';
+  }
+  if (Object.hasOwn(toolLabels, row.label)) return toolLabels[row.label][0];
+  const events = { user_query: '处理请求', turn_started: '本轮对话', turn_completed: '完成对话', model_call: '请求模型',
+    turn_finished: '完成对话', tool_started: '调用工具', approval_requested: '请求审批' };
+  return Object.hasOwn(events, row.label) ? events[row.label] : row.label;
+}
+
 const approvalLabels = {
   pending: '待决定', approved: '已批准', denied: '已拒绝', expired: '已过期', cancelled: '已取消',
 };
 const operationStatusLabels = {
-  pending: '待处理', pending_approval: '待审批', waiting_approval: '等待审批', running: '运行中',
+  open: '进行中', idle: '空闲', active: '使用中', pending: '待处理', pending_approval: '待审批', waiting_approval: '等待审批', running: '运行中',
   completed: '已完成', success: '成功', failed: '失败', approved: '已批准', denied: '已拒绝',
   partial: '部分失败', expired: '已过期', cancelled: '已取消', created: '已创建', dispatched: '已派发', unknown: '未知',
 };
@@ -1192,7 +1275,7 @@ async function loadRecoveryOperations(session) {
   const [points, audits] = await Promise.all([
     service.listCheckpoints(session.id), service.listAudits({ session_id: session.id, limit: 1000 }),
   ]);
-  return projectRecoveryOperations(session, points, audits);
+  return projectRecoveryOperations(session, points.filter(point => !point.archived), audits);
 }
 const stamp = (value) => value ? new Date(value).toLocaleString('zh-CN') : '—';
 const detailOf = (value) => {
@@ -1200,9 +1283,98 @@ const detailOf = (value) => {
   catch { return {}; }
 };
 
+function leaveQueueFocus(select) {
+  const url = new URL(location.href);
+  for (const key of ['operation', 'approval', 'turn', 'rollback', 'session']) url.searchParams.delete(key);
+  if (select.value !== 'all') url.searchParams.set('session', select.value === 'current' ? currentSessionId : select.value.slice(3));
+  url.searchParams.set('scope', select.value === 'all' ? 'all' : 'current');
+  location.assign(url.href);
+}
+
+function queueScope(id) {
+  const select = $(id);
+  select.dataset.sessionSearch = 'true';
+  select.replaceChildren(el('option', { value: 'all' }, '全部会话'),
+    ...sessions.map(session => el('option', { value: session.id === currentSessionId ? 'current' : 'id:' + session.id },
+      [sessionWorkspace(session)?.name, session.title].filter(Boolean).join(' / '))));
+  select.disabled = !sessions.length;
+  const params = new URLSearchParams(location.search);
+  if (params.get('scope') === 'current' && currentSessionId) select.value = 'current';
+  return select;
+}
+
+function matchesScope(select, row) {
+  return select.value === 'all' || row.session_id === (select.value === 'current' ? currentSessionId : select.value.slice(3));
+}
+
+function auditSource(row) {
+  const data = detailOf(row.detail);
+  const snapshot = detailCache.get(row.session_id);
+  const approval = snapshot?.approvals?.find(item => item.id === data.approval_id);
+  const checkpoint = snapshot?.events?.find(event => data.checkpoint_id && event.checkpoint_id === data.checkpoint_id);
+  return { ...row, run_id: approval?.run_id ?? data.run_id ?? checkpoint?.run_id };
+}
+
+function sourceOf(row) {
+  const session = sessions.find(item => item.id === row.session_id);
+  const detail = detailCache.get(row.session_id);
+  const workspace = session && sessionWorkspace(session, detail);
+  const agent = detail?.subagents?.find(item => item.id === row.run_id);
+  const id = row.turn_id || row.parent_run_id || agent?.parent_run_id || row.run_id;
+  const turn = turnForRun(session, id);
+  return {
+    workspace: workspace?.name || (session && !session.server ? '本标签页' : '未关联工作区'),
+    workspaceId: workspace?.id ?? session?.workspace_id,
+    session: sessionName(row.session_id), id,
+    prompt: turn?.prompt || row.turn_prompt, index: turn ? session.turns.indexOf(turn) : row.turn_index,
+    time: turn?.created_at ?? row.created_at, agent,
+  };
+}
+
+function queueGroups(rows, renderItem) {
+  const spaces = new Map();
+  for (const row of rows) {
+    const origin = sourceOf(row);
+    const key = origin.workspaceId ?? origin.workspace;
+    if (!spaces.has(key)) spaces.set(key, { name: origin.workspace, sessions: new Map() });
+    const grouped = spaces.get(key).sessions;
+    if (!grouped.has(row.session_id)) grouped.set(row.session_id, { title: origin.session, groups: new Map() });
+    const groups = grouped.get(row.session_id).groups;
+    if (!groups.has(origin.id)) groups.set(origin.id, { origin, items: [] });
+    groups.get(origin.id).items.push(row);
+  }
+  return [...spaces.values()].map(space => el('section', { class: 'queue-workspace' },
+    el('h3', { class: 'workspace-heading' }, space.name),
+    ...[...space.sessions.values()].map(({ title, groups }) => el('section', { class: 'queue-session' },
+      el('h4', { class: 'session-heading' }, title),
+      ...turnGroups(groups, renderItem)))));
+}
+
+function turnGroups(groups, renderItem) {
+  return [...groups.values()].map(({ origin, items }) => {
+    const turn = origin.id;
+    const first = items[0];
+    const prompt = String(origin.prompt ?? '').replace(/\s+/g, ' ').trim();
+    const chars = Array.from(prompt);
+    const summary = chars.length > 76 ? chars.slice(0, 76).join('') + '…' : prompt;
+    const round = Number.isInteger(origin.index) ? `第 ${origin.index + 1} 轮` : '';
+    const meta = [stamp(origin.time), `${items.length} 项`];
+    return el('section', { class: 'queue-group' },
+      el('header', { class: 'queue-heading' },
+        el('div', {}, el('div', { class: 'queue-meta' },
+          round && el('span', { class: 'queue-round' }, round),
+          el('span', { class: 'meta' }, meta.filter(Boolean).join(' · '))),
+          el('h3', {}, summary || (turn ? '未找到原消息' : '会话检查点与回滚'))),
+        route !== 'audit' && turn && summary && el('a', { class: 'secondary-link',
+          href: searchHref({ session_id: first.session_id, anchor: turnAnchor(first.session_id, turn) }, location),
+        }, '查看对话')),
+      ...items.map(renderItem));
+  });
+}
+
 async function initTasks() {
   heading.textContent = '操作队列';
-  intro.textContent = '来自服务端 SQLite 的脱敏操作历史（并合并本标签页旧记录）；按会话、轮次和调用归并，需审批的操作会转到审批队列。';
+  intro.textContent = '按会话查看执行进度和历史记录。';
   const params = new URLSearchParams(location.search);
   const requestedOperation = params.get('operation');
   const requestedApproval = params.get('approval');
@@ -1210,28 +1382,37 @@ async function initTasks() {
   const requestedSession = params.get('session');
   const focusRequested = Boolean(requestedOperation || requestedApproval || requestedTurn);
   const search = $('operation-search');
-  const scopeFilter = $('operation-scope');
+  const scopeFilter = queueScope('operation-scope');
   const statusFilter = $('operation-status');
   const notice = $('operation-notice');
   // A queue link owns the initial view: stale filters must not hide its target.
   if (focusRequested) {
-    search.value = ''; scopeFilter.value = 'all'; statusFilter.value = '';
+    search.value = ''; scopeFilter.value = sessions.some(s => s.id === requestedSession) ? 'current' : 'all'; statusFilter.value = '';
   }
-  const recoverySessions = sessions.filter((session) => session.server && (!requestedSession || session.id === requestedSession))
-    .slice(0, 25);
+  const recoverySessions = sessions.filter(session => session.server);
   const [recoveryRows] = await Promise.all([
     Promise.all(recoverySessions.map((session) => loadRecoveryOperations(session).catch(() => []))),
-    hydrateServerSessionViews(requestedSession ? [requestedSession] : null),
+    hydrateServerSessionViews(),
   ]);
   // Only ordinary operations belong here.  A call with a real approval id is
   // routed to the approval queue by operationLink, so rendering it here too
   // would show the same call in both queues.
   const recovered = recoveryRows.flat();
   const ordinary = projectHistoryOperations(sessions).filter((row) => operationRoute(row) === 'operation');
+  const byCheckpoint = new Map(ordinary.filter(row => row.kind === 'checkpoint' && row.turn_id)
+    .map(row => [JSON.stringify([row.session_id, row.id]), row]));
+  for (const row of recovered) {
+    const source = byCheckpoint.get(JSON.stringify([row.session_id, row.id]));
+    if (source && row.kind === 'checkpoint') {
+      row.turn_id = source.turn_id;
+      row.turn_prompt = source.turn_prompt;
+      row.turn_index = source.turn_index;
+    }
+  }
   const recoveryKeys = new Set(recovered.map((row) => JSON.stringify([row.session_id, row.id])));
   const allRows = [...recovered, ...ordinary.filter((row) => !recoveryKeys.has(JSON.stringify([row.session_id, row.id])))]
     .sort((a, b) => (Number(b.created_at) || 0) - (Number(a.created_at) || 0));
-  const statuses = [...new Set(allRows.map((row) => row.status).filter(Boolean))];
+  const statuses = [...new Set(allRows.map(operationStatus).filter(Boolean))];
   statusFilter.replaceChildren(el('option', { value: '' }, '全部状态'),
     ...statuses.map((status) => el('option', { value: status }, operationStatusLabels[status] ?? status)));
   const resolved = focusRequested ? resolveOperationTarget(allRows,
@@ -1250,7 +1431,7 @@ async function initTasks() {
     if (!focusRequested) { notice.hidden = true; return; }
     notice.hidden = false;
     if (target) {
-      notice.append(`已定位${target.turn_id ? `轮次 ${target.turn_id} 的` : ''}操作 ${target.id}。`);
+      notice.append(operationTitle(target), el('details', {}, el('summary', {}, '记录编号'), code([target.turn_id, target.id].filter(Boolean))));
     } else {
       notice.append('找不到该历史操作；它可能来自已清理的旧会话、已过期的审批，或在另一个标签页中创建。');
     }
@@ -1266,13 +1447,13 @@ async function initTasks() {
     if (target) return [target];
     const term = search.value.trim().toLowerCase();
     return allRows.filter((row) => {
-      if (scopeFilter.value === 'current' && row.session_id !== currentSessionId) return false;
-      if (statusFilter.value && row.status !== statusFilter.value) return false;
+      if (!matchesScope(scopeFilter, row)) return false;
+      if (statusFilter.value && operationStatus(row) !== statusFilter.value) return false;
       if (!term) return true;
       // Concatenate every searchable field first: including a per-field
       // `includes` call inside the template would turn the predicate into a
       // non-empty string and keep every row for any keyword.
-      const text = `${row.id} ${row.label} ${row.kind} ${row.status} ${row.session_id} ${row.session_title ?? ''} ` +
+      const text = `${row.id} ${operationTitle(row)} ${row.label} ${row.kind} ${row.status} ${operationStatusLabels[row.status] ?? ''} ${row.session_id} ${row.session_title ?? ''} ` +
         `${row.turn_prompt ?? ''} ${row.turn_id ?? ''} ${row.progress ?? ''} ` +
         `${(row.tool_calls ?? []).map(({ tool_name, name }) => tool_name ?? name).join(' ')}`;
       return text.toLowerCase().includes(term);
@@ -1281,7 +1462,8 @@ async function initTasks() {
   const render = () => {
     updateNotice();
     const rows = visible();
-    $('operation-list').replaceChildren(...(rows.length ? rows.map((row) => {
+    $('operation-list').replaceChildren(...(rows.length ? queueGroups(rows, (row) => {
+      const displayStatus = operationStatus(row);
       const href = operationLink(row);
       const approvalId = operationApprovalId(row);
       // Same classification as the generated link: an operation that has an
@@ -1295,30 +1477,28 @@ async function initTasks() {
         code(event)));
       return el('article', {
         class: 'item stack operation-item', 'data-operation-id': row.id, 'data-session-id': row.session_id,
-        'data-turn-id': row.turn_id ?? '', 'data-status': row.status,
+        'data-turn-id': row.turn_id ?? '', 'data-status': displayStatus,
         'data-approval-id': approvalId ?? '', 'data-requires-approval': needsApproval ? 'true' : 'false',
         tabindex: '-1',
       },
-        el('p', { class: 'meta' }, `会话 ${row.session_title ?? row.session_id} · 轮次 ${row.turn_id ?? '—'} · ${stamp(row.created_at)}`),
         el('div', { class: 'row-head' },
-          href ? el('a', { class: 'operation-link', href }, row.label) : el('strong', {}, row.label),
-          el('span', { class: `badge ${row.status}` }, operationStatusLabels[row.status] ?? row.status)),
-        el('p', { class: 'meta' },
-          `类型：${row.kind} · 事件：${(row.events ?? []).length} · 审批：${row.approval_status ? approvalLabels[row.approval_status] ?? row.approval_status : '无'} · 执行：${row.execution_status ?? '未开始'}`),
-        row.progress != null && el('p', { class: 'meta' }, `进度：${row.progress}`),
-        row.subagent_summary?.summary && el('p', {}, `子代理：${row.subagent_summary.summary}`),
-        el('div', { class: 'actions' },
-          row.turn_id && el('a', {
-            class: 'button',
-            href: searchHref({ session_id: row.session_id, anchor: turnAnchor(row.session_id, row.turn_id) }, location),
-          }, '查看对话'),
-          href && el('a', { class: 'button operation-link', href },
-            needsApproval ? '打开审批' : '定位操作'),
+          href ? el('a', { class: 'operation-link row-target', href }, operationTitle(row)) : el('strong', {}, operationTitle(row)),
+          el('span', { class: `badge ${displayStatus}` }, operationStatusLabels[displayStatus] ?? displayStatus)),
+        el('div', { class: 'operation-context' }, operationFailure(row), decisionNote(row),
+          row.progress != null && el('span', { class: 'meta' }, `进度：${row.progress}`),
+          row.subagent_summary?.prompt && el('span', { class: 'meta' }, agentSummary(row.subagent_summary.prompt)),
+          row.call?.arguments?.file_path && !row.failure && el('span', { class: 'meta' }, row.call.arguments.file_path)),
+        el('time', { class: 'meta operation-time', title: preciseStamp(row.created_at) },
+          row.created_at ? preciseStamp(row.created_at).split(' ').at(-1) : '—'),
+        (row.checkpoint_id || row.recovery) && el('div', { class: 'actions' },
           row.checkpoint_id && el('a', { href: checkpointUrl(row.session_id, row.checkpoint_id, row.recovery && row.id) },
             row.recovery ? '查看回滚结果' : '预览检查点'),
           row.recovery && el('a', { href: rollbackAuditUrl(row.session_id, row.id) }, '查看回滚审计')),
         row.recovery && el('p', { class: 'meta' }, recoveryCounts(row.recovery.counts)),
-        eventItems.length > 0 && el('details', {}, el('summary', {}, '展开过程事件'), ...eventItems));
+        (eventItems.length > 0 || row.subagent_summary?.summary) && el('details', {},
+          el('summary', {}, `过程记录 · ${eventItems.length}`),
+          row.subagent_summary?.summary && el('div', { class: 'agent-report' }, markdownBody(row.subagent_summary.summary)),
+          ...eventItems));
     }) : [el('p', { class: 'empty' }, focusRequested && !target
       ? '没有可定位的操作；可清除链接筛选后查看全部历史。' : '没有符合筛选条件的操作。')]));
     const results = $('operation-results');
@@ -1340,42 +1520,45 @@ async function initTasks() {
     node.focus({ preventScroll: true });
   };
   search.oninput = render;
-  scopeFilter.onchange = render;
+  scopeFilter.onchange = () => {
+    if (!focusRequested) return render();
+    leaveQueueFocus(scopeFilter);
+  };
   statusFilter.onchange = render;
   render();
 }
 
 async function initApprovals() {
   heading.textContent = '审批队列';
-  intro.textContent = '真实服务端审批；批准后继续原轮，拒绝则本轮不执行该工具。';
+  intro.textContent = '核对目标和操作内容，再决定是否允许执行。';
   const params = new URLSearchParams(location.search);
   const requestedApproval = params.get('approval');
   const requestedOperation = params.get('operation');
   const requestedSession = params.get('session');
   const focusRequested = Boolean(requestedApproval || requestedOperation);
   const search = $('approval-search');
-  const scopeFilter = $('approval-scope');
+  const scopeFilter = queueScope('approval-scope');
   const statusFilter = $('approval-filter');
   const operationFilter = $('approval-operation');
   const notice = $('approval-notice');
   // Queue links must not be hidden by a filter left over from another visit.
   if (focusRequested) {
-    search.value = ''; scopeFilter.value = 'all'; statusFilter.value = ''; operationFilter.value = '';
+    search.value = ''; scopeFilter.value = sessions.some(s => s.id === requestedSession) ? 'current' : 'all'; statusFilter.value = ''; operationFilter.value = '';
   }
   let approvals = [];
+  let automatic = [];
   let audits = [];
 
   const renderAudits = () => {
     const target = $('approval-audit');
     if (!target) return;
-    const decisions = audits.filter((row) => row.action === 'approval_decided').slice().reverse();
-    target.replaceChildren(...(decisions.length ? decisions.map((row) => {
+    const decisions = audits.filter((row) => matchesScope(scopeFilter, row) && row.action === 'approval_decided').slice().reverse();
+    target.replaceChildren(...(decisions.length ? queueGroups(decisions.map(auditSource), (row) => {
       const detail = detailOf(row.detail);
       return el('article', { class: 'item stack', 'data-audit-id': row.id, 'data-session-id': row.session_id ?? '' },
         el('div', { class: 'row-head' }, el('strong', {}, auditLabels[row.action] ?? row.action),
-          el('span', { class: `badge ${detail.decision ?? ''}` }, approvalLabels[detail.decision] ?? detail.decision ?? '—')),
+          el('span', { class: `badge ${detail.decision ?? ''}` }, approvalOrigin(detail.decision) ?? approvalLabels[detail.decision] ?? detail.decision ?? '—')),
         el('p', { class: 'meta' }, `${row.actor} · ${stamp(row.created_at)} · ${detail.tool_name ?? '工具'}`),
-        el('p', { class: 'meta' }, `会话 ${row.session_id ?? '—'} · 审批 ${detail.approval_id ?? row.id}`),
         el('details', {}, el('summary', {}, '审计详情'), code(row.detail)));
     }) : [el('p', { class: 'empty' }, '没有审批审计记录。')]));
   };
@@ -1401,12 +1584,12 @@ async function initApprovals() {
     return { candidates, target: candidates.length === 1 ? candidates[0] : null };
   };
 
-  const matchesFilters = () => approvals.filter((row) => {
-    if (scopeFilter.value === 'current' && row.session_id !== currentSessionId) return false;
+  const matchesFilters = () => [...approvals, ...automatic].sort((a, b) => b.created_at - a.created_at).filter((row) => {
+    if (!matchesScope(scopeFilter, row)) return false;
     if (statusFilter.value && row.status !== statusFilter.value) return false;
     if (operationFilter.value.trim() && !`${row.id} ${row.call_id}`.includes(operationFilter.value.trim())) return false;
     const term = search.value.trim().toLowerCase();
-    return !term || `${row.tool_name} ${row.session_id} ${row.run_id} ${row.id} ${row.call_id} ${row.description ?? ''} ${row.status}`
+    return !term || `${row.turn_prompt ?? ''} ${toolLabels[row.tool_name]?.[0] ?? ''} ${sessionName(row.session_id)} ${row.tool_name} ${row.session_id} ${row.run_id} ${row.id} ${row.call_id} ${row.description ?? ''} ${row.status}`
       .toLowerCase().includes(term);
   });
 
@@ -1464,7 +1647,7 @@ async function initApprovals() {
     if (!focusRequested) { notice.hidden = true; return; }
     notice.hidden = false;
     if (match) {
-      notice.append(`已定位审批 ${match.id}（${approvalLabels[match.status] ?? match.status}）。`);
+      notice.append('审批详情', el('details', {}, el('summary', {}, '审批编号'), code(match.id)));
     } else if (candidates.length) {
       // An old operation-only link can match the same reused call id in several
       // rounds.  Keep every candidate so the user can tell them apart and never
@@ -1474,17 +1657,13 @@ async function initApprovals() {
     } else {
       notice.append('找不到该审批记录；它可能已过期、已清理，或来自另一个 Web 服务进程。操作历史仍保留在操作队列。');
     }
-    const target = new URL('tasks.html', location.href);
-    target.searchParams.set('mode', 'web');
-    if (requestedSession) target.searchParams.set('session', requestedSession);
-    if (requestedOperation) target.searchParams.set('operation', requestedOperation);
     const clear = el('button', { type: 'button', class: 'button' }, '显示全部审批');
     clear.onclick = () => {
       const url = new URL(location.href);
       for (const key of ['operation', 'approval', 'turn']) url.searchParams.delete(key);
       location.assign(url.href);
     };
-    notice.append(' ', el('a', { class: 'button', href: `${target.pathname}${target.search}` }, '查看操作队列'), ' ', clear);
+    notice.append(' ', clear);
   };
 
   const resume = async (row, decision) => {
@@ -1511,7 +1690,7 @@ async function initApprovals() {
     const resolution = resolveRequested();
     updateNotice(resolution);
     const rows = focusRequested ? resolution.candidates : matchesFilters();
-    $('approval-list').replaceChildren(...(rows.length ? rows.map((row) => {
+    $('approval-list').replaceChildren(...(rows.length ? queueGroups(rows, (row) => {
       const actions = el('div', { class: 'actions' });
       if (row.status === 'pending') {
         const approve = el('button', { type: 'button', class: 'primary', 'data-decision': 'approved' }, '批准并继续');
@@ -1541,22 +1720,21 @@ async function initApprovals() {
         };
         actions.append(continueButton);
       }
-      const operationHref = new URL('tasks.html', location.href);
-      operationHref.searchParams.set('mode', 'web');
-      operationHref.searchParams.set('session', row.session_id);
-      operationHref.searchParams.set('operation', row.call_id ?? row.id);
-      operationHref.searchParams.set('approval', row.id);
-      actions.append(el('a', { class: 'button', href: `${operationHref.pathname}${operationHref.search}` }, '查看操作'));
+      const href = resolution.target || row.automatic
+        ? searchHref({ session_id: row.session_id, anchor: turnAnchor(row.session_id, sourceOf(row).id) }, location)
+        : operationLink({ id: row.call_id ?? row.id, session_id: row.session_id, turn_id: row.run_id, approvals: [row] });
+      const title = Object.hasOwn(toolLabels, row.tool_name) ? toolLabels[row.tool_name][0] : row.tool_name;
       return el('article', {
-        class: 'item stack', 'data-approval-id': row.id, 'data-status': row.status,
+        class: 'item stack', ...(row.automatic ? { 'data-auto-write': row.id } : { 'data-approval-id': row.id }), 'data-status': row.status,
         'data-session-id': row.session_id, 'data-run-id': row.run_id, 'data-call-id': row.call_id,
         tabindex: '-1',
-      }, el('div', { class: 'row-head' }, el('strong', {}, row.tool_name),
-          el('span', { class: `badge ${row.status}` }, approvalLabels[row.status] ?? row.status)),
-        el('p', { class: 'meta' }, `会话 ${row.session_id} · 运行 ${row.run_id} · 调用 ${row.call_id} · ${stamp(row.created_at)}`),
-        el('p', {}, row.description ?? '—'),
+      }, el('div', { class: 'row-head' }, el('a', { href, class: 'row-target', title: resolution.target || row.automatic ? '查看关联对话' : '查看审批详情' }, title),
+          el('span', { class: `badge ${row.automatic ? 'mode' : row.status}` }, approvalOrigin(row.status) || approvalLabels[row.status] || row.status)),
+        el('p', { class: 'meta' }, [stamp(row.created_at), row.automatic && PERMISSION_LABELS[row.permission],
+          (sourceOf(row).agent || childForWrite(row)) && '子代理'].filter(Boolean).join(' · ')),
+        markdownBody(row.description?.replace(row.tool_name + ': ', '') ?? '—'),
         row.decided_by && el('p', { class: 'meta' }, `决定人 ${row.decided_by} · ${stamp(row.decided_at)}`),
-        el('details', {}, el('summary', {}, '调用参数'), code(row.arguments)),
+        !row.automatic && el('details', {}, el('summary', {}, '调用参数'), code(row.tool_name), code(row.arguments)),
         actions);
     }) : [el('p', { class: 'empty' }, focusRequested
       ? '没有符合链接条件的审批记录；可清除链接筛选后查看全部审批。' : '没有符合筛选条件的审批记录。')]));
@@ -1572,37 +1750,63 @@ async function initApprovals() {
       service.listApprovals(),
       service.listAudits({ limit: 200 }),
     ]);
+    await hydrateServerSessionViews();
+    automatic = sessions.flatMap(session => (detailCache.get(session.id)?.automatic_writes ?? []).map(write => ({
+      ...write, id: write.checkpoint_id, session_id: session.id, run_id: write.turn_id, automatic: true,
+      status: 'automatic', tool_name: 'write_file', description: write.target,
+      turn_prompt: turnForRun(session, write.turn_id)?.prompt,
+    })));
+    const sources = new Map(sessions.map(session => [session.id, session]));
+    approvals = approvals.filter(row => row.status !== 'approved' || !detailCache.get(row.session_id)?.tool_calls?.some(call =>
+      call.reverted && call.turn_id === row.run_id && call.id === row.call_id));
+    for (const row of approvals) {
+      const session = sources.get(row.session_id);
+      const turn = turnForRun(session, sourceOf(row).id);
+      if (!turn) continue;
+      row.turn_prompt = turn.prompt;
+      row.turn_index = session.turns.indexOf(turn);
+    }
     render();
     renderAudits();
   };
 
   search.oninput = render;
-  scopeFilter.onchange = render;
+  scopeFilter.onchange = () => {
+    if (focusRequested) return leaveQueueFocus(scopeFilter);
+    render();
+    renderAudits();
+  };
   statusFilter.onchange = render;
   operationFilter.oninput = render;
   await refresh();
 }
 
 const recoveryLabels = {
-  ready: '可补偿', conflict: '冲突', unknown: '状态未确认', not_applied: '未写入',
-  skipped: '已跳过', failed: '失败', unavailable: '不可用', reverted: '已补偿',
+  ready: '可回滚', conflict: '冲突', unknown: '状态未确认', not_applied: '未写入',
+  skipped: '已跳过', failed: '失败', unavailable: '不可用', reverted: '已回滚',
 };
 const pointKind = (point) => ({ write: '自动检查点', manual: '手动检查点' }[point.kind] ?? '检查点');
+const preciseStamp = value => value ? `${stamp(value)}.${String(new Date(value).getMilliseconds()).padStart(3, '0')}` : '—';
+function pointTitle(point) {
+  if (point.kind !== 'write' || !point.target) return point.description || pointKind(point);
+  const action = point.before_exists === false ? '新建前' : point.before_exists === true ? '覆盖前' : '写入前';
+  return `${action} · ${point.target}`;
+}
 const recoveryCounts = (counts) => Object.entries(counts ?? {}).filter(([, count]) => count > 0)
-  .map(([status, count]) => `${recoveryLabels[status] ?? status} ${count}`).join(' · ') || '无补偿项';
+  .map(([status, count]) => `${recoveryLabels[status] ?? status} ${count}`).join(' · ') || '无文件变更';
 function compensationItems(items) {
   return items.length ? el('ol', { class: 'stack compensation-list' }, ...items.map((item) => {
     const status = item.code === 'rollback_conflict' ? 'conflict' : item.status;
     return el('li', { class: 'item stack', 'data-compensation-status': status },
       el('div', { class: 'row-head' }, el('strong', {}, item.file_path ?? '目标未公开'),
         el('span', { class: `badge ${status === 'reverted' ? 'success' : status}` }, recoveryLabels[status] ?? status)),
-      el('p', { class: 'meta' }, [item.tool_name, { restore: '恢复原内容', remove: '移除新建文件' }[item.action], item.code]
+      el('p', { class: 'meta' }, [item.tool_name === 'write_file' ? '' : item.tool_name, { restore: '恢复原内容', remove: '移除新建文件' }[item.action], item.code === 'already_reverted' ? '此前已回滚' : item.code]
         .filter(Boolean).join(' · ')));
-  })) : el('p', { class: 'empty' }, '没有需要补偿的写入。');
+  })) : el('p', { class: 'empty' }, '没有需要撤销的写入。');
 }
 
 async function initCheckpoints() {
-  intro.textContent = '回滚只补偿检查点之后的可逆工作区写入，不删除或改写聊天记录。';
+  intro.textContent = '回滚会撤销选定检查点之后的可恢复写入，聊天记录保留。';
   const session = sessions.find((row) => row.id === currentSessionId);
   $('checkpoint-empty').hidden = Boolean(session?.server);
   $('checkpoint-content').hidden = !session?.server;
@@ -1623,7 +1827,7 @@ async function initCheckpoints() {
   let selectedId = params.get('checkpoint');
   let preview = null;
   let busy = false;
-  const points = (await service.listCheckpoints(id)).filter(isRecoveryCheckpoint);
+  let points = (await service.listCheckpoints(id)).filter(isRecoveryCheckpoint);
   const message = (text, type = 'notice') => el('p', { class: type, role: type.includes('error') ? 'alert' : 'status' }, text);
   $('checkpoint-session').textContent = session.title;
   $('checkpoint-detail-link').href = detailUrl(id);
@@ -1637,22 +1841,23 @@ async function initCheckpoints() {
     }
   };
   const renderPoints = () => {
-    $('checkpoint-count').textContent = `${points.length} 个`;
-    list.replaceChildren(...[...points].reverse().sort((a, b) => Number(b.created_at) - Number(a.created_at))
+    const active = points.filter(point => !point.archived);
+    $('checkpoint-count').textContent = `${active.length} 个`;
+    list.replaceChildren(...active.reverse().sort((a, b) => Number(b.created_at) - Number(a.created_at))
       .map((point) => el('article', { class: 'item stack' },
-        el('div', { class: 'row-head' }, el('h3', {}, point.description || pointKind(point)),
+        el('div', { class: 'row-head' }, el('h3', {}, pointTitle(point)),
           el('span', { class: 'badge' }, pointKind(point))),
-        el('p', { class: 'meta' }, `${stamp(point.created_at)} · 消息序号 ${point.seq}`),
-        point.target && el('p', {}, `写入目标：${point.target}`),
+        el('p', { class: 'meta' }, preciseStamp(point.created_at)),
         el('button', { type: 'button', 'data-checkpoint-id': point.id, 'data-checkpoint-kind': point.kind,
-          'aria-label': `预览回滚：${point.description || pointKind(point)}，消息序号 ${point.seq}`,
+          'aria-label': `预览回滚：${pointTitle(point)}，消息序号 ${point.seq}`,
           onclick: () => void selectPoint(point.id, { focus: true }) }, '预览回滚'))));
+    if (!active.length && points.length) list.append(message('已完成回滚，没有待处理的检查点。', 'empty'));
     if (!points.length) list.append(message('这个会话还没有检查点。可以手动创建；可逆写入前也会自动创建。', 'empty'));
     controls();
   };
   function renderResult(result) {
     const title = result.ok ? (result.counts.reverted ? '回滚成功' : '回滚完成：没有文件需要恢复')
-      : result.counts.reverted ? '回滚部分失败：已完成的补偿不会撤销' : '回滚失败';
+      : result.counts.reverted ? '回滚部分失败：已恢复的文件保持当前状态' : '回滚失败';
     resultPanel.replaceChildren(el('h3', {}, title), el('p', {}, recoveryCounts(result.counts)),
       compensationItems(result.results ?? []), el('div', { class: 'actions' },
         el('a', { href: rollbackAuditUrl(id, result.rollback_id) }, '查看本次回滚审计'),
@@ -1666,18 +1871,29 @@ async function initCheckpoints() {
     preview = null;
     controls();
     if (!keepResult) resultPanel.hidden = true;
+    const archived = points.some(point => point.id === pointId && point.archived);
+    review.hidden = archived;
+    previewPanel.hidden = archived;
+    $('restore-title').hidden = archived;
+    if (archived) {
+      if (!keepResult) {
+        resultPanel.replaceChildren(message('该检查点已完成回滚。'));
+        resultPanel.hidden = false;
+      }
+      return;
+    }
     if (writeUrl) history.replaceState(null, '', checkpointUrl(id, pointId));
     if (focus) $('restore-title').focus();
-    previewPanel.replaceChildren(message('正在读取补偿计划…'));
+    previewPanel.replaceChildren(message('正在检查文件变更…'));
     try {
       const data = await service.previewRollback(id, pointId);
       if (token !== selection) return;
       preview = data;
       const point = data.checkpoint;
-      previewPanel.replaceChildren(el('p', {}, `目标：${point.description || pointKind(point)} · 消息序号 ${point.seq}`),
-        el('p', { class: 'meta' }, `检查点 ID：${point.id}`),
+      previewPanel.replaceChildren(el('p', {}, `目标：${pointTitle(point)}`),
+        el('p', { class: 'meta' }, stamp(point.created_at)),
         el('p', {}, recoveryCounts(data.counts)), compensationItems(data.items),
-        ...(data.can_execute ? [] : [message('没有可执行的补偿项。')]));
+        ...(data.can_execute ? [] : [message('当前没有可以回滚的文件。')]));
       announced(`回滚预览：${recoveryCounts(data.counts)}`);
     } catch (error) {
       if (token === selection) previewPanel.replaceChildren(message(`无法预览回滚：${error.message}`, 'notice error'));
@@ -1714,8 +1930,8 @@ async function initCheckpoints() {
     const plan = preview;
     const point = plan.checkpoint;
     $('dialog-title').textContent = '确认回滚';
-    $('dialog-description').textContent = '将重新检查工作区并按逆序补偿可逆写入。聊天记录保留，冲突项不会覆盖。';
-    $('dialog-body').replaceChildren(el('p', {}, `${point.description || pointKind(point)} · 消息序号 ${point.seq}`),
+    $('dialog-description').textContent = '将按写入顺序从后往前撤销以下变更。保留聊天记录，跳过有冲突的文件。';
+    $('dialog-body').replaceChildren(el('p', {}, `${pointTitle(point)}`),
       el('p', {}, recoveryCounts(plan.counts)), compensationItems(plan.items));
     dialogError.hidden = true;
     const cancel = el('button', { type: 'button', onclick: () => dialog.close() }, '取消');
@@ -1730,7 +1946,14 @@ async function initCheckpoints() {
         history.replaceState(null, '', checkpointUrl(id, point.id, result.rollback_id));
         renderResult(result);
         resultPanel.focus();
-        await selectPoint(point.id, { keepResult: true, writeUrl: false });
+        try {
+          points = (await service.listCheckpoints(id)).filter(isRecoveryCheckpoint);
+          renderPoints();
+          await selectPoint(point.id, { keepResult: true, writeUrl: false });
+        } catch {
+          preview = null;
+          previewPanel.replaceChildren(message('检查点列表刷新失败，请刷新页面。'));
+        }
       } catch (error) {
         if (error.status === 409 && error.code === 'rollback_plan_changed') {
           dialog.close();
@@ -1771,36 +1994,36 @@ async function initCheckpoints() {
 
 async function initAudit() {
   heading.textContent = '审计日志';
-  intro.textContent = '来自服务端的审批与回滚审计；最新记录在前。';
+  intro.textContent = '按会话追溯审批决定和回滚结果。';
   const params = new URLSearchParams(location.search);
   const rollback = params.get('rollback');
   const sessionId = params.get('session');
   const search = $('audit-search');
-  const scopeFilter = $('audit-scope');
+  const scopeFilter = queueScope('audit-scope');
   const actionFilter = $('audit-action');
   let audits = [];
   const render = () => {
     const term = search.value.trim().toLowerCase();
     const rows = audits.filter((row) => {
-      if (scopeFilter.value === 'current' && row.session_id !== currentSessionId) return false;
+      if (!matchesScope(scopeFilter, row)) return false;
       if (actionFilter.value && row.action !== actionFilter.value) return false;
       const detail = detailOf(row.detail);
-      return !term || [row.actor, row.action, row.session_id, detail.tool_name, detail.decision,
+      return !term || [row.actor, row.action, auditLabels[row.action], sessionName(row.session_id), row.session_id, detail.tool_name, detail.decision,
         detail.rollback_id, detail.checkpoint_id].join(' ').toLowerCase().includes(term);
-    }).slice().reverse().map((row) => {
+    }).slice().reverse().map(auditSource);
+    $('audit-list').replaceChildren(...(rows.length ? queueGroups(rows, row => {
       const detail = detailOf(row.detail);
       const recovery = row.action === 'rollback_performed' && detail.rollback_id;
       const status = recovery ? (detail.ok ? 'completed' : detail.counts?.reverted ? 'partial' : 'failed') : detail.decision;
-      return [stamp(row.created_at), row.actor, auditLabels[row.action] ?? row.action,
-        el('span', {}, row.session_id ?? '无关联会话', el('div', { class: 'meta' }, detail.approval_id ?? ''),
-          recovery && el('div', { class: 'stack' },
-            el('p', { class: 'meta' }, `回滚 ID：${detail.rollback_id}`),
-            el('a', { href: checkpointUrl(row.session_id, detail.checkpoint_id, detail.rollback_id) }, '查看回滚结果'))),
-        el('span', {}, el('span', { class: `badge ${status ?? ''}` },
-          recovery ? operationStatusLabels[status] : approvalLabels[status] ?? status ?? '—'),
-          recovery && el('p', { class: 'meta' }, recoveryCounts(detail.counts)))];
-    });
-    table('audit-list', rows, '没有符合筛选条件的审计记录。');
+      return el('article', { class: 'item stack' },
+        el('strong', {}, auditLabels[row.action] ?? row.action),
+        el('span', { class: 'meta' }, [row.actor, stamp(row.created_at)].filter(Boolean).join(' · ')),
+        recovery && el('a', { href: checkpointUrl(row.session_id, detail.checkpoint_id, detail.rollback_id) }, '查看回滚结果'),
+        el('details', {}, el('summary', {}, '记录编号'), code([row.session_id, detail.approval_id, detail.rollback_id].filter(Boolean))),
+        el('span', { class: `badge ${status ?? ''}` }, recovery ? operationStatusLabels[status]
+          : approvalOrigin(status) ?? approvalLabels[status] ?? status ?? '—'),
+        recovery && el('p', { class: 'meta' }, recoveryCounts(detail.counts)));
+    }) : [el('p', { class: 'empty' }, '没有符合筛选条件的审计记录。')]));
     announced(`共 ${rows.length} 条审计记录。`);
   };
   search.oninput = render;
@@ -1809,6 +2032,7 @@ async function initAudit() {
   actionFilter.replaceChildren(el('option', { value: '' }, '全部动作'),
     ...Object.entries(auditLabels).map(([value, label]) => el('option', { value }, label)));
   audits = await service.listAudits(rollback && sessionId ? { session_id: sessionId, limit: 1000 } : { limit: 500 });
+  await hydrateServerSessionViews(audits.map(row => row.session_id));
   if (rollback) {
     // Resolve an exact id before setting the searchable deep-link filter.
     const exact = audits.find((row) => row.action === 'rollback_performed' && detailOf(row.detail).rollback_id === rollback);
@@ -1845,10 +2069,10 @@ async function initSettings(runtimeInfo) {
   });
   $('runtime-config').replaceChildren(...kv([
     ['Provider 模式', provider === 'offline' ? '离线 FakeProvider（脚本化回放）' : '服务端配置的 Provider'],
-    ['聊天', '单轮'], ['默认工具策略', '只读'], ['发送时可选择', '只读 / 工作区内放权 / 完全权限'],
+    ['默认工具策略', '只读'], ['发送时可选择', '只读 / 工作区内放权 / 完全权限'],
     ['路径授权', authorization.note ?? '仅服务端启动参数指定的工作区根目录；区外路径始终拒绝。'],
     ['附件', `${attachments.note ?? '仅文本/代码附件。'} 上限 ${attachments.max_files ?? 5} 个、单个 ${attachments.max_file_bytes ?? 32768} 字节。`],
-    ['事件返回', '增量事件与最终结果'], ['会话恢复', '不支持'],
+    ['事件返回', '增量事件与最终结果'], ['审批续跑', '批准后继续原轮次'],
   ]).childNodes);
   const current = () => sessions.find((row) => row.id === currentSessionId) ?? null;
   const renderCurrent = async () => {
@@ -1857,16 +2081,11 @@ async function initSettings(runtimeInfo) {
     if (session?.server) {
       try { detail = await loadSessionDetail(session); } catch { detail = null; }
     }
-    const workspace = session ? sessionWorkspace(session, detail) : null;
     const turns = detail ? (detail.turns?.length ?? 0) : (session?.turns?.length ?? 0);
     $('current-session-summary')?.replaceChildren(...(session ? [
-      ...[['会话 ID', session.id], ['会话名称', session.title],
-        ['名称来源', titleSourceLabel(session, detail)],
-        ['消息轮次', turns],
-        ['状态', session.server ? (detail?.session?.status ?? session.status) : '浏览器本地历史'],
-        ['工作区', workspace ? `${workspace.name}${workspace.default ? '（默认）' : ''}`
-          : (session.server ? '未登记工作区' : '—')],
-        ['实际目录', detail?.session?.cwd ?? session.cwd ?? '—']]
+      ...[['消息轮次', turns],
+        ['状态', session.server ? (operationStatusLabels[detail?.session?.status ?? session.status] ?? '未知') : '浏览器本地历史'],
+      ]
         .flatMap(([key, value]) => [el('dt', {}, key), el('dd', {}, value)]),
     ] : [el('p', { class: 'empty' }, '尚未创建会话；发送首条非空消息后才会创建。')]));
     const form = $('current-session-form');
@@ -1905,7 +2124,6 @@ async function initSettings(runtimeInfo) {
       if (status) status.textContent = '已保存会话名称。';
     } catch (error) { if (status) status.textContent = error.message; }
   });
-  await initWorkspaceManager();
   await renderCurrent();
   const editor = mountProviderSettings({ get: service.getProviderSettings,
     save: service.saveProviderSettings, report });
@@ -1930,34 +2148,48 @@ const subagentApprovalLabels = {
 };
 const approvalLabel = (status) => subagentApprovalLabels[status] ?? (status || '无');
 
+function agentSummary(prompt) {
+  const text = markdownBody(prompt || '委派任务').textContent.replace(/\s+/g, ' ').trim();
+  const chars = Array.from(text);
+  return chars.length > 68 ? chars.slice(0, 68).join('') + '…' : text;
+}
+
+function agentDecision(row) {
+  const auto = detailCache.get(row.session_id)?.automatic_writes?.filter(write =>
+    write.turn_id === row.parent_run_id && write.call_id.startsWith(row.id + ':')) ?? [];
+  const manual = approvalOrigin(row.approval_status) || (row.approval_status && approvalLabel(row.approval_status));
+  return [manual, auto.length && `自动放行 ${auto.length} 次`].filter(Boolean).join(' · ')
+    || (row.tools?.some(tool => tool.name === 'write_file') ? '审批来源未知' : '无需审批');
+}
+
 async function initSubagents() {
   heading.textContent = '子代理';
-  intro.textContent = '来自当前 Web 进程的后台子代理运行；可使用父轮本次已启用且可委派的工具，写入仍需审批。刷新只重新查询记录，不会重复派发；服务重启后清空。';
-  const scopeFilter = $('subagent-scope');
+  intro.textContent = '查看后台任务进度、授权工具和结果。';
+  const scopeFilter = queueScope('subagent-scope');
   const list = $('subagent-list');
   const detail = $('subagent-detail');
   const results = $('subagent-results');
   let runs = [];
   let selectedId = null;
-  const visible = () => runs.filter((row) => scopeFilter.value !== 'current' || row.session_id === currentSessionId);
+  const visible = () => runs.filter((row) => matchesScope(scopeFilter, row));
   const renderDetail = (row) => {
     if (!row) {
       detail.replaceChildren(el('p', { class: 'empty' }, '选择一条子代理运行查看详情。'));
       return;
     }
+    const origin = sourceOf(row);
     detail.replaceChildren(
-      el('div', { class: 'row-head' }, el('strong', {}, row.prompt || row.id),
+      el('div', { class: 'row-head' }, el('strong', {}, agentSummary(row.prompt)),
         el('span', { class: `badge ${row.status}` }, subagentStatusLabels[row.status] ?? row.status)),
       kv([
-        ['运行 ID', row.id], ['会话', row.session_id], ['父运行', row.parent_run_id ?? '—'],
-        ['父调用', row.parent_call_id ?? '—'], ['深度', row.depth ?? '—'],
+        ['所属对话', [origin.workspace, origin.session, Number.isInteger(origin.index) && `第 ${origin.index + 1} 轮`].filter(Boolean).join(' / ')],
         ['授权工具', (row.allowed_tools ?? []).join('、') || '无'],
-        ['审批状态', approvalLabel(row.approval_status)],
-        ['审批 ID', row.approval_id ?? '—'],
+        ['审批状态', agentDecision(row)],
         ['真实用量', `${row.tokens} tokens · ${row.steps} 步`], ['创建时间', stamp(row.created_at)],
       ]),
-      el('p', {}, row.summary || '（无结果摘要）'),
-      el('details', {}, el('summary', {}, '工具执行状态'), code(row.tools ?? [])),
+      el('details', {}, el('summary', {}, '完整任务指令'), markdownBody(row.prompt || '—')),
+      el('details', {}, el('summary', {}, '运行详情'), kv([['运行 ID', row.id], ['会话 ID', row.session_id],
+        ['父运行', row.parent_run_id ?? '—'], ['父调用', row.parent_call_id ?? '—'], ['深度', row.depth], ['审批 ID', row.approval_id ?? '—']]), code(row.tools ?? [])),
     );
   };
   const render = () => {
@@ -1966,33 +2198,32 @@ async function initSubagents() {
     // 其他会话的运行不能继续留在详情区。
     if (!rows.some((row) => row.id === selectedId)) selectedId = rows[0]?.id ?? null;
     $('subagent-count').textContent = `${rows.length} 条`;
-    list.replaceChildren(...(rows.length ? rows.map((row) => {
-      const open = el('button', { type: 'button', class: 'button', 'data-open-subagent': row.id }, '查看结果');
-      open.onclick = () => { selectedId = row.id; render(); };
+    list.replaceChildren(...(rows.length ? queueGroups(rows, (row) => {
+      const open = el('button', { type: 'button', class: 'row-target', 'aria-pressed': String(row.id === selectedId), 'data-open-subagent': row.id }, agentSummary(row.prompt));
+      open.onclick = () => { selectedId = row.id; render(); list.querySelector('[aria-pressed=true]')?.focus(); };
       return el('article', {
         class: 'item stack', 'data-subagent-run-id': row.id, 'data-status': row.status,
         'data-session-id': row.session_id,
       }, el('div', { class: 'row-head' },
-          el('strong', {}, row.prompt || row.id),
+          open,
           el('span', { class: `badge ${row.status}` }, subagentStatusLabels[row.status] ?? row.status)),
-        el('p', { class: 'meta' }, `会话 ${row.session_id} · 父运行 ${row.parent_run_id ?? '—'} · ${stamp(row.created_at)}`),
-        el('p', { class: 'meta' }, `授权工具：${(row.allowed_tools ?? []).join('、') || '无'} · 审批：${approvalLabel(row.approval_status)}`),
-        el('p', { class: 'meta' }, `${row.tokens} tokens · ${row.steps} 步`),
-        el('div', { class: 'actions' }, open));
-    }) : [el('p', { class: 'empty' }, '还没有子代理运行；在工具页启用 delegate_task 后由聊天发起委派。')]));
-    results.replaceChildren(...(rows.length ? rows.map((row) => el('article', {
-      class: 'item stack', 'data-subagent-result': row.id,
-    }, el('div', { class: 'row-head' }, el('strong', {}, subagentStatusLabels[row.status] ?? row.status),
-        el('span', { class: `badge ${row.status}` }, `${row.steps} 步`)),
-      el('p', {}, row.summary || '（无结果摘要）'),
-      el('p', { class: 'meta' }, `${row.tokens} tokens · ${(row.allowed_tools ?? []).length} 个授权工具 · 审批 ${approvalLabel(row.approval_status)}`)))
-      : [el('p', { class: 'empty' }, '没有结果摘要。')]));
-    renderDetail(rows.find((row) => row.id === selectedId) ?? null);
+        el('div', { class: 'agent-meta meta' },
+          el('span', {}, `${row.tokens} tokens · ${row.steps} 步`),
+          el('span', {}, agentDecision(row))));
+    }) : [el('p', { class: 'empty' }, '在工具目录启用“委派任务”后，可在聊天中让子代理处理任务。')]));
+    const selected = rows.find(row => row.id === selectedId);
+    results.replaceChildren(selected ? el('article', { 'data-subagent-result': selected.id },
+      markdownBody(selected.summary || (selected.status === 'running' ? '任务运行中…' : '暂无结果摘要。')))
+      : el('p', { class: 'empty' }, '没有结果摘要。'));
+    renderDetail(selected);
+    results.closest('section').hidden = !selected;
+    results.closest('.side-panels').scrollTop = 0;
     announced(`共 ${rows.length} 条子代理运行。`);
   };
   scopeFilter.onchange = render;
   const refresh = async () => {
     runs = await service.listSubagents();
+    await hydrateServerSessionViews(runs.map(row => row.session_id));
     render();
   };
   await refresh();
@@ -2000,57 +2231,92 @@ async function initSubagents() {
 
 
 
-const SELECTABLE = new Set(['read_file', 'list_files', 'write_file', 'delegate_task']);
 const APPROVAL_TOOL = new Set(['write_file']);
 const DELEGATION_TOOL = new Set(['delegate_task']);
 const defaultToolSelection = () => ['read_file', 'list_files'];
 
-function initTools(tools) {
-  $('tools-title').textContent = '已注册的 Web 工具';
-  page.querySelector('.meta').textContent = '来自实际工具注册表；只能通过聊天由 Agent 调用 Web 允许的工具。';
-  page.querySelector('.panel-foot').textContent = '默认只读；写入、进程、网络与敏感扩展只有显式启用并在服务端本机配置允许、且经 Web 审批队列批准后才会执行，拒绝则不执行。子代理只拿到父轮本次已启用且可委派的后台工具，写入仍需审批，且不能继续委派或获得进程/网络能力。';
-  const columns = page.querySelector('thead tr');
-  columns.deleteCell(2);
+const toolLabels = Object.assign(Object.create(null), {
+  read_file: ['读取文件', '查看工作区内的文件内容'],
+  list_files: ['浏览目录', '列出目录下的文件和文件夹'],
+  search_files: ['搜索文件', '在工作区内查找文件'],
+  write_file: ['写入文件', '新建或覆盖工作区内的文件'],
+  delegate_task: ['委派任务', '把独立任务交给子代理执行'],
+  execute_command: ['运行命令', '运行允许清单中的本机程序'],
+  run_python: ['运行 Python', '使用获准的解释器执行 Python 代码'],
+  http_get: ['读取网页', '向允许的地址发送 HTTP GET 请求'],
+});
+
+function restriction(name, managed) {
+  if (name === 'execute_command' || name === 'run_python') {
+    if (managed.shell?.configured === false) return '服务端已关闭本机命令执行';
+    return name === 'run_python' ? '当前 Python 解释器未获授权或无法运行' : '没有可运行的已授权程序';
+  }
+  if (name === 'http_get' && managed.http?.configured === false) return '服务端已关闭网络访问';
+  if (name === 'search_files' && managed.search?.configured === false) return '服务端已关闭文件搜索';
+  return '服务端未开放此工具';
+}
+
+function initTools(tools, managed = {}) {
+  $('tools-title').textContent = '聊天工具';
+  page.querySelector('.meta').textContent = '打开后下一轮即可使用，子代理沿用相同的工具和审批规则。';
+  page.querySelector('.panel-foot').replaceChildren(el('details', {},
+    el('summary', {}, '如何启用命令、Python 和网页读取？'),
+    el('p', {}, '在本机 JSON 配置文件中指定允许的程序或网站，启动服务时用 --tool-config 指向该文件。'),
+    el('p', {}, '命令和 Python 使用 shell.enabled 和 shell.allowed_commands。运行 Python 需列出启动服务的解释器绝对路径。'),
+    el('p', {}, '网页读取使用 http.enabled 和 http.allowed_hosts，仅填写允许访问的主机名。重启后仍需逐次审批。')));
+  page.querySelector('thead tr').deleteCell(2);
   const input = $('tool-search');
   const sortedTools = sortToolsByName(tools);
+  const available = tool => tool.selectable && tool.server_enabled !== false;
   const selectableNames = new Set(tools
-    .filter((tool) => tool.selectable)
+    .filter(available)
     .map(({ schema }) => schema?.function?.name)
     .filter(Boolean));
   const render = () => {
     const term = input.value.trim().toLowerCase();
-    const rows = sortedTools.filter(({ schema: { function: { name, description } } }) =>
-      `${name} ${description ?? ''}`.toLowerCase().includes(term))
-       .map(({ schema: { function: { name, description, parameters } }, selectable, delegatable,
-                approval_required: approvalRequired, server_enabled: serverEnabled, kind }) => {
-         const canSelect = Boolean(selectable) && serverEnabled !== false;
-         const checked = canSelect && selectedTools().includes(name);
+    const matches = sortedTools.filter(({ schema: { function: { name, description } } }) =>
+      `${name} ${toolLabels[name]?.join(' ') ?? ''} ${description ?? ''}`.toLowerCase().includes(term));
+    const unavailable = matches.filter(tool => !available(tool));
+    $('unavailable-tools').hidden = !unavailable.length;
+    $('unavailable-list').replaceChildren(...unavailable.map(({ schema }) => {
+      const name = schema.function.name;
+      return el('li', {}, el('strong', {}, toolLabels[name]?.[0] ?? name), ' · ', restriction(name, managed));
+    }));
+    if (term && unavailable.length) $('unavailable-tools').open = true;
+    const rows = matches.filter(available)
+       .map(({ schema: { function: { name, description, parameters } }, delegatable,
+                approval_required: approvalRequired, kind }) => {
+         const checked = selectedTools().includes(name);
          const needsApproval = approvalRequired ?? APPROVAL_TOOL.has(name);
-         const label = (on) => DELEGATION_TOOL.has(name) || kind === 'delegation'
-           ? (on ? '已启用 · 委派（仅父轮）' : '未启用 · 委派（仅父轮）')
-           : kind === 'process' || name === 'execute_command' || name === 'run_python'
-             ? (on ? '已启用 · 进程（需审批 · 不可委派）' : '未启用 · 进程（需审批）')
-             : kind === 'network' || name === 'http_get'
-               ? (on ? '已启用 · 网络（需审批 · 不可委派）' : '未启用 · 网络（需审批）')
-               : needsApproval
-                 ? (on ? '已启用 · 需审批' : '未启用 · 需审批')
-                 : delegatable ? (on ? '已启用 · 可委派' : '未启用 · 可委派')
-                   : (on ? '已启用 · 只读' : '未启用');
+         const label = (on) => {
+           const state = on ? '已启用' : '未启用';
+           if (DELEGATION_TOOL.has(name) || kind === 'delegation') return state + ' · 委派（仅父轮）';
+           const approval = name === 'write_file' ? '按权限审批' : needsApproval ? '需审批' : '';
+           return [state, approval, delegatable ? '可委派' : ''].filter(Boolean).join(' · ');
+         };
          const toggle = el('label', { class: 'tool-toggle' },
-           el('input', { type: 'checkbox', checked, disabled: !canSelect,
+           el('input', { type: 'checkbox', checked,
              'aria-label': `${name} 工具开关` }));
           const status = el('span', { class: 'badge' },
-            canSelect ? label(checked) : '受限 · 不可用');
+            label(checked));
           toggle.querySelector('input').onchange = (event) => {
-           const current = new Set(selectedTools());
+           const current = new Set(selectedTools().filter(item => selectableNames.has(item)));
            if (event.target.checked) current.add(name); else current.delete(name);
-           if (!current.size) defaultToolSelection().forEach((item) => current.add(item));
+           const reset = !current.size;
+           if (reset) defaultToolSelection().forEach((item) => current.add(item));
            writeToolPrefs([...current].filter((item) => selectableNames.has(item)));
-            status.textContent = label(event.target.checked);
+           if (reset) render();
+           else status.textContent = label(event.target.checked);
          };
-         return [name, description ?? '—',
-            el('span', {}, toggle, status),
-         el('details', {}, el('summary', {}, '参数 Schema'), code(parameters))];
+         const [title, purpose] = Object.hasOwn(toolLabels, name) ? toolLabels[name] : [name, description];
+         const scope = name === 'execute_command' ? managed.shell?.allowed_commands
+           : name === 'http_get' ? managed.http?.allowed_hosts : null;
+         const usage = scope?.length ? el('div', {}, purpose, el('details', {},
+           el('summary', {}, name === 'http_get' ? '可访问网站' : '可运行程序'),
+           el('ul', {}, scope.map(value => el('li', {}, value))))) : purpose;
+         return [el('div', {}, title, title !== name && el('div', { class: 'meta' }, name)), usage ?? '—',
+            el('span', { class: 'tool-state' }, toggle, status),
+         el('details', {}, el('summary', {}, '调用参数'), description, code(parameters))];
         });
     table('tool-list', rows, '没有匹配的工具。');
   };
@@ -2106,9 +2372,18 @@ async function start() {
     else if (route === 'approvals') await initApprovals();
     else if (route === 'audit') await initAudit();
     else if (route === 'subagents') await initSubagents();
-    else if (route === 'tools') initTools(await service.listTools());
+    else if (route === 'tools') initTools(await service.listTools(), runtimeInfo.capabilities.managed_tools);
     else if (route === 'settings') await initSettings(runtimeInfo);
     page.hidden = false;
+    if (route === 'chat') {
+      const stream = $('chat-stream');
+      const anchor = new URLSearchParams(location.search).get('message');
+      const target = anchor && document.getElementById(anchor);
+      if (target && stream.contains(target)) {
+        target.scrollIntoView({ block: 'center' });
+        target.focus({ preventScroll: true });
+      } else stream.scrollTop = stream.scrollHeight;
+    }
   } catch (cause) {
     report(`无法加载 Web 页面：${cause.message}`);
     $('retry').hidden = false;

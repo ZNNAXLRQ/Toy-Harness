@@ -80,3 +80,27 @@ label.field:has(> select:empty) { display: none; }
   .panel, .chat-panel { padding: 14px; }
   .actions > a:not(.button), #session-list a, .operation-item .row-head > a { min-height: 34px; }
 }
+
+#operation-list .item { gap: 7px; }
+#operation-list .actions { margin: 0; }
+#operation-list .actions a { min-height: 0; border: none; background: transparent; padding: 0; border-radius: 0; }
+
+.operation-context { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.operation-context:empty { display: none; }
+.operation-time { font-variant-numeric: tabular-nums; white-space: nowrap; }
+#operation-list .actions { flex-wrap: wrap; }
+@media (min-width: 1050px) {
+  #page #operation-list .operation-item {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr) 100px 110px 86px;
+    align-items: center; min-height: 58px; column-gap: 12px;
+  }
+  .operation-item .row-head { display: contents; }
+  .operation-item .row-head > :first-child { grid-area: 1 / 1; justify-self: start; }
+  .operation-item .row-head > .badge { grid-area: 1 / 5; justify-self: stretch; }
+  .operation-context { grid-area: 1 / 2; }
+  .operation-context > .meta { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
+  .operation-item .operation-time { grid-area: 1 / 3; }
+  #operation-list .operation-item > :is(.actions, details:not([open])) { grid-area: 1 / 4; justify-self: start; justify-content: flex-start; }
+  #operation-list .operation-item:has(> .actions) > details:not([open]),
+  .operation-item > :is(p, details[open]) { grid-column: 1 / -1; grid-row: auto; }
+}

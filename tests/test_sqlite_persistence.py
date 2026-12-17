@@ -187,7 +187,7 @@ async def test_legacy_sample_upgrade_is_idempotent_and_keeps_rows(tmp_path):
     assert len(backup_files(path)) == 1
 
     with sqlite3.connect(path) as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 3
         tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         assert {"turns", "turn_steps", "model_calls", "session_events"} <= tables
         # Old rows survive in their original tables.

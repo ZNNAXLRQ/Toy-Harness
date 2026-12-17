@@ -26,6 +26,7 @@ from dotenv import load_dotenv
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from pydantic_settings import (
     BaseSettings,
+    DotEnvSettingsSource,
     PydanticBaseSettingsSource,
     SettingsConfigDict,
     YamlConfigSettingsSource,
@@ -188,6 +189,7 @@ class HarnessSettings(BaseSettings):
         # 拼错的顶层键必须报错：``llm.activ: openai`` 静默回落 deepseek 是这里最贵的
         # 一次误配置（用户以为换了厂商，实际还在用上一家）。新增 section 要走显式改代码。
         extra="forbid",
+        hide_input_in_errors=True,
     )
 
     server: ServerSettings = Field(default_factory=ServerSettings)
@@ -204,10 +206,16 @@ class HarnessSettings(BaseSettings):
         settings_cls: type[BaseSettings],
         init_settings: PydanticBaseSettingsSource,
         env_settings: PydanticBaseSettingsSource,
-        dotenv_settings: PydanticBaseSettingsSource,
+        dotenv_settings: DotEnvSettingsSource,
         file_secret_settings: PydanticBaseSettingsSource,
     ) -> tuple[PydanticBaseSettingsSource, ...]:
         """yaml 插在 dotenv 之后：文件提供基线，环境变量负责覆盖。"""
+        # The same .env also holds provider credentials and Web profile settings.
+        prefix = cls.model_config["env_prefix"].lower()
+        dotenv_settings.env_vars = {
+            key: value for key, value in dotenv_settings.env_vars.items()
+            if key.lower().startswith(prefix)
+        }
         return (
             init_settings,
             env_settings,

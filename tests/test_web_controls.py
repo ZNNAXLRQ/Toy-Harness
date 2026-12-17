@@ -69,6 +69,12 @@ def test_workspace_write_releases_canonical_workspace_target(tmp_path):
         body = response.json()
         assert response.status_code == 200 and body["result"]["success"] is True
         assert body["permission"] == "workspace_write"
+        detail = client.get("/api/sessions/ww").json()
+        auto, = detail["automatic_writes"]
+        assert auto["permission"] == "workspace_write"
+        assert auto["call_id"] == detail["tool_calls"][0]["id"]
+        assert auto["target"] == "created.txt"
+        assert not detail["approvals"]
         assert "approval_required" not in [event["kind"] for event in body["events"]]
         assert (tmp_path / "created.txt").read_text(encoding="utf-8") == "approved"
         assert client.get("/api/approvals?pending=1").json()["approvals"] == []

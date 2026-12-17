@@ -133,7 +133,12 @@ export function projectTurnOperations(session, turn, { index = 0, turnId = turnK
     approvals: Array.isArray(turn.approvals) ? turn.approvals : [],
     tool_calls: Array.isArray(turn.tool_calls) ? turn.tool_calls : [],
   }, { descending: false });
-  return dedupeApprovalRows(rows).map((row) => {
+  const calls = new Map((turn.calls ?? []).map(call => [call.id, call]));
+  return dedupeApprovalRows(rows).filter(row => !calls.get(row.id)?.reverted).map((row) => {
+    row.call = calls.get(row.id);
+    const agent = turn.agents?.find(item => item.parent_call_id === row.id);
+    if (agent?.summary) row.subagent_summary = agent;
+    row.failure = row.call?.failure ?? (row.events.some(event => ['turn_failed', 'agent_end'].includes(event.kind)) ? turn.failure : null);
     row.turn_id = turnId;
     row.turn_index = index;
     row.turn_prompt = turn.prompt ?? null;
@@ -153,6 +158,7 @@ export function projectRecoveryOperations(session, checkpoints = [], audits = []
   return [
     ...checkpoints.filter((point) => point.session_id === session.id && isRecoveryCheckpoint(point)).map((point) => ({
       ...org, id: point.id, checkpoint_id: point.id, kind: 'checkpoint', status: 'created',
+      checkpoint: point,
       label: point.description || (point.kind === 'write' ? '自动检查点' : '手动检查点'),
       created_at: point.created_at,
     })),

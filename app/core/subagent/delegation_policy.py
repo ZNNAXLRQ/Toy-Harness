@@ -5,12 +5,8 @@
 
 边界（Web 入口）：
 
-1. **工具来自父轮本轮的实际授权**：子代理只能使用「父轮本次已启用 ∩ 服务端已开放 ∩
-   适合后台执行」的工具（``DELEGATABLE_TOOLS``）。``execute_command`` / ``run_python``
-   不在 Web 的开放范围内，``delegate_task`` 也不可再委派（防止递归）。
-2. **写入仍走审批**：``write_file`` 可以委派，但子代理没有自我批准通道；它复用父轮的
-   审批队列，一次批准只派发一次，拒绝则不派发。目标路径必须能被 ``Workspace.resolve``
-   规范化到工作区内，否则直接拒绝。
+1. Web 默认继承父轮当前启用的执行工具，可显式缩小范围。禁止递归委派。
+2. 子代理使用父轮的工作区和审批规则，不能自行批准。
 3. **深度有限**：``depth`` 从 1 开始，超过 ``max_depth`` 直接拒绝。Web 使用
    ``max_depth=1``，并且子代理的工具视图里根本没有 ``delegate_task``，两层都阻断递归。
 4. **可结束**：没有固定 token 预算中止（正常长任务可以完成并如实统计用量），但保留
@@ -25,13 +21,13 @@ from app.common.exception import SubagentError
 
 READ_ONLY_TOOLS = frozenset({"read_file", "list_files"})
 WRITE_TOOLS = frozenset({"write_file"})
-DELEGATABLE_TOOLS = READ_ONLY_TOOLS | WRITE_TOOLS
+DELEGATE_TOOL = "delegate_task"
 DEFAULT_ALLOWED_TOOLS = READ_ONLY_TOOLS
 
 
 @dataclass(frozen=True)
 class DelegationPolicy:
-    allowed_tools: frozenset[str] = DEFAULT_ALLOWED_TOOLS
+    allowed_tools: frozenset[str] | None = DEFAULT_ALLOWED_TOOLS
     max_depth: int = 2
     max_concurrency: int = 2
     max_iterations: int = 8
@@ -40,14 +36,11 @@ class DelegationPolicy:
     claim_timeout_seconds: float = 30.0
 
     def __post_init__(self) -> None:
-        if not self.allowed_tools:
-            raise SubagentError("subagent allowed_tools must not be empty")
-        forbidden = set(self.allowed_tools) - DELEGATABLE_TOOLS
-        if forbidden:
-            raise SubagentError(
-                f"tool(s) cannot be delegated to a subagent: {sorted(forbidden)}",
-                detail={"forbidden": sorted(forbidden), "delegatable": sorted(DELEGATABLE_TOOLS)},
-            )
+        if self.allowed_tools is not None:
+            if not self.allowed_tools:
+                raise SubagentError("subagent allowed_tools must not be empty")
+            if DELEGATE_TOOL in self.allowed_tools:
+                raise SubagentError("recursive delegation is not permitted")
         for name in ("max_depth", "max_concurrency", "max_iterations"):
             value = getattr(self, name)
             if not isinstance(value, int) or isinstance(value, bool) or value < 1:
@@ -67,6 +60,10 @@ class DelegationPolicy:
                 detail={"depth": depth, "max_depth": self.max_depth},
             )
 
+    def permits(self, name: str) -> bool:
+        # None means inherit from the caller, never from the entire registry.
+        return name != DELEGATE_TOOL and (self.allowed_tools is None or name in self.allowed_tools)
+
     def resolve_tools(self, requested: Sequence[str], available: Sequence[str]) -> tuple[str, ...]:
         """把「任务请求的工具」与「策略允许的工具」与「本轮实际可用的工具」求交。
 
@@ -75,13 +72,14 @@ class DelegationPolicy:
         """
 
         available_set = set(available)
+        allowed = {name for name in available_set if self.permits(name)}
         if requested:
             wanted = set(requested)
-            forbidden = wanted - set(self.allowed_tools)
+            forbidden = {name for name in wanted if not self.permits(name)}
             if forbidden:
                 raise SubagentError(
                     f"tool(s) not permitted for subagents: {sorted(forbidden)}",
-                    detail={"forbidden": sorted(forbidden), "allowed": sorted(self.allowed_tools)},
+                    detail={"forbidden": sorted(forbidden), "allowed": sorted(allowed)},
                 )
             missing = wanted - available_set
             if missing:
@@ -90,11 +88,11 @@ class DelegationPolicy:
                     detail={"missing": sorted(missing), "available": sorted(available_set)},
                 )
         else:
-            wanted = set(self.allowed_tools) & available_set
+            wanted = allowed
             if not wanted:
                 raise SubagentError(
                     "no permitted tools are available for this subagent",
-                    detail={"allowed": sorted(self.allowed_tools), "available": sorted(available_set)},
+                    detail={"allowed": sorted(allowed), "available": sorted(available_set)},
                 )
         selected = tuple(name for name in available if name in wanted)
         if not selected:

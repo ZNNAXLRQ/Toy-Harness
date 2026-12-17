@@ -343,6 +343,13 @@ def test_summary_coverage_uses_persisted_sequences_across_system_rows(tmp_path):
     persisted = [row for row in rows if row.role == "summary"]
     assert len(persisted) == 1
     assert persisted[0].seq == 7
+    snapshot = runtime.state.call("list_context_history", "coverage")[-1]
+    assert snapshot.summary_message_id == persisted[0].id and snapshot.summary_included
+    assert json.loads(snapshot.included_ranges_json) == [[1, 2], [4, 4], [6, 6]]
+    assert json.loads(snapshot.excluded_ranges_json) == [[5, 5]]
+    assert snapshot.prefix_hash == third.engine.prefix_hash
+    checkpoint = runtime.state.call("save_checkpoint", "coverage", seq=7)
+    assert checkpoint.context_snapshot_id == snapshot.id
     assert persisted[0].content.startswith("消息 5；")
     assert "消息 4" not in persisted[0].content
     sent = third.engine.provider.requests[0]["messages"]

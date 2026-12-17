@@ -19,7 +19,9 @@ const errors = new Map([
   ['approval_required', '本轮需要人工审批后才能继续。'],
   ['not_found', '找不到请求的运行或审批记录。'],
   ['conflict', '该操作已被处理，或当前轮次不允许继续。'],
-  ['invalid_workspace', '工作区目录无效：必须是启动根目录内已存在的目录。'],
+  ['invalid_workspace', '只能添加工作区根目录内已有的文件夹。要创建新目录，请输入文件夹名并选择「新建工作区」。'],
+  ['workspace_creation_failed', '无法创建文件夹，请只输入一个有效的文件夹名，并确认根目录可写。'],
+  ['workspace_exists', '同名文件或目录已存在。已有文件夹可直接选择「添加已有目录」。'],
   ['workspace_unavailable', '工作区目录不可用（可能已被移动或删除）。'],
   ['workspace_error', '工作区操作失败。'],
   ['active_turn', '会话仍在运行或等待审批，暂不能回滚。'],
@@ -153,9 +155,9 @@ export function createWebService(fetcher = globalThis.fetch.bind(globalThis)) {
       if (!Array.isArray(data?.workspaces) || !data.workspaces.every(workspaceRow)) throw invalid();
       return data.workspaces;
     },
-    async registerWorkspace({ path, name = undefined }) {
+    async registerWorkspace({ path, name = undefined, create = false }) {
       const { data } = await request('/api/workspaces', {
-        method: 'POST', body: { path, ...(name ? { name } : {}) },
+        method: 'POST', body: { path, ...(create ? { create: true } : {}), ...(name ? { name } : {}) },
       });
       if (!workspaceRow(data?.workspace)) throw invalid();
       return data.workspace;

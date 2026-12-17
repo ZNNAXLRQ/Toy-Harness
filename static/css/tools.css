@@ -199,3 +199,31 @@ label.field:has(> select:empty) { display: none; }
 /* Tool rows keep the card rhythm and the toggle stays comfortably tappable. */
 .tool-toggle input { inline-size: 20px; block-size: 20px; }
 .tools-table .badge { justify-content: flex-start; }
+
+.tool-state { display: flex; gap: 8px; align-items: center; }
+.tools-table .badge { white-space: normal; line-height: 1.5; }
+.tools-table .tool-state > .badge:only-child { background: none; color: var(--muted); padding: 0; }
+.tools-table thead th:nth-child(2) { width: 30%; }
+.tools-table thead th:nth-child(3) { width: 32%; }
+.tools-table thead th:last-child { width: 16%; }
+.tools-table summary { cursor: pointer; color: var(--muted); }
+.tools-table th .meta { margin-top: 3px; font-family: monospace; font-weight: 400; }
+
+#page .tools-table { border-spacing: 0; }
+#page .tools-table tbody tr > * { border: 0; border-bottom: 1px solid var(--line); border-radius: 0; height: auto; padding-block: 10px; }
+#page .tool-toggle input { appearance: none; position: relative; width: 34px; height: 20px; min-height: 0; padding: 0; border: none; border-radius: 20px; background: #aab6c2; cursor: pointer; }
+#page .tool-toggle input::before { content: ""; position: absolute; top: 3px; left: 3px; width: 14px; height: 14px; border-radius: 50%; background: white; }
+#page .tool-toggle input:checked { background: #317761; }
+#page .tool-toggle input:checked::before { left: 17px; }
+
+#page .tools-table .tool-state { gap: 12px; }
+#page .tools-table details { overflow-wrap: anywhere; }
+#page #unavailable-tools { margin-top: 14px; }
+@media(min-width: 1060px) {
+  #page .tools-table { table-layout: fixed; width: 100%; }
+  #page .tools-table thead th:nth-child(1) { width: 22%; }
+  #page .tools-table thead th:nth-child(2) { width: 30%; }
+  #page .tools-table thead th:nth-child(3) { width: 34%; }
+  #page .tools-table thead th:last-child { width: 14%; }
+  #page .tools-table :is(td,th) { vertical-align: middle; }
+}

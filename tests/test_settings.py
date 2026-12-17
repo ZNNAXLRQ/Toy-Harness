@@ -34,6 +34,14 @@ logging:
 """
 
 
+@pytest.fixture(autouse=True)
+def isolate_project_dotenv(monkeypatch, tmp_path):
+    dotenv_file = tmp_path / "project.env"
+    load_env = settings_module.load_env
+    monkeypatch.setitem(HarnessSettings.model_config, "env_file", dotenv_file)
+    monkeypatch.setattr(settings_module, "load_env", lambda: load_env(dotenv_file))
+
+
 @pytest.fixture
 def config_file(monkeypatch, tmp_path):
     path = tmp_path / "config.yaml"
@@ -62,6 +70,21 @@ def test_empty_config_file_uses_defaults(config_file):
     config_file.write_text("", encoding="utf-8")
 
     assert HarnessSettings().llm.active == "deepseek"
+
+
+def test_shared_dotenv_uses_only_harness_settings(config_file, monkeypatch):
+    monkeypatch.delenv("HARNESS_DATABASE__PATH", raising=False)
+    dotenv_file = config_file.with_name(".env")
+    dotenv_file.write_text(
+        "BASE_URL=https://provider.example/v1\n"
+        "OPENAI_API_KEY=placeholder-key\n"
+        "HARNESS_DATABASE__PATH=./data/from-dotenv.db\n",
+        encoding="utf-8",
+    )
+
+    assert HarnessSettings(_env_file=dotenv_file).database_path() == (
+        PROJECT_ROOT / "data" / "from-dotenv.db"
+    ).resolve()
 
 
 def test_yaml_provides_the_baseline(sample_config):

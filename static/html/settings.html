@@ -14,8 +14,8 @@
   <div id="sidebar-slot"></div>
   <main id="main" tabindex="-1">
     <header class="masthead">
-      <div><h1 id="page-title" tabindex="-1">设置</h1><p>管理本机项目的 OpenAI-compatible Provider 连接。</p></div>
-      <div class="header-tools"><label class="workspace" for="session-select"><span class="sr-only">当前会话</span><select id="session-select" disabled><option>加载中…</option></select></label><span class="badge mode">Web 模式</span><span class="avatar" aria-hidden="true">U</span></div>
+      <div><h1 id="page-title" tabindex="-1">设置</h1><p>设置默认连接和聊天时可选的模型。</p></div>
+      <div class="header-tools"><span class="badge mode">Web 模式</span><span class="avatar" aria-hidden="true">U</span></div>
     </header>
     <div class="content">
       <div id="error" class="notice error" role="alert" hidden></div>
@@ -29,46 +29,26 @@
             <button type="button" id="llm-tab" role="tab" aria-controls="llm-panel" aria-selected="true">模型配置</button>
             <button type="button" id="runtime-tab" role="tab" aria-controls="runtime-panel" aria-selected="false" tabindex="-1">运行环境</button>
           </div>
-          <section class="card panel" id="llm-panel" role="tabpanel" aria-labelledby="llm-tab" tabindex="0"><h2>模型配置</h2><dl id="llm-config" class="kv"></dl><div id="provider-editor"></div>
-            <div class="model-profiles" id="model-profiles" aria-labelledby="model-profiles-title">
-              <div class="section-head"><div><h3 id="model-profiles-title">可选模型</h3><p class="meta">模型配置只保存名称与模型标识；Base URL 与密钥由服务端管理，不会下发到浏览器，也不会随每轮请求覆盖。</p></div><button type="button" id="profile-add" class="button">添加模型配置</button></div>
+          <section class="settings-grid" id="llm-panel" role="tabpanel" aria-labelledby="llm-tab" tabindex="0">
+            <section class="card panel"><h2>服务连接</h2><dl id="llm-config" class="kv"></dl><div id="provider-editor"></div></section>
+            <div class="card panel model-profiles" id="model-profiles" aria-labelledby="model-profiles-title">
+              <div class="section-head"><div><h2 id="model-profiles-title">聊天模型</h2></div><button type="button" id="profile-add" class="button">添加模型</button></div>
+              <p class="meta" id="profile-note"></p>
               <ul id="profile-list" class="profile-list" aria-live="polite"></ul>
               <form id="profile-form" class="stack" hidden>
                 <input type="hidden" name="id">
                 <div class="profile-fields">
                   <label class="field" for="profile-label">显示名称<input id="profile-label" name="label" maxlength="80" required autocomplete="off"></label>
-                  <label class="field" for="profile-model">模型标识<input id="profile-model" name="model" maxlength="2048" required autocomplete="off" placeholder="例如 fake-model-a"></label>
-                  <label class="field" for="profile-provider">Provider<select id="profile-provider" name="provider"><option value="openai-compatible">OpenAI-compatible</option><option value="custom-gateway">自定义兼容网关</option></select></label>
+                  <label class="field" for="profile-model">模型标识<input id="profile-model" name="model" maxlength="2048" required autocomplete="off" placeholder="填写服务商提供的模型 ID"></label>
+                  <label class="field" for="profile-provider">服务商<select id="profile-provider" name="provider"><option value="openai-compatible">OpenAI-compatible</option><option value="custom-gateway">自定义兼容网关</option></select></label>
                 </div>
                 <div class="actions"><button type="submit" class="primary">保存模型配置</button><button type="button" id="profile-cancel" class="button">取消</button><span id="profile-status" class="meta" role="status"></span></div>
               </form>
-              <p class="notice meta" id="profile-note">离线模式使用进程内 FakeProvider，自定义模型名只用于显示和选择，不会外连；已存在的单条 Provider 配置自动作为默认项。</p>
             </div>
           </section>
+          <section class="stack" id="runtime-panel" role="tabpanel" aria-labelledby="runtime-tab" tabindex="0" hidden>
           <section class="card panel" aria-labelledby="current-session-title"><h2 id="current-session-title">当前会话</h2><dl id="current-session-summary" class="kv"></dl><form id="current-session-form" class="actions"><label class="field grow" for="current-session-name">会话名称<input id="current-session-name" name="name" maxlength="80" required></label><button type="submit" class="primary">保存名称</button><span id="current-session-status" class="meta" role="status"></span></form></section>
-          <section class="card panel" id="runtime-panel" role="tabpanel" aria-labelledby="runtime-tab" tabindex="0" hidden><h2>运行环境</h2><dl id="runtime-config" class="kv"></dl>
-            <div class="workspace-prefs" id="workspace-settings" aria-labelledby="workspace-title">
-              <div class="section-head"><div><h3 id="workspace-title">工作区登记与默认值</h3><p class="meta">登记启动根目录内的目录、改名并设置默认工作区；默认值由服务端 SQLite 保存，真实决定新会话目录。</p></div><span class="badge">服务端</span></div>
-              <dl id="workspace-runtime" class="kv"></dl>
-              <form id="workspace-register-form" class="actions">
-                <label class="field grow" for="workspace-path">目录（启动根目录内）<input id="workspace-path" name="path" maxlength="4096" placeholder="例如 workspace/alpha 或 alpha" required autocomplete="off"></label>
-                <label class="field grow" for="workspace-name">显示名称（可选）<input id="workspace-name" name="name" maxlength="120" placeholder="留空使用目录名" autocomplete="off"></label>
-                <button type="submit" class="primary">登记工作区</button>
-                <span id="workspace-status" class="meta" role="status"></span>
-              </form>
-              <form id="workspace-rename-form" class="actions">
-                <label class="field grow" for="workspace-select">已登记工作区<select id="workspace-select" disabled><option>加载中…</option></select></label>
-                <label class="field grow" for="workspace-rename">新名称<input id="workspace-rename" name="rename" maxlength="120" required autocomplete="off"></label>
-                <button type="submit" class="primary">保存工作区名称</button>
-              </form>
-              <div class="actions">
-                <button type="button" id="workspace-set-default">设为默认工作区</button>
-                <button type="button" id="workspace-clear-default" disabled>清除默认工作区</button>
-              </div>
-              <ul id="workspace-list" class="workspace-list" aria-live="polite"></ul>
-              <p id="workspace-precedence" class="meta"></p>
-              <p class="notice">已创建会话的实际目录由服务端固定；修改默认值只影响之后创建的新会话，不会移动旧会话或隐藏历史。</p>
-            </div>
+          <section class="card panel"><h2>运行环境</h2><dl id="runtime-config" class="kv"></dl></section>
           </section>
         </div>
       </div>

@@ -82,7 +82,11 @@ class SqliteStore(HistoryStore, WorkspaceStore):
         directory = self.new_session_directory(db, cwd=cwd, workspace_id=workspace_id)
         if session_id is not None and (not isinstance(session_id, str) or not session_id):
             raise StateError("session id must be a non-empty string")
+        workspace = self._workspace_row_for_cwd(db, directory) if directory else None
         fields = {
+            "workspace_id": workspace.id if workspace else None,
+            "approval_policy": "default",
+            "is_pinned": 0,
             "cwd": directory,
             "title": title,
             "agents_md_version": agents_md_version,
@@ -177,6 +181,7 @@ class SqliteStore(HistoryStore, WorkspaceStore):
                 session_id=session_id,
                 message_id=message.id,
                 tool_name=c.name,
+                risk_level="sensitive" if c.name in {"write_file", "run_python", "execute_command", "http_get"} else None,
                 arguments=c.arguments,
                 status="pending",
             )
@@ -287,7 +292,14 @@ class SqliteStore(HistoryStore, WorkspaceStore):
             )
         except (ValueError, TypeError) as exc:
             raise StateError("unserializable tool result") from exc
-        insert(db, "observations", tool_call_id=call_id, content=content)
+        data = result.data if isinstance(result.data, dict) else {}
+        finished = now()
+        exit_code = data.get("returncode")
+        insert(db, "observations", tool_call_id=call_id, content=content,
+               content_type="text" if isinstance(result.data, str) else "json",
+               exit_code=exit_code if type(exit_code) is int and -(2**63) <= exit_code < 2**63 else None,
+               is_truncated=bool(data.get("clipped") or data.get("truncated")),
+               duration_ms=finished - call.started_at if call.started_at else None)
         message = append(db, call.session_id, "tool", content, call_id)
         db.execute(
             "UPDATE tool_calls SET status=?, reversible=? WHERE id=?",
@@ -295,8 +307,8 @@ class SqliteStore(HistoryStore, WorkspaceStore):
         )
         code = "tool_error" if result.status == "error" else None
         db.execute(
-            "UPDATE tool_calls SET finished_at=?,error_code=? WHERE id=?",
-            (now(), code, call_id),
+            "UPDATE tool_calls SET finished_at=?,error_code=?,error_message=? WHERE id=?",
+            (finished, code, str(result.data)[:512] if code else None, call_id),
         )
         end_step(db, call.step_id, status, code)
         emit(
@@ -348,6 +360,8 @@ class SqliteStore(HistoryStore, WorkspaceStore):
             tool_name=tool_name,
             arguments=arguments,
             description=description,
+            policy=require(db, "sessions", session_id).approval_policy or "default",
+            risk_level=call.risk_level,
             status="pending",
         )
 
@@ -369,7 +383,7 @@ class SqliteStore(HistoryStore, WorkspaceStore):
         return approval
 
     @operation(write=True)
-    def decide_approval(self, db, approval_id, decision, *, actor):
+    def decide_approval(self, db, approval_id, decision, *, actor, reason=None):
         approval = require(db, "approvals", approval_id)
         if approval.status != "pending":
             raise ApprovalError("approval already decided")
@@ -378,8 +392,8 @@ class SqliteStore(HistoryStore, WorkspaceStore):
             raise ConflictError("call no longer awaiting approval")
         decision = ApprovalDecision(decision)
         db.execute(
-            "UPDATE approvals SET status=?,decided_by=?,decided_at=? WHERE id=?",
-            (decision, actor, now(), approval_id),
+            "UPDATE approvals SET status=?,decided_by=?,decided_at=?,decision_reason=? WHERE id=?",
+            (decision, actor, now(), redact_values(reason), approval_id),
         )
         insert(
             db,
@@ -660,6 +674,7 @@ class SqliteStore(HistoryStore, WorkspaceStore):
             db,
             "subagent_runs",
             parent_call_id=parent_task_id,
+            cwd=turn.cwd if turn else None,
             turn_id=parent.turn_id if parent else (turn.id if turn else None),
             id=run_id,
             session_id=session_id,

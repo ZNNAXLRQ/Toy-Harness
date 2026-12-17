@@ -14,8 +14,8 @@
   <div id="sidebar-slot"></div>
   <main id="main" tabindex="-1">
     <header class="masthead">
-      <div><h1 id="page-title" tabindex="-1">子代理</h1><p>查看父会话委派的后台任务、授权工具、审批状态与结果摘要；记录只保存在当前 Web 进程，刷新只重新查询，服务重启后清空。</p></div>
-      <div class="header-tools"><label class="workspace" for="session-select"><span class="sr-only">当前会话</span><select id="session-select" disabled><option>加载中…</option></select></label><span class="badge mode">Web 模式</span><span class="avatar" aria-hidden="true">U</span></div>
+      <div><h1 id="page-title" tabindex="-1">子代理</h1><p>查看后台委派的进度、授权工具和结果。</p></div>
+      <div class="header-tools"><span class="badge mode">Web 模式</span><span class="avatar" aria-hidden="true">U</span></div>
     </header>
     <div class="content">
       <div id="error" class="notice error" role="alert" hidden></div>
@@ -26,13 +26,13 @@
       <div id="page" data-page="subagents" aria-busy="true" hidden>
         <div class="grid delegation-grid">
           <section class="card panel" aria-labelledby="tasks-title">
-            <div class="section-head"><div><h2 id="tasks-title">委派任务</h2><p class="meta">按创建时间倒序</p></div><span id="subagent-count" class="badge"></span></div>
-            <label class="field scope-field">会话范围<select id="subagent-scope"><option value="all">全部会话</option><option value="current">当前会话</option></select></label>
+            <div class="section-head"><div><h2 id="tasks-title">委派任务</h2></div><span id="subagent-count" class="badge"></span></div>
+            <label class="field scope-field">会话范围<select id="subagent-scope"><option value="all">全部会话</option></select></label>
             <div id="subagent-list" class="stack"></div>
           </section>
           <div class="stack side-panels">
             <section class="card panel" aria-labelledby="subagent-detail-title"><h2 id="subagent-detail-title" tabindex="-1">所选子代理</h2><div id="subagent-detail"></div></section>
-            <section class="card panel" aria-labelledby="subagent-results-title"><h2 id="subagent-results-title">结果摘要</h2><p class="meta">当前进程记录的父轮汇总</p><div id="subagent-results" class="stack"></div></section>
+            <section class="card panel" aria-labelledby="subagent-results-title"><h2 id="subagent-results-title">结果摘要</h2><div id="subagent-results" class="stack"></div></section>
           </div>
         </div>
       </div>

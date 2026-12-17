@@ -147,6 +147,12 @@ def checkpoint(db, sid, seq, phase, *, state_json=None, description=None):
         "checkpoints",
         id=identifier,
         session_id=sid,
+        workspace_id=session.workspace_id,
+        context_snapshot_id=db.execute(
+            "SELECT (SELECT id FROM context_snapshots WHERE session_id=? "
+            "AND (? IS NULL OR turn_id=?) ORDER BY rowid DESC LIMIT 1) AS latest",
+            (sid, event.turn_id, event.turn_id)
+        ).fetchone().latest,
         seq=seq,
         state_json=state_json,
         description=description,
@@ -200,8 +206,8 @@ class HistoryStore:
             seq=message_seq(db, session_id) + 1,
         )
         db.execute(
-            """INSERT INTO turns(id,session_id,turn_no,user_message_id,status,started_at,cwd,requirements_version)
-           VALUES(?,?,?,?,'running',?,?,?)""",
+            """INSERT INTO turns(id,session_id,turn_no,user_message_id,status,started_at,cwd,workspace_id,requirements_version)
+           VALUES(?,?,?,?,'running',?,?,?,?)""",
             (
                 tid,
                 session_id,
@@ -209,6 +215,7 @@ class HistoryStore:
                 msg.id,
                 msg.created_at,
                 session.cwd,
+                session.workspace_id,
                 self._requirements(db, session_id)["version"],
             ),
         )
@@ -302,7 +309,42 @@ class HistoryStore:
             self._finish_model(db, call, None, "interrupted")
 
     @operation(write=True)
-    def begin_model(self, db, session_id, provider, model, *, run_id=None):
+    def record_blocked_context(self, db, session_id, turn_id, snapshot):
+        turn = require(db, "turns", turn_id)
+        if turn.session_id != session_id or not snapshot.get("blocked_reason"):
+            raise ConflictError("invalid blocked context")
+        insert(db, "context_snapshots", session_id=session_id, turn_id=turn_id, **snapshot)
+
+    @operation()
+    def latest_context(self, db, session_id):
+        return db.execute(
+            "SELECT estimated_tokens,token_budget,coverage_passed,blocked_reason,requirements_version "
+            "FROM context_snapshots WHERE session_id=? ORDER BY rowid DESC LIMIT 1",
+            (session_id,)).fetchone()
+
+    @operation()
+    def list_session_overviews(self, db, *, workspace_id=None, limit=100):
+        return db.execute("SELECT id,workspace_id,title,status,tool_count,total_tokens,latest_turn_status,"
+                          "last_event_seq,last_activity_at FROM v_session_overview "
+                          "WHERE (? IS NULL OR workspace_id=?) ORDER BY last_activity_at DESC LIMIT ?",
+                          (workspace_id, workspace_id, page(limit))).fetchall()
+
+    @operation()
+    def list_context_history(self, db, session_id, *, turn_id=None):
+        return db.execute(
+            "SELECT * FROM v_context_history WHERE session_id=? AND (? IS NULL OR turn_id=?) "
+            "ORDER BY created_at, (SELECT rowid FROM context_snapshots s WHERE s.id=v_context_history.id)",
+            (session_id, turn_id, turn_id)).fetchall()
+
+    @operation(write=True)
+    def subagent_tool_event(self, db, run_id, call_id, name, status):
+        run = require(db, "subagent_runs", run_id)
+        emit(db, run.session_id, "subagent_tool_" + status, turn_id=run.turn_id,
+             subagent_run_id=run_id, tool_call_id=run_id + ":" + call_id,
+             payload={"name": name, "status": status})
+
+    @operation(write=True)
+    def begin_model(self, db, session_id, provider, model, *, run_id=None, snapshot=None):
         turn = active_turn(db, session_id)
         tid = turn.id if turn else None
         if run_id:
@@ -320,6 +362,8 @@ class HistoryStore:
             if previous and previous.status == "interrupted"
             else 1
         )
+        if tid and not run_id:
+            db.execute("UPDATE turns SET provider=?,model=? WHERE id=?", (provider, model, tid))
         step_id = step(db, tid, "model")
         call = insert(
             db,
@@ -344,6 +388,21 @@ class HistoryStore:
             subagent_run_id=run_id,
             payload={"attempt": attempt, "provider": provider, "model": model},
         )
+        if snapshot is not None:
+            # In-turn tool results are protected from trimming. Replace the
+            # engine's temporary indexes with their committed message sequences.
+            spans = json.loads(snapshot["included_ranges_json"])
+            last = spans[-1][1] if spans else 0
+            for row in db.execute("SELECT seq FROM messages WHERE session_id=? AND turn_id=? "
+                                  "AND seq>? AND role IN ('assistant','tool') ORDER BY seq",
+                                  (session_id, tid, last)):
+                if spans and spans[-1][1] + 1 == row.seq:
+                    spans[-1][1] = row.seq
+                else:
+                    spans.append([row.seq, row.seq])
+            snapshot = {**snapshot, "included_ranges_json": json.dumps(spans)}
+            insert(db, "context_snapshots", session_id=session_id, turn_id=tid,
+                   model_call_id=call.id, subagent_run_id=run_id, **snapshot)
         return call.id
 
     @operation(write=True)
@@ -397,10 +456,11 @@ class HistoryStore:
         )
 
     @operation()
-    def list_events(self, db, session_id, after_event_seq=0, limit=100):
+    def list_events(self, db, session_id, after_event_seq=0, limit=100, *, turn_id=None):
         return db.execute(
-            "SELECT * FROM session_events WHERE session_id=? AND event_seq>? ORDER BY event_seq LIMIT ?",
-            (session_id, after_event_seq, page(limit)),
+            "SELECT * FROM session_events WHERE session_id=? AND event_seq>? "
+            "AND (? IS NULL OR turn_id=?) ORDER BY event_seq LIMIT ?",
+            (session_id, after_event_seq, turn_id, turn_id, page(limit)),
         ).fetchall()
 
     @operation()
@@ -566,6 +626,21 @@ class HistoryStore:
         return db.execute(
             "SELECT * FROM web_turn_resume WHERE turn_id=?", (turn_id,)
         ).fetchone()
+
+    @operation()
+    def automatic_writes(self, db, session_id):
+        # A write reaches the compensation guard only after the permission gate.
+        # The locked turn policy also covers its delegated calls.
+        if not self._resume_tables(db):
+            return []
+        return db.execute(
+            """SELECT c.checkpoint_id, c.turn_id, c.detail, c.created_at, r.permission
+               FROM compensations c JOIN web_turn_resume r
+                 ON r.turn_id=c.turn_id AND r.session_id=c.session_id
+               WHERE c.session_id=? AND c.tool_name='write_file'
+                 AND c.status!='reverted' AND r.permission IN ('workspace_write','full_access')
+               ORDER BY c.rowid""", (session_id,)
+        ).fetchall()
 
     @operation()
     def load_turn_resume(self, db, turn_id):

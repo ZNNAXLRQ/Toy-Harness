@@ -200,3 +200,14 @@ label.field:has(> select:empty) { display: none; }
   .panel, .chat-panel { padding: 14px; }
   .actions > a:not(.button), #session-list a, .operation-item .row-head > a { min-height: 34px; }
 }
+
+#page .record-table .meta { overflow-wrap: anywhere; }
+#page .record-table td details { margin-top: 5px; }
+#page .filters .grow { flex: 1 1 240px; }
+
+@media (min-width: 1050px) {
+  #audit-list .item { grid-template-columns: minmax(0,1fr) minmax(0,1.5fr) 100px 90px 90px; align-items: center; }
+  #audit-list .item > details:not([open]) { grid-area: 1 / 4; }
+  #audit-list .item > .badge { grid-area: 1 / 5; justify-content: center; }
+  #audit-list .item > :is(details[open], p) { grid-column: 1/-1; }
+}

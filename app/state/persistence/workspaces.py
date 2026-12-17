@@ -34,6 +34,14 @@ class WorkspaceInvalid(WorkspaceError):
     http_status = 422
 
 
+class WorkspaceCreationError(WorkspaceInvalid):
+    code = "workspace_creation_failed"
+
+
+class WorkspaceExists(WorkspaceError):
+    code = "workspace_exists"
+
+
 class WorkspaceUnavailable(WorkspaceError):
     """A registered directory that can no longer be used for a new run."""
 
@@ -170,7 +178,7 @@ class WorkspaceStore(Database):
             ) from exc
 
     @operation(write=True)
-    def register_workspace(self, db, path, *, name=None):
+    def register_workspace(self, db, path, *, name=None, create=False):
         """Register one canonical directory, returning the same id on repeat.
 
         The launch root is registered by passing it explicitly; any existing
@@ -178,6 +186,20 @@ class WorkspaceStore(Database):
         rename an existing workspace (use :meth:`rename_workspace`).
         """
 
+        if create:
+            # Explicit creation is limited to one new child of the authorized root.
+            if (not isinstance(path, str) or not path.strip() or path in (".", "..")
+                    or path.endswith((".", " ")) or any(c in path for c in '/\\:<>|"?*')
+                    or any(ord(c) < 32 for c in path)):
+                raise WorkspaceCreationError("Expected a folder name")
+            _validate_name(name, fallback=path)
+            root = _canonical_directory(self.workspace, ".")
+            try:
+                (root / path).mkdir()
+            except FileExistsError as exc:
+                raise WorkspaceExists("Folder already exists") from exc
+            except (OSError, ValueError) as exc:
+                raise WorkspaceCreationError("Cannot create folder") from exc
         target = _canonical_directory(self.workspace, path)
         key = workspace_key(target)
         existing = db.execute(
@@ -189,11 +211,15 @@ class WorkspaceStore(Database):
             db,
             "workspaces",
             path=str(target),
+            root_path=str(target),
             path_key=key,
             name=_validate_name(name, fallback=target.name or str(target)),
             is_default=0,
             updated_at=now(),
         )
+        for table in ("sessions", "turns", "checkpoints"):
+            db.execute(f"UPDATE {table} SET workspace_id=? WHERE cwd=? AND workspace_id IS NULL",
+                       (row.id, str(target)))
         return self._decorate(row)
 
     @operation()

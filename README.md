@@ -33,9 +33,9 @@ uv run python -m app.web --workspace "C:\path\to\readable-workspace"
 
  Web 模式已接入聊天、最近一次请求的事件摘要、工具目录、审批队列、审批审计、后台子代理和设置页的公开运行能力。每次发送只提交当前问题，模型不会收到前几轮；新会话的显示历史以服务端 SQLite 为准，浏览器只把本标签页的旧记录当作显示缓存。服务端持久化会话、轮次、消息、工具事件、审批审计、子代理结果和实测模型用量，浏览器通过会话/历史 API 在刷新、另一个标签页或服务重启后读取；聊天输入仍只提交本轮问题，不自动重放旧轮次。每个会话在首次非空请求受理时创建，并在创建时固定后端验证过的工作区目录；父轮与子代理都使用该目录。服务重启时按存储契约处理未完成轮：已派发但无观察结果的副作用工具标记为 `unknown`，待审批记录过期并写审计，无法续跑的会话显示为失败/不可续跑，绝不自动重派。设置页通过同源本机 API 读固定项目 `.env` 的管理键，不显示或写入密钥到浏览器存储；显式进程变量覆盖时保存不会覆盖进程变量。工作区登记、改名和默认值写 SQLite 工作区表，设置页与侧栏读取同一份记录。
 
-聊天输入区在 textarea 下方提供原创胶囊工具栏：添加附件、当前工作区、当前模型、当前权限与发送。附件只随本轮显式发送，优先接受文本/代码；当前 Web Provider 只发送文本消息，媒体附件会被拒绝并说明原因，不会外连、不会写入工作区。附件名只作为显示标签，内容以用户消息中的资料块提交，并明确标注不是系统指令；未发送的附件可移除；文件读取与校验完成前发送按钮和附件入口保持禁用、Enter 也不提交，避免本轮快照漏掉刚选择的文件；请求失败（包括服务端返回的失败终帧）会保留草稿、把附件恢复为待发送状态，并保留失败轮的错误与事件，下一次显式提交沿用这份草稿快照；审批续跑沿用本轮快照。模型与权限都在发送前选择：请求只提交服务端稳定 profile ID，服务端在轮次开始时一次性锁定实际 provider/model 与连接（规范 endpoint、凭据），审批续跑、本轮子代理都沿用同一快照，中途修改设置只影响下一轮；选择不会携带密钥或任意端点，子代理不能自行升级权限。权限由服务端执行，而不是仅靠界面：只读（默认）读取直接执行、写入等已开放操作需要审批；工作区内放权只释放规范化后位于工作区内的操作；完全权限只覆盖本轮已启用且处于服务端授权范围内的工具，`execute_command` / `run_python` 仍未开放。当前 Web 只授权启动参数指定的工作区根目录，没有额外授权目录，区外路径始终拒绝（包括符号链接越界），界面会如实显示这一点。
+聊天输入区在 textarea 下方提供原创胶囊工具栏：添加附件、当前工作区、当前模型、当前权限与发送。附件只随本轮显式发送，优先接受文本/代码；当前 Web Provider 只发送文本消息，媒体附件会被拒绝并说明原因，不会外连、不会写入工作区。附件名只作为显示标签，内容以用户消息中的资料块提交，并明确标注不是系统指令；未发送的附件可移除；文件读取与校验完成前发送按钮和附件入口保持禁用、Enter 也不提交，避免本轮快照漏掉刚选择的文件；请求失败（包括服务端返回的失败终帧）会保留草稿、把附件恢复为待发送状态，并保留失败轮的错误与事件，下一次显式提交沿用这份草稿快照；审批续跑沿用本轮快照。模型与权限都在发送前选择：请求只提交服务端稳定 profile ID，服务端在轮次开始时一次性锁定实际 provider/model 与连接（规范 endpoint、凭据），审批续跑、本轮子代理都沿用同一快照，中途修改设置只影响下一轮；选择不会携带密钥或任意端点，子代理不能自行升级权限。权限由服务端执行，而不是仅靠界面：只读（默认）读取直接执行、写入等已开放操作需要审批；工作区内放权只释放规范化后位于工作区内的操作；完全权限只覆盖本轮已启用且处于服务端授权范围内的工具，命令、Python 和网络工具需服务端开放并逐次审批。当前 Web 只授权启动参数指定的工作区根目录，没有额外授权目录，区外路径始终拒绝（包括符号链接越界），界面会如实显示这一点。
 
-- `GET /api/runtime` 返回 Provider 模式及单轮、只读、事件随结果返回的能力，并声明 `approval_queue`、`approval_resume`、`audit`、`subagents`、`subagent_write`、`subagent_background`、`model_profiles`；同时返回三档 `permissions`、路径授权范围（`authorization`：仅工作区根目录、区外一律拒绝、无额外目录）和附件上限（`attachments`：数量/单件/总大小、媒体类型为空）。`GET /api/tools` 从实际注册表返回工具 `schema`、`enabled`、`selectable` 和 `delegatable`，并列出可选但默认关闭的 `delegate_task`。默认只有 `read_file`、`list_files` 可执行；显式选择 `write_file` 时它在只读权限下仍是审批工具，未批准前不会派发。`delegate_task` 只能在显式启用后由模型调用；子代理工具集 = 父轮本轮已启用 ∩ 服务端可委派工具（`read_file`、`list_files`、`write_file`），`execute_command` / `run_python` 不在 Web 开放范围，`delegate_task` 也不能递归委派。子代理继承父轮本轮的工具、模型和权限选择，不能自行切档；其 `write_file` 在只读权限下复用同一审批队列：批准后只派发一次，拒绝不派发，目标路径必须规范化到工作区内。
+- `GET /api/runtime` 返回 Provider 模式及单轮、只读、事件随结果返回的能力，并声明 `approval_queue`、`approval_resume`、`audit`、`subagents`、`subagent_write`、`subagent_background`、`model_profiles`；同时返回三档 `permissions`、路径授权范围（`authorization`：仅工作区根目录、区外一律拒绝、无额外目录）和附件上限（`attachments`：数量/单件/总大小、媒体类型为空）。`GET /api/tools` 从实际注册表返回工具 `schema`、`enabled`、`selectable` 和 `delegatable`，并列出可选但默认关闭的 `delegate_task`。默认只有 `read_file`、`list_files` 可执行；显式选择 `write_file` 时它在只读权限下仍是审批工具，未批准前不会派发。`delegate_task` 只能在显式启用后由模型调用；子代理默认继承父轮本轮启用的所有执行工具（包括搜索、服务端开放的命令、Python、网络及扩展），可用 `tools` 指定子集，不能请求父轮未启用的工具或递归委派。子代理沿用父轮的工作区、模型和权限选择，不能自行切档；其 `write_file` 在只读权限下复用同一审批队列：批准后只派发一次，拒绝不派发，目标路径必须规范化到工作区内。
 - `POST /api/runs` 仅接受 `application/json` 和 `{"prompt":"…"}`（去掉首尾空白后 1–8192 字符），可选 `tools`（请求级工具范围）、`session_id`、`profile_id`（服务端稳定模型配置 ID）、`permission`（`read_only` | `workspace_write` | `full_access`，缺省 `read_only`）、`attachments`（`{"name","media_type","content"}` 数组）和 `workspace_id`（首次创建会话时选择已登记工作区；服务端仍校验实际目录并固定下来）。不接受查询参数、工作区路径覆盖、密钥、模型端点或每轮模型覆盖。附件在服务端再次校验名称、内容、类型、数量与大小；路径式名称、媒体类型、二进制/空内容和超限都会被拒绝（422 稳定错误代码），文件名从不参与路径解析，内容也不会写入工作区。浏览器请求限同源；本机命令行客户端可不发送 `Origin`。
 - 每轮返回 `result`（运行 ID、成败、最终答复、统计及错误代码）、本轮已产生的脱敏 `events` 摘要、锁定的 `model`（`profile_id`/`model`/`provider`）、`permission` 和脱敏附件元数据；不包含原始历史、工具输入输出或内部诊断。需要审批时以 `run_status="waiting_approval"`、`result.error="approval_required"` 和 `pending_approval` 暂停，本轮不执行工具；决定后调用 `POST /api/runs/{run_id}/resume` 继续同一轮，续跑请求只接受 `approval_id`，不能改权限或模型。出错时只提供稳定代码：`tool_denied`（403）、`run_failed`（502）随本轮结果返回；校验失败（422）、Provider 初始化失败（503）和入口内部失败（500）等在未能返回轮次结果时只提供顶层 `error`。
 - 模型配置：`GET /api/model-profiles` 返回默认项和额外配置（只含 `id`、显示名称、模型标识、provider、服务端 Base URL 与 `default`）；`POST /api/model-profiles` 添加，`PUT /api/model-profiles/{profile_id}` 编辑，`DELETE /api/model-profiles/{profile_id}` 删除非默认项；写入需要同源 `Origin`，且不接受 Base URL 或密钥字段。已有单条 `.env` 配置自动成为稳定的 `default` 项；额外配置保存在受管理的 `MODEL_PROFILES` 键中，进程内不写 SQLite。离线模式使用 FakeProvider，自定义模型名只用于显示和选择，不会外连；真实模式仍使用服务端密钥创建连接。配置写入只在下一个 Web 轮次生效：已启动的轮次（含审批续跑和该轮子代理）继续使用开始时的连接快照。
@@ -48,6 +48,15 @@ uv run python -m app.web --workspace "C:\path\to\readable-workspace"
 ```powershell
 Invoke-RestMethod http://127.0.0.1:8080/api/runs -Method Post -ContentType application/json -Body '{"prompt":"List my workspace"}'
 ```
+
+## SQLite V3 与执行历史
+
+Web 已选择性接入 `origin/sqlite` 的 `3da5c63`。启动时，已有旧库会先在同目录生成 `*.pre-v3.bak`，再在事务内补齐表、列和索引。升级前请关闭仍在使用同一文件的旧版服务。旧版服务无法直接打开升级后的数据库。需要退回时，停服并把备份复制到新文件，用旧版服务的 `--database` 指向该副本。备份包含会话数据，应按原数据库的权限保管。
+
+- 新会话可选工作区。会话创建后目录保持固定，默认项只影响以后新建的会话。
+- 打开会话详情的“上下文与版本信息”，可查看最近一次主代理请求的预算、需求版本和检查结果。新请求记录消息范围、摘要关联和前缀哈希。旧请求无法重建的字段保留为空。
+- 已确认的需求沿用存储层的版本记录。缺失有效要求或受保护内容超过预算时，中止本轮并保存原因，不调用模型。没有新增需求编辑界面。
+- `GET /api/sessions/overview` 返回会话概览。会话路径 `/api/sessions/{session_id}` 下新增 `/contexts`、`/requirements?version=1`、`/model-calls`、`/turns/{turn_id}/steps` 和 `/tools`。上下文、模型调用、工具调用、审批和事件历史支持 `turn_id` 筛选。子代理工具执行可在事件历史按 `subagent_run_id` 识别。
 
 ## Web UI
 

@@ -14,8 +14,8 @@
   <div id="sidebar-slot"></div>
   <main id="main" tabindex="-1">
     <header class="masthead">
-      <div><h1 id="page-title" tabindex="-1">操作队列</h1><p>来自本标签页的脱敏操作历史；需审批的操作转到审批队列。</p></div>
-      <div class="header-tools"><label class="workspace" for="session-select"><span class="sr-only">当前会话</span><select id="session-select" disabled><option>加载中…</option></select></label><span class="badge mode">Web 模式</span><span class="avatar" aria-hidden="true">U</span></div>
+      <div><h1 id="page-title" tabindex="-1">操作队列</h1><p>查询会话操作；待批准的工具请求可跳到审批队列。</p></div>
+      <div class="header-tools"><span class="badge mode">Web 模式</span><span class="avatar" aria-hidden="true">U</span></div>
     </header>
     <div class="content">
       <div id="error" class="notice error" role="alert" hidden></div>
@@ -25,10 +25,10 @@
       <button type="button" id="retry" hidden>重试</button>
       <div id="page" data-page="tasks" aria-busy="true" hidden>
         <section class="card panel" aria-labelledby="queue-title">
-          <div class="section-head"><div><h2 id="queue-title">全部操作</h2><p class="meta">按操作开始时间倒序；同一操作的事件、审批和子代理状态合并展示。</p></div></div>
+          <div class="section-head"><div><h2 id="queue-title">全部操作</h2></div></div>
           <div class="filters">
-            <label class="field grow" for="operation-search">搜索操作<input id="operation-search" type="search" placeholder="搜索名称、会话、状态或进度"></label>
-            <label class="field" for="operation-scope">会话范围<select id="operation-scope"><option value="all">全部会话</option><option value="current">当前会话</option></select></label>
+            <label class="field grow" for="operation-search">搜索操作<input id="operation-search" type="search" placeholder="搜索对话内容、操作或状态"></label>
+            <label class="field" for="operation-scope">会话范围<select id="operation-scope"><option value="all">全部会话</option></select></label>
             <label class="field" for="operation-status">操作状态<select id="operation-status"></select></label>
           </div>
           <p id="operation-notice" class="notice" role="status" hidden></p>

@@ -14,8 +14,8 @@
   <div id="sidebar-slot"></div>
   <main id="main" tabindex="-1">
     <header class="masthead">
-      <div><h1 id="page-title" tabindex="-1">会话详情</h1><p>查看服务端会话的名称、实际目录与历史；旧标签历史仍可查看，且不会上传或覆盖服务端。</p></div>
-      <div class="header-tools"><label class="workspace" for="session-select"><span class="sr-only">当前会话</span><select id="session-select" disabled><option>加载中…</option></select></label><span class="badge mode">Web 模式</span><span class="avatar" aria-hidden="true">U</span></div>
+      <div><h1 id="page-title" tabindex="-1">会话详情</h1><p>查看会话的实际运行目录，管理工作区。</p></div>
+      <div class="header-tools"><span class="badge mode">Web 模式</span><span class="avatar" aria-hidden="true">U</span></div>
     </header>
     <div class="content">
       <div id="error" class="notice error" role="alert" hidden></div>
@@ -27,10 +27,10 @@
         <div class="stack">
           <section class="card panel session-detail" aria-labelledby="sessions-title">
             <div class="section-head">
-              <div><h2 id="sessions-title">当前会话</h2><p class="meta">左侧会话历史可直接切换到其他会话详情；没有选择时保留空态。</p></div>
+              <div><h2 id="sessions-title">当前会话</h2><p class="meta">从左侧选择会话，查看进度和用量。</p></div>
               <a href="index.html" id="session-chat-link" class="button chat-history-link" hidden>查看聊天历史</a>
             </div>
-            <div id="session-empty" class="empty" hidden>未选择会话。请从左侧会话历史打开一个会话详情。</div>
+            <div id="session-empty" class="empty" hidden>未选择会话。旧标签历史不会被隐式上传到服务端。</div>
             <div id="session-detail-content" class="session-sections" hidden>
               <dl id="session-summary" class="kv"></dl>
               <div class="actions"><a class="button" id="session-checkpoint-link" href="checkpoints.html" hidden>查看检查点与回滚</a></div>
@@ -39,17 +39,40 @@
                 <button type="submit" class="primary">保存名称</button>
                 <span id="session-rename-status" class="meta" role="status"></span>
               </form>
-              <p class="meta">服务端在首个非空用户消息时生成简短名称；手动重命名会写入 SQLite，不会被自动概括覆盖。旧标签历史仅在本标签页改名。</p>
+              <p class="meta">手动命名后，会话标题不再自动更新。</p>
             </div>
           </section>
           <section class="card panel" id="workspace-card" aria-labelledby="workspace-title">
             <div class="section-head">
-              <div><h2 id="workspace-title">工作区</h2><p class="meta">显示会话首次创建时由服务端固定的实际目录；默认工作区只影响新会话。</p></div>
+              <div><h2 id="workspace-title">工作区</h2></div>
               <span class="badge" id="workspace-source-badge">加载中…</span>
             </div>
             <dl id="workspace-runtime" class="kv"></dl>
             <p id="workspace-precedence" class="meta"></p>
-            <p class="notice">旧标签历史仍可查看；它不会被隐式上传，也不会覆盖服务端记录。工作区登记、改名和默认值在设置页管理。</p>
+            <div class="workspace-prefs">
+              <h3>添加工作区</h3>
+              <p class="meta" id="workspace-root-hint"></p>
+              <form id="workspace-register-form" class="actions">
+                <label class="field grow" for="workspace-path">文件夹名或已有目录<input id="workspace-path" name="path" maxlength="4096" placeholder="例如 Project" required autocomplete="off"></label>
+                <label class="field grow" for="workspace-name">显示名称（可选）<input id="workspace-name" name="name" maxlength="120" placeholder="留空使用目录名" autocomplete="off"></label>
+                <div class="actions workspace-actions">
+                  <button type="submit">添加已有目录</button>
+                  <button type="submit" class="primary" id="workspace-create">新建工作区</button>
+                </div>
+                <span id="workspace-status" class="meta" role="status"></span>
+              </form>
+              <h3>管理已登记的工作区</h3>
+              <form id="workspace-rename-form" class="actions">
+                <label class="field grow" for="workspace-select">已登记工作区<select id="workspace-select" disabled><option>加载中…</option></select></label>
+                <label class="field grow" for="workspace-rename">新名称<input id="workspace-rename" name="rename" maxlength="120" required autocomplete="off"></label>
+                <button type="submit" class="primary">保存工作区名称</button>
+              </form>
+              <div class="actions workspace-actions">
+                <button type="button" id="workspace-set-default">设为默认工作区</button>
+                <button type="button" id="workspace-clear-default" disabled>清除默认工作区</button>
+              </div>
+              <ul id="workspace-list" class="workspace-list" aria-live="polite"></ul>
+            </div>
           </section>
         </div>
       </div>

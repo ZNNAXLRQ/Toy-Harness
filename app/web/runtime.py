@@ -4,6 +4,7 @@ import re
 import time
 from collections.abc import Callable
 from contextlib import contextmanager, nullcontext
+from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from threading import RLock
@@ -28,7 +29,7 @@ from app.core.provider import (
     normalize_base_url,
 )
 from app.core.provider_adapters.factory import DEFAULT_BASE_URLS, build_provider
-from app.core.subagent import DELEGATABLE_TOOLS, WorkspaceClaims
+from app.core.subagent import WorkspaceClaims
 from app.state.agents.default_agents_md_loader import DefaultAgentsMdLoader
 from app.state.agents.project_context import (
     build_project_prefix,
@@ -106,11 +107,11 @@ PERMISSIONS = {
     },
     WORKSPACE_WRITE: {
         "id": WORKSPACE_WRITE, "label": "工作区内放权", "default": False,
-        "description": "规范化后位于工作区内的操作免审批；区外路径不获授权，一律拒绝。",
+        "description": "工作区内读写免审批。运行命令、Python 和读取网页仍需逐次审批。",
     },
     FULL_ACCESS: {
         "id": FULL_ACCESS, "label": "完全权限", "default": False,
-        "description": "本轮已启用且处于服务端授权范围内的工具操作不触发审批；区外路径仍拒绝。",
+        "description": "完全权限下工作区内读写免审批。运行命令、Python 和读取网页仍需逐次审批。",
     },
 }
 ATTACHMENT_MAX_FILES = 5
@@ -521,7 +522,28 @@ class ReadOnlyTools:
 
     @property
     def schemas(self):
-        return [schema for schema in self.all_schemas if schema["function"]["name"] in self.enabled]
+        schemas = [schema for schema in self.registry.schemas if schema["function"]["name"] in self.enabled]
+        # Give both agents the exact executable paths and host limits they can use.
+        for index, schema in enumerate(schemas):
+            name = schema["function"]["name"]
+            if name == "execute_command":
+                hint = "Use one of these exact paths for command[0]: " + json.dumps(
+                    self.config.shell_allowed_commands, ensure_ascii=False)
+            elif name == HTTP_NAME:
+                hint = (f"Allowed schemes: {', '.join(self.config.http_allowed_schemes)}. "
+                        f"Allowed hosts: {', '.join(self.config.http_allowed_hosts)}.")
+            else:
+                continue
+            schemas[index] = deepcopy(schema)
+            schemas[index]["function"]["description"] += " " + hint
+        if self.subagents is not None and DELEGATE_TOOL in self.enabled:
+            # Publish the current choices without mutating the shared catalog.
+            delegate = deepcopy(DELEGATE_SCHEMA)
+            choices = sorted(name for name in self.enabled if self.subagents.policy.permits(name))
+            if choices:
+                delegate["function"]["parameters"]["properties"]["tools"]["items"]["enum"] = choices
+            schemas.append(delegate)
+        return schemas
 
     @property
     def registered_names(self):
@@ -1094,6 +1116,7 @@ class Runtime:
         approval = getattr(tools, "approval_tools", APPROVAL_TOOLS)
         server_enabled = getattr(tools, "is_server_enabled", lambda name: True)
         tool_kind = getattr(tools, "tool_kind", lambda name: "other")
+        service = getattr(tools, "subagents", None)
         directory = []
         for schema in tools.all_schemas:
             name = schema["function"]["name"]
@@ -1101,7 +1124,7 @@ class Runtime:
                 "schema": schema,
                 "enabled": name in tools.enabled,
                 "selectable": name in selectable,
-                "delegatable": name in DELEGATABLE_TOOLS,
+                "delegatable": service is not None and name in selectable and service.policy.permits(name),
                 "approval_required": name in approval,
                 "server_enabled": bool(server_enabled(name)),
                 "kind": tool_kind(name),
@@ -2061,8 +2084,8 @@ class Runtime:
         return [public_tool_call(row, self._private_values_for(session_id))
                 for row in self.state.tool_history(session_id)]
 
-    def session_events(self, session_id, *, after_event_seq=0, limit=100):
-        rows = self.state.events(session_id, after_event_seq=after_event_seq,
+    def session_events(self, session_id, *, after_event_seq=0, limit=100, turn_id=None):
+        rows = self.state.events(session_id, after_event_seq=after_event_seq, turn_id=turn_id,
                                  limit=min(limit + 1, 1000))
         more = len(rows) > limit
         rows = rows[:limit]
@@ -2095,8 +2118,8 @@ class Runtime:
         view["sessions"] = self.list_sessions(workspace_id=row.id, limit=50)
         return view
 
-    def register_workspace(self, path, name=None):
-        row = self.state.register_workspace(path, name=name)
+    def register_workspace(self, path, name=None, *, create=False):
+        row = self.state.register_workspace(path, name=name, create=create)
         return self.workspace_view(row)
 
     def rename_workspace(self, workspace_id, name):

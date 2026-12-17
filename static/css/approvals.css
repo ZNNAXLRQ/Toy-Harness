@@ -58,7 +58,7 @@ summary + pre { margin-top: 5px; }
 .header-tools .workspace { min-inline-size: 0; }
 .header-tools select { min-height: 30px; max-width: min(215px, 100%); font-size: 12px; }
 .content { display: flex; flex: 1; flex-direction: column; }
-#page { display: flex; flex: 1; flex-direction: column; }
+#page { display: flex; flex: 1; flex-direction: column; gap: 14px; }
 #page > .grid, #page > .card { flex: 1; }
 footer { margin: -10px 7px 3px; color: var(--muted); font-size: 11px; }
 .grid { display: grid; gap: 15px; }
@@ -178,4 +178,22 @@ label.field:has(> select:empty) { display: none; }
 @media (max-width: 650px) {
   .panel, .chat-panel { padding: 14px; }
   .actions > a:not(.button), #session-list a, .operation-item .row-head > a { min-height: 34px; }
+}
+
+#approval-list .item { gap: 8px; }
+#approval-list .actions { justify-content: end; margin: 0; }
+#approval-list [data-status=pending] { border-inline-start: 3px solid #d9a657; }
+#page > section:has(#approval-audit > .empty) { display: none; }
+
+#page #approval-list .item > .markdown { overflow-wrap: anywhere; }
+#page #approval-list .actions button { min-width: 92px; }
+@media(min-width: 1040px) {
+  #page #approval-list .item { grid-template-columns: minmax(0,1fr) minmax(0,1.4fr) 120px; align-items: center; column-gap: 14px; }
+  #approval-list .row-head { display: contents; }
+  #approval-list .row-head .row-target { grid-area: 1 / 1; justify-self: start; }
+  #approval-list .row-head .badge { grid-area: 1 / 3; justify-self: stretch; }
+  #approval-list .item > .markdown { grid-area: 1 / 2; }
+  #approval-list .item > .meta { grid-column: 1; }
+  #approval-list .item > details:not([open]) { grid-area: 2 / 2; }
+  #approval-list .item > :is(details[open], .actions) { grid-column: 1/-1; }
 }

@@ -24,6 +24,7 @@ suspend path cannot silently bypass the approval gate.
 from __future__ import annotations
 
 import asyncio
+from app.core.context_history import snapshot
 import json
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -367,16 +368,35 @@ class WebTurnEngine:
             sources.append((seq, role, message_id))
             if role == "user" and protected is not None and index < protected:
                 reviewed.add(seq)
-        return HistoryInfo(
-            tuple(sources),
-            {"reviewed_seqs": tuple(sorted(reviewed))},
-            tuple(self.tools.schemas),
-        )
+        loader = getattr(self.recorder, "requirements", None)
+        requirements = loader() if loader else {}
+        reviewed.update(requirements.get("reviewed_seqs", ()))
+        return HistoryInfo(tuple(sources), {**requirements, "reviewed_seqs": sorted(reviewed)},
+                           tuple(self.tools.schemas), self.run_id)
 
     def _prepare_context(self) -> list[dict]:
         if self.context is None:
             return [*self.prefix, *self.messages]
         history = self._context_sources()
+        budget = self.token_budget or getattr(self.context, "budget", 32000)
+        reserved = max(1, budget // getattr(self.context, "reserved_ratio", 8))
+        try:
+            prepared = self._select_context(history)
+        except ContextBudgetExceeded:
+            if hasattr(self.recorder, "blocked_context"):
+                self.recorder.blocked_context(snapshot(history, budget, reserved, self.prefix_hash,
+                                                       blocked="budget_exceeded"))
+            raise
+        self.context_snapshot = snapshot(history, budget, reserved, self.prefix_hash, prepared)
+        if not self.context_snapshot["coverage_passed"]:
+            if hasattr(self.recorder, "blocked_context"):
+                self.recorder.blocked_context(self.context_snapshot)
+            raise ContextBudgetExceeded("有效要求缺失或内容不符，已停止发送。")
+        self.last_prepared = prepared
+        self._persist_summary(prepared)
+        return [*prepared.prefix, *prepared.messages]
+
+    def _select_context(self, history):
         prepare_sync = getattr(self.context, "prepare_sync", None)
         if callable(prepare_sync):
             prepared = prepare_sync(
@@ -395,19 +415,21 @@ class WebTurnEngine:
             else:
                 with ThreadPoolExecutor(max_workers=1) as pool:
                     prepared = pool.submit(asyncio.run, coroutine).result()
-        self.last_prepared = prepared
+        return prepared
+
+    def _persist_summary(self, prepared):
         if (prepared.summary and self.summary_sink is not None
                 and prepared.summary != self._effective_summary
                 and prepared.summary not in self._persisted_summaries):
             try:
-                self.summary_sink(prepared.summary)
+                row = self.summary_sink(prepared.summary)
+                self.context_snapshot["summary_message_id"] = getattr(row, "id", None)
             except Exception as error:  # noqa: BLE001 - history is still usable
                 self.emit("context_summary_failed",
                           error=redact(f"{type(error).__name__}: {error}"))
             else:
                 self._persisted_summaries.add(prepared.summary)
                 self._effective_summary = prepared.summary
-        return [*prepared.prefix, *prepared.messages]
 
     # --- model/tool drive ---------------------------------------------
     def _drive(self) -> TurnOutcome:
@@ -416,10 +438,14 @@ class WebTurnEngine:
                 self.iteration = iteration
                 self._merge_subagent_results()
                 observed = self._merged_results
-                model_call_id = (self.recorder.begin_model()
-                                 if self.recorder is not None else None)
+                model_call_id = None
                 try:
                     request_messages = self._prepare_context()
+                    if self.recorder is not None:
+                        if self.context is not None and hasattr(self.recorder, "blocked_context"):
+                            model_call_id = self.recorder.begin_model(self.context_snapshot)
+                        else:
+                            model_call_id = self.recorder.begin_model()
                 except ContextBudgetExceeded as error:
                     self._fail_model(model_call_id)
                     return self._finish(False, "", redact(str(error)))

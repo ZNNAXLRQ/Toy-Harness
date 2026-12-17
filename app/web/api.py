@@ -19,6 +19,7 @@ from app.web.provider_settings import (
     update_profile,
     write_settings,
 )
+from app.web.redaction import public_data
 from app.web.run_stream import stream_resume, stream_runtime
 from app.web.runtime import (
     ATTACHMENT_MAX_FILES,
@@ -73,6 +74,7 @@ class RenameRequest(BaseModel):
 
 
 class WorkspaceRequest(BaseModel):
+    create: bool = False
     model_config = ConfigDict(extra="forbid", strict=True, str_strip_whitespace=True)
     path: str = Field(min_length=1, max_length=4096)
     name: str | None = Field(default=None, min_length=1, max_length=120)
@@ -280,6 +282,13 @@ def create_app(workspace, *, offline=False, fake_provider_factory=None, provider
             return reject(404, "not_found")
         return {"sessions": rows}
 
+    @app.get("/api/sessions/overview")
+    def overview(workspace_id: str | None = None, limit: int = 100):
+        if not 1 <= limit <= 1000:
+            return reject(422, "invalid_request")
+        rows = runtime.state.call("list_session_overviews", workspace_id=workspace_id, limit=limit)
+        return {"sessions": [public_data(vars(row), runtime._private_values_for(row.id)) for row in rows]}
+
     @app.get("/api/sessions/search")
     def search_sessions(query: str = "", scope: str = "workspace",
                         session_id: str | None = None,
@@ -306,7 +315,7 @@ def create_app(workspace, *, offline=False, fake_provider_factory=None, provider
     @app.post("/api/workspaces")
     def register_workspace(body: WorkspaceRequest):
         try:
-            row = runtime.register_workspace(body.path, body.name)
+            row = runtime.register_workspace(body.path, body.name, create=body.create)
         except NotFoundError:
             return reject(404, "not_found")
         except WorkspaceError as error:
@@ -371,12 +380,49 @@ def create_app(workspace, *, offline=False, fake_provider_factory=None, provider
         return {"session_id": session_id, "messages": messages, "next_cursor": cursor,
                 "has_more": len(messages) == limit}
 
+    @app.get("/api/sessions/{session_id}/contexts")
+    def contexts(session_id: str, turn_id: str | None = None):
+        if not runtime.session_exists(session_id):
+            return reject(404, "not_found")
+        rows = runtime.state.call("list_context_history", session_id, turn_id=turn_id)
+        return {"session_id": session_id, "contexts": public_data(
+            [vars(row) for row in rows], runtime._private_values_for(session_id))}
+
+    @app.get("/api/sessions/{session_id}/requirements")
+    def requirements(session_id: str, version: int | None = None):
+        try:
+            data = runtime.state.call("load_requirements", session_id, version=version)
+        except NotFoundError:
+            return reject(404, "not_found")
+        return public_data(data, runtime._private_values_for(session_id))
+
+    @app.get("/api/sessions/{session_id}/model-calls")
+    def model_calls(session_id: str, turn_id: str | None = None):
+        if not runtime.session_exists(session_id):
+            return reject(404, "not_found")
+        rows = runtime.state.model_calls(session_id, turn_id=turn_id)
+        fields = ("id", "turn_id", "step_id", "subagent_run_id", "provider", "model", "status",
+                  "started_at", "finished_at", "input_tokens", "output_tokens", "total_tokens",
+                  "cached_input_tokens", "error_code")
+        return {"session_id": session_id, "model_calls": public_data(
+            [{k: getattr(row, k) for k in fields} for row in rows], runtime._private_values_for(session_id))}
+
+    @app.get("/api/sessions/{session_id}/turns/{turn_id}/steps")
+    def steps(session_id: str, turn_id: str):
+        if not runtime.state.call("get_turn", session_id, turn_id):
+            return reject(404, "not_found")
+        rows = runtime.state.call("list_steps", turn_id)
+        return {"session_id": session_id, "steps": public_data(
+            [vars(row) for row in rows], runtime._private_values_for(session_id))}
+
+    @app.get("/api/sessions/{session_id}/tools")
     @app.get("/api/sessions/{session_id}/tool-calls")
-    def session_tool_calls(session_id: str):
+    def session_tool_calls(session_id: str, turn_id: str | None = None):
         if not runtime.session_exists(session_id):
             return reject(404, "not_found")
         return {"session_id": session_id,
-                "tool_calls": runtime.session_tool_calls(session_id)}
+                "tool_calls": [row for row in runtime.session_tool_calls(session_id)
+                               if turn_id is None or row["turn_id"] == turn_id]}
 
     @app.get("/api/sessions/{session_id}/turns")
     def session_turns(session_id: str, after_turn_no: int = 0, limit: int = 100):
@@ -396,26 +442,26 @@ def create_app(workspace, *, offline=False, fake_provider_factory=None, provider
         return runtime.session_usage(session_id)
 
     @app.get("/api/sessions/{session_id}/events/history")
-    def session_events(session_id: str, after_event_seq: int = 0, limit: int = 100):
+    def session_events(session_id: str, after_event_seq: int = 0, limit: int = 100, turn_id: str | None = None):
         if after_event_seq < 0 or limit < 1 or limit > 1000:
             return reject(422, "invalid_request")
         if not runtime.session_exists(session_id):
             return reject(404, "not_found")
-        events, more = runtime.session_events(session_id, after_event_seq=after_event_seq,
+        events, more = runtime.session_events(session_id, after_event_seq=after_event_seq, turn_id=turn_id,
                                               limit=limit)
         cursor = events[-1]["seq"] if events else after_event_seq
         return {"session_id": session_id, "events": events, "next_cursor": cursor,
                 "has_more": more}
 
     @app.get("/api/sessions/{session_id}/approvals")
-    def session_approvals(session_id: str, pending: str | None = None):
+    def session_approvals(session_id: str, pending: str | None = None, turn_id: str | None = None):
         if not runtime.session_exists(session_id):
             return reject(404, "not_found")
-        return {
-            "session_id": session_id,
-            "approvals": runtime.list_approvals(
-                session_id, pending_only=(pending or "").lower() in {"1", "true", "yes"}),
-        }
+        rows = runtime.list_approvals(session_id, pending_only=(pending or "").lower() in {"1", "true", "yes"})
+        if turn_id is not None:
+            ids = {r.id for r in runtime.state.call("list_subagent_runs", session_id) if r.turn_id == turn_id}
+            rows = [r for r in rows if r.get("run_id") == turn_id or r.get("run_id") in ids]
+        return {"session_id": session_id, "approvals": rows}
 
     @app.get("/api/sessions/{session_id}/audit")
     @app.get("/api/sessions/{session_id}/audits")

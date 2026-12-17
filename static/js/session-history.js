@@ -252,6 +252,28 @@ export function mergeSessionViews(localSessions, serverRows) {
  * chat anchors stay stable across a reload.  User and assistant messages are
  * grouped by `turn_id`; events keep their server sequence.
  */
+function toolFailure(call, message) {
+  if (!['failed', 'denied', 'error'].includes(call.status)) return null;
+  let reason;
+  try { reason = JSON.parse(message?.content)?.result; } catch { /* Older messages may be plain text. */ }
+  if (reason === 'Subagent can only use tools enabled in this turn.') {
+    const requested = Array.isArray(call.arguments?.tools) ? call.arguments.tools : [];
+    if (requested.includes('delegate_task')) return '委派被拒绝：子代理不能继续创建子代理。';
+    const names = requested.length ? `（请求了 ${requested.join('、')}）` : '';
+    return `委派被拒绝：请求中包含本轮未开放的工具${names}。请在工具目录确认可用范围。`;
+  }
+  if (reason === 'Operation denied by the approver.' || call.approval_status === 'denied') return '审批未通过，工具未执行。';
+  if (reason === 'Tool is not available in this Web request.') return '此工具未在当前请求中启用，请检查工具目录。';
+  if (typeof reason === 'string' && reason.startsWith('Tool target is not available')) return '目标不可用或超出工作区授权范围。';
+  if (typeof reason === 'string' && reason.startsWith('Workspace target is busy')) return '另一项操作正在使用这个文件，请稍后重试。';
+  if (call.tool_name === 'read_file') {
+    const path = call.arguments?.file_path;
+    if (/[.](docx|xlsx|pptx|pdf|zip|png|jpg)$/i.test(path ?? '')) return `${path} 无法作为 UTF-8 文本读取，请先转换为文本文件。`;
+    return '文件读取失败，请检查路径、读取权限及 UTF-8 编码。';
+  }
+  return null;
+}
+
 export function turnsFromServerDetail(detail) {
   const messages = Array.isArray(detail?.messages) ? detail.messages : [];
   const events = Array.isArray(detail?.events) ? detail.events : [];
@@ -259,21 +281,37 @@ export function turnsFromServerDetail(detail) {
     const id = String(turn?.id ?? '');
     const rows = messages.filter((message) => String(message?.turn_id ?? '') === id);
     const user = rows.find((message) => message?.role === 'user');
-    const assistant = [...rows].reverse().find((message) => message?.role === 'assistant');
+    // A parent can answer several times as delegated work finishes.
+    const earlierResponses = rows
+      .filter(message => message?.role === 'assistant' && typeof message.content === 'string' && message.content.trim())
+      .map(message => message.content);
     const status = turn?.status ?? 'completed';
-    let response = typeof assistant?.content === 'string' ? assistant.content : '';
+    const calls = (detail.tool_calls ?? []).filter(call => call.turn_id === id).map(call => ({
+      ...call,
+      automatic: detail.automatic_writes?.find(write => write.turn_id === id && write.call_id === call.id),
+      decision: detail.approvals?.find(item => item.run_id === id && item.call_id === call.id)?.status,
+      failure: toolFailure(call, rows.find(row => row.role === 'tool' && row.tool_call_id === call.id)),
+    }));
+    const failure = status !== 'failed' ? null
+      : turn.finish_reason?.includes('超过预算') ? '上下文超出预算，本轮提前结束。请缩小任务范围或新建会话。'
+        : turn.finish_reason === 'Tool approval denied'
+          ? calls.findLast(call => call.failure)?.failure ?? '工具未获授权，请检查审批记录及本轮工具权限。'
+          : null;
+    let response = status === 'waiting_approval' ? '' : earlierResponses.pop() ?? '';
     if (!response && status === 'waiting_approval') {
       response = '本轮已暂停，等待审批。请到审批队列批准或拒绝后继续。';
-    } else if (!response && status === 'failed') {
+    } else if (!response && status === 'failed' && !failure) {
       response = '本轮失败；服务端已记录该轮状态。';
     }
     return {
       id,
       run_id: id,
       prompt: typeof user?.content === 'string' ? user.content : '（历史轮次）',
-      response,
+      response, earlierResponses,
       status,
       created_at: Number(turn?.started_at) || Number(turn?.finished_at) || 0,
+      calls, failure,
+      agents: (detail.subagents ?? []).filter(agent => agent.parent_run_id === id),
       events: events.filter((event) => String(event?.run_id ?? '') === id),
       server: true,
     };
@@ -304,6 +342,7 @@ export function mergeTurnViews(serverTurns, localTurns) {
     if (!local) return turn;
     return {
       ...turn,
+      ...(!turn.events?.length && local.events?.length ? { events: local.events } : {}),
       ...(local.attachments?.length ? { attachments: local.attachments } : {}),
       ...(local.model ? { model: local.model } : {}),
       ...(local.permission ? { permission: local.permission } : {}),
@@ -315,6 +354,9 @@ export function mergeTurnViews(serverTurns, localTurns) {
     const keys = [turn?.id, turn?.run_id]
       .filter((value) => value != null && value !== '').map(String);
     if (keys.some((key) => known.has(key))) continue;
+    if (turn.status === 'running' && !turn.run_id && !turn.response && !turn.events?.length
+        && merged.some(saved => saved.server && saved.prompt === turn.prompt
+          && Math.abs(saved.created_at - turn.created_at) < 60000)) continue;
     merged.push(turn);
   }
   return merged;

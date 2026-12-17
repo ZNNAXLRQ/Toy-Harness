@@ -280,7 +280,9 @@ def test_consecutive_same_file_writes_are_reverted_in_reverse_order(tmp_path):
         assert target.read_text(encoding="utf-8") == "two\n"
 
         rows = client.get(f"/api/sessions/{session_id}/checkpoints").json()["checkpoints"]
-        assert len([row for row in rows if row["kind"] == "write"]) == 2
+        writes = [row for row in rows if row["kind"] == "write"]
+        assert len({row["id"] for row in writes}) == 2
+        assert all(row["before_exists"] is True for row in writes)
 
         plan = preview(client, session_id, point["id"]).json()
         assert plan["counts"]["ready"] == 2

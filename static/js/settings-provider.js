@@ -5,15 +5,15 @@ export function mountProviderSettings({ get, save, report }) {
   const form = document.createElement('form');
   form.className = 'provider-form stack';
   form.innerHTML = `<label class="field">提供商<select name="provider"><option value="openai-compatible">OpenAI-compatible</option><option value="custom-gateway">自定义兼容网关</option></select></label>
-    <label class="field">模型<select name="model"></select></label>
-    <label class="field">或手填模型<input name="custom_model" maxlength="2048" autocomplete="off"></label>
-    <label class="field">Base URL<input name="base_url" required maxlength="2048" autocomplete="url"></label>
-    <label class="field">API Key<input name="api_key" type="password" maxlength="2048" autocomplete="new-password"><span class="meta key-status"></span></label>
-    <div class="notice meta override-status"></div><div class="actions"><button class="primary" type="submit">保存设置</button><span class="save-status meta" role="status"></span></div>`;
+    <label class="field">默认模型<select name="model"></select></label>
+    <label class="field">自定义模型 ID<input name="custom_model" maxlength="2048" autocomplete="off"></label>
+    <label class="field">接口地址（Base URL）<input name="base_url" required maxlength="2048" autocomplete="url"></label>
+    <label class="field">密钥（API Key）<input name="api_key" type="password" maxlength="2048" autocomplete="new-password"><span class="meta key-status"></span></label>
+    <div class="notice meta override-status"></div><div class="actions"><button class="primary" type="submit">保存连接</button><span class="save-status meta" role="status"></span></div>`;
   host.replaceChildren(form);
   const modelSelect = form.elements.model;
   const custom = form.elements.custom_model;
-  function syncModel() { custom.hidden = modelSelect.value !== '__custom__'; }
+  function syncModel() { custom.hidden = modelSelect.value !== '__custom__'; custom.closest('label').hidden = custom.hidden; }
   modelSelect.onchange = syncModel;
   form.onsubmit = async (event) => {
     event.preventDefault();
@@ -45,9 +45,10 @@ export function mountProviderSettings({ get, save, report }) {
     if ((data.available_models ?? []).includes(data.model)) { modelSelect.value = data.model; custom.value = ''; }
     else { modelSelect.value = '__custom__'; custom.value = data.model; }
     form.elements.base_url.value = data.base_url;
-    form.querySelector('.key-status').textContent = data.api_key_configured ? '已配置（不显示密钥）' : '未配置';
+    form.querySelector('.key-status').textContent = data.api_key_configured ? '已设置，留空保留原密钥' : '未配置';
     form.querySelector('.override-status').textContent = Object.values(data.overrides ?? {}).some(Boolean)
-      ? '存在显式进程变量覆盖；保存不会覆盖进程变量。' : '当前使用项目 .env。';
+      ? '启动时指定了部分连接参数，这些参数优先于此处的设置。' : '';
+    form.querySelector('.override-status').hidden = !form.querySelector('.override-status').textContent;
     syncModel();
   }
   return { load };
@@ -62,8 +63,8 @@ export function mountModelProfiles({ list, create, update, remove, report, offli
   const note = $('profile-note');
   if (note) {
     note.textContent = offline
-      ? '离线模式使用进程内 FakeProvider，自定义模型名只用于显示和选择，不会外连；已存在的单条 Provider 配置自动作为默认项。'
-      : '额外模型配置只保存显示名称与模型标识；Base URL 与密钥由服务端管理，不会下发到浏览器。现有单条 Provider 配置自动作为默认项。';
+      ? '当前为离线模式。切换模型不会请求外部服务。'
+      : '聊天时可从此列表切换模型。添加模型时，填写名称和服务商提供的模型 ID。';
   }
   const listNode = $('profile-list');
   const form = $('profile-form');

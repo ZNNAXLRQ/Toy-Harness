@@ -6,7 +6,7 @@ import { turnAnchor } from './session-history.js';
 export function sessionTurnMatches(turn, query) {
   const term = String(query || '').trim().toLocaleLowerCase();
   if (!term) return true;
-  return `${turn.prompt || ''} ${turn.response || ''} ${(turn.events || []).map((event) => `${event.kind || ''} ${event.name || ''}`).join(' ')}`
+  return `${turn.prompt || ''} ${(turn.earlierResponses ?? []).join(' ')} ${turn.response || ''} ${(turn.events || []).map((event) => `${event.kind || ''} ${event.name || ''}`).join(' ')}`
     .toLocaleLowerCase().includes(term);
 }
 
