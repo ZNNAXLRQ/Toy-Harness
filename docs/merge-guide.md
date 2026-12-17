@@ -1,7 +1,8 @@
-# 合并与整合说明（B / C / D 必读）
+# 合并与整合说明（历史归档）
 
-> 状态基准：`main = 626c579`（PR #2：PR2 已合并）；`feat/a-subagent`（PR3）基于它。
-> 本文件随 PR3 一起合入。**合并顺序有依赖，不要打乱。**
+> **当前状态**：A / B / C / D 四条模块均已合入 `main`（参见 `68a1bdf` 与后续端口集成提交），`tests/contracts` 66×2 契约全绿、`build_default_container()` 四模块真实组件装配全绿。最新整体架构与运行口径请看 `docs/architecture.md` 和 `README.md`；以下保留 PR3 合并阶段的原始整合记录以供追溯。
+>
+> 历史基准：`main = 626c579`（PR #2：PR2 已合并）；`feat/a-subagent`（PR3）基于它。
 
 ## 1. 现在 main 上有什么、还缺什么
 

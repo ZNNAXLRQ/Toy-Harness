@@ -1,6 +1,8 @@
-# C 开工必读（3 分钟）
+# C 模块说明（State / Persistence，已交付）
 
-本目录属于 State / Persistence。开工前先读：
+> **当前状态**：`SqliteStore`（V3）、`BudgetedContext`、`DefaultAgentsMdLoader` 与 `ProjectContextCache` 均已交付并通过全部 66×2 契约测试与组合根装配（见 `docs/architecture.md`）。以下为实现约定速查。
+
+本目录属于 State / Persistence。相关文档：
 
 1. `app/common/api/IMPLEMENTATION_NOTES.md` 第 1 节（完整清单与验收命令）。
 2. `schema.sql` —— 已由 A 写全（含 `approvals` 表、`messages(session_id, seq)` 唯一索引）；

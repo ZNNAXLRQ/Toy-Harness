@@ -1,6 +1,8 @@
-# D 开工必读（3 分钟）
+# D 模块说明（Web / SSE / 前端，已交付）
 
-本目录属于 Web / SSE / 文档。开工前先读：
+> **当前状态**：本机 Web 运行时（`python -m app.web`）、多页面工作台（`static/`）与异步端口 `SseEventPublisher`（`app/web/sse/sse_event_publisher.py`）均已交付并通过全量回归与浏览器验收（见 `README.md` 与 `docs/architecture.md`）。以下为端口与语义约定速查。
+
+本目录属于 Web / SSE / 文档。相关文档：
 
 1. `app/common/api/IMPLEMENTATION_NOTES.md` 第 3 节（完整清单 + **旧原型→新端口迁移对照表**）。
 2. `schema.sql` 新增了 `approvals` 表（审批跨重启恢复）。持久化由 C 的 `StateStore` 负责，

@@ -1,7 +1,6 @@
-# 接口实现指南（给 B / C / D）
+# 接口实现指南（端口契约参考）
 
-> **合并/整合流程见 `docs/merge-guide.md`**（合并顺序、B/C/D 各自要改什么、已知跨分支问题）。
-> 本文件是端口的「施工入口」，`docs/merge-guide.md` 是仓库层面的整合说明。
+> **当前状态**：A / B / C / D 全部端口实现均已交付至 `main`，`tests/contracts`（61+5 条 × memory/sqlite）全绿，`build_default_container()` 可直接装配全部真实组件（见 `tests/test_default_container_integration.py`）。整体现状与答辩说明见 `docs/architecture.md`；历史合并流程归档于 `docs/merge-guide.md`。
 
 本文件是所有端口的「施工入口」。开工前请读对应小节，按顺序做三件事：
 **读端口 docstring → 找到实现位置 → 跑契约测试变绿**。
@@ -143,12 +142,12 @@ uv run pytest tests/contracts -q
 - **PR2**：`TurnEngine`（模型↔工具状态机、审批挂起/恢复、拒绝终止、UNKNOWN 恢复、
   事件 best-effort、prefix 稳定、迭代预算）、`DefaultAgentLoop`（会话锁/abandon）、
   `TurnProgress`；OpenAI/DeepSeek/Claude 适配器 + `provider_factory`；
-- **PR3**：`DefaultSubagentScheduler`（深度/并发/预算/取消/崩溃恢复、运行记录、事件）、
-  `SubagentContext`、`DelegationPolicy`（**子代理只读是硬边界**：`allowed_tools` 只能是
-  `read_file`/`list_files`，写工具不能通过配置打开）、结果回流文本（按序列化后长度有界）；
-  `container.py`（`Components`/`build_container`/`default_components`/`build_default_container`，
-  探测实现时把「未交付」和「构造失败」都翻译成点名 `ConfigError`）、
-  事件 `seq` 对齐 `messages.seq`（见 `AgentEvent` docstring 的 seq 语义）。
+- **PR3 + 合入整合**：`DefaultSubagentScheduler` / `ProcessSubagentScheduler`（深度/并发/预算/取消/崩溃恢复、运行记录、事件）、
+  `SubagentContext`、`DelegationPolicy`（**子代理与主会话权限同步**：默认继承父轮启用工具，
+  敏感操作走同一审批链路，禁止递归委派，无审批通道时容器侧直接拒绝）、`WorkspaceClaims` 路径读写锁、
+  结果回流文本（按序列化后长度有界）；`container.py`（`Components`/`build_container`/
+  `default_components`/`build_default_container`，现已可零替身装配 A/B/C/D 全部真实实现）；
+  事件 `seq` 对齐 `messages.seq`。
 
 **子代理恢复与取消（D 接 Web 需要）**：`SubagentScheduler` 协议已含
 `recover_unknown(session_id)`（启动/重连时对每个 open 会话调用一次，跳过本进程活跃
@@ -159,12 +158,9 @@ run）；`cancel(run_id)` 对终态 run 是空操作、对遗留 `running` 行�
 `seq=0` 表示不锚定持久化消息（子代理事件）；不完整模型响应不落库、也不发
 `model_response`。
 
-**已知限制（写进答辩要能解释）**：
+**已知边界（写进答辩要能解释）**：
 
-- 子代理 transcript 不落库（schema 无 parent 列），落库的只有 `subagent_runs` 的
-  brief/结果；崩溃遗留 `running` 由 `recover_unknown(session_id)` 判 `unknown`，不重试，
-  且**跳过本进程仍在执行的 run**（D 在重连恢复时按会话调用）；
-- 子代理不能执行写工具（无审批通道）；将来要开放写操作，必须注入真正的
-  `ApprovalService` 并为子代理的每次调用新建审批记录，禁止复用父会话的批准；
-- `token` 与 `reasoning_content` 不持久化（schema 无列）；
-- `Checkpoint.state_json` 写入通道、`ToolResult` denied/skipped 拆分等留待后续清理 PR。
+- 子代理 transcript 不落主会话消息表，落库的只有 `subagent_runs` 的 brief/结果与 `model_calls` 用量；
+  崩溃遗留 `running` 由 `recover_unknown(session_id)` 判 `unknown`，不重试，且跳过本进程仍在执行的 run；
+- 子代理写工具权限与主会话一致，但必须经过审批队列（Web 侧复用父轮审批，容器无审批通道时直接拒绝）；
+- 异步端口核心（`TurnEngine`/`container.py`）与同步 Web 运行链（`WebTurnEngine`/`app/web/runtime.py`）共用同一套 SQLite V3、上下文、前缀缓存和子代理策略，详见 `docs/architecture.md`。

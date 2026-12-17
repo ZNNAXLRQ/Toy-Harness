@@ -1,6 +1,8 @@
-# B 开工必读（3 分钟）
+# B 模块说明（Tools / Approval / Audit / Rollback，已交付）
 
-本目录属于 Tools / Approval / Audit / Rollback。开工前先读：
+> **当前状态**：工具注册表（含异步 `DefaultToolRegistry`/`create_async_builtin_registry` 与同步 `create_builtin_registry`）、`DefaultApprovalService`、`DefaultAuditService` 及 SQLite 写补偿回滚均已交付并通过组合根集成测试（见 `docs/architecture.md`）。以下为端口约定速查。
+
+本目录属于 Tools / Approval / Audit / Rollback。相关文档：
 
 1. `app/common/api/IMPLEMENTATION_NOTES.md` 第 2 节（完整清单）。
 2. `schema.sql` 新增了 `approvals` 表；审批与审计的**写入/读取都由 C 的 `StateStore`
