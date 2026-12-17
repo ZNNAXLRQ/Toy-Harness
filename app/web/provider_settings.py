@@ -21,7 +21,8 @@ from app.core.provider_adapters.factory import DEFAULT_MODELS as ADAPTER_DEFAULT
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 ENV_FILE = PROJECT_ROOT / ".env"
 PROFILES_KEY = "MODEL_PROFILES"
-MANAGED_KEYS = ("PROVIDER", "MODEL", "BASE_URL", "OPENAI_API_KEY", PROFILES_KEY)
+CONNECTIONS_KEY = "PROVIDER_CONNECTIONS"
+MANAGED_KEYS = ("PROVIDER", "MODEL", "BASE_URL", "OPENAI_API_KEY", PROFILES_KEY, CONNECTIONS_KEY)
 DEFAULT_MODEL = "deepseek-flash"
 DEFAULT_PROVIDER = "openai-compatible"
 DEFAULT_PROFILE_ID = "default"
@@ -30,6 +31,7 @@ MAX_VALUE = 2048
 MAX_PROFILES = 12
 MAX_PROFILE_LABEL = 80
 MAX_PROFILE_JSON = 32768
+MAX_CONNECTIONS_JSON = 32768
 LEGACY_PROVIDERS = ("openai-compatible", "custom-gateway")
 # Stable ids accepted on the wire.  Legacy ids remain valid so an existing .env
 # or stored profile keeps working, while the core adapter names select the new
@@ -93,7 +95,8 @@ def available_providers() -> list[dict]:
     """
 
     return [
-        {"id": adapter, "label": PROVIDER_LABELS[adapter], "adapter": adapter}
+        {"id": adapter, "label": PROVIDER_LABELS[adapter], "adapter": adapter,
+         "default_model": default_model(adapter)}
         for adapter in ADAPTER_NAMES if _adapter_available(adapter)
     ]
 
@@ -103,7 +106,8 @@ def legacy_providers() -> list[dict]:
 
     return [
         {"id": provider, "label": PROVIDER_LABELS[provider],
-         "adapter": PROVIDER_ADAPTERS[provider], "legacy": True}
+         "adapter": PROVIDER_ADAPTERS[provider], "legacy": True,
+         "default_model": default_model(provider)}
         for provider in LEGACY_PROVIDERS
         if _adapter_available(PROVIDER_ADAPTERS[provider])
     ]
@@ -189,25 +193,178 @@ def _env_value(key: str, file_values: dict[str, str]) -> tuple[str | None, bool]
     return file_values.get(key), False
 
 
-def effective_config(path: Path = ENV_FILE, *, profile_id: str | None = None) -> dict:
-    """Resolve the managed connection and optionally its selected profile's adapter."""
+def _decode_connections(raw: object) -> dict[str, dict[str, str]]:
+    """Decode per-provider server-managed connections from ``PROVIDER_CONNECTIONS``."""
+
+    if raw is None or raw == "":
+        return {}
+    if not isinstance(raw, str) or len(raw) > MAX_CONNECTIONS_JSON:
+        raise ProviderSettingsError("invalid_provider_connections")
+    try:
+        value = json.loads(raw)
+    except (TypeError, ValueError) as exc:
+        raise ProviderSettingsError("invalid_provider_connections") from exc
+    if not isinstance(value, dict):
+        raise ProviderSettingsError("invalid_provider_connections")
+    connections: dict[str, dict[str, str]] = {}
+    for provider, entry in value.items():
+        if provider not in PROVIDERS or not isinstance(entry, dict):
+            raise ProviderSettingsError("invalid_provider_connections")
+        raw_url = _value("base_url", entry.get("base_url") or "")
+        base_url = _validate_url(raw_url) if raw_url else ""
+        model = _value("model", entry.get("model") or "")
+        api_key = _value("api_key", entry.get("api_key") or "")
+        connections[provider] = {
+            "base_url": base_url,
+            "model": model,
+            "api_key": api_key,
+        }
+    return connections
+
+
+def _connection_for(
+    provider: str,
+    file_values: dict[str, str],
+    *,
+    overrides: dict[str, str] | None = None,
+) -> tuple[str, str, str]:
+    """Return ``(base_url, api_key, model)`` for one provider.
+
+    Explicit process overrides (``BASE_URL`` + ``OPENAI_API_KEY``) take priority
+    over file values.  For the active provider, top-level ``.env`` keys take
+    precedence over a stale entry in ``PROVIDER_CONNECTIONS``; for any other
+    provider, its own saved connection is preferred and falls back to the active
+    top-level connection so legacy single-connection configs keep working.
+    """
+
+    env = os.environ if overrides is None else overrides
+    active_provider = env.get("PROVIDER") or file_values.get("PROVIDER") or DEFAULT_PROVIDER
+    global_base = env.get("BASE_URL") if "BASE_URL" in env else file_values.get("BASE_URL")
+    global_key = env.get("OPENAI_API_KEY") if "OPENAI_API_KEY" in env else file_values.get("OPENAI_API_KEY")
+    global_model = env.get("MODEL") if "MODEL" in env else file_values.get("MODEL")
+    connections = _decode_connections(file_values.get(CONNECTIONS_KEY))
+    saved = connections.get(provider)
+
+    env_overridden = "BASE_URL" in env and "OPENAI_API_KEY" in env
+    if env_overridden:
+        base_url = global_base or ""
+        api_key = global_key or ""
+    elif provider == active_provider:
+        base_url = global_base or (saved["base_url"] if saved else "")
+        api_key = global_key or (saved["api_key"] if saved else "")
+    elif saved and (saved["base_url"] or saved["api_key"]):
+        base_url = saved["base_url"] or (global_base or "")
+        api_key = saved["api_key"] or (global_key or "")
+    else:
+        base_url = global_base or ""
+        api_key = global_key or ""
+
+    if provider == active_provider:
+        model = global_model or (saved["model"] if saved and saved["model"] else "") or default_model(provider)
+    else:
+        model = (saved["model"] if saved and saved["model"] else "") or default_model(provider)
+    return base_url, api_key, model
+
+
+def all_private_values(path: Path = ENV_FILE) -> tuple[str, ...]:
+    """Collect every configured credential/endpoint across all providers for redaction."""
+
+    try:
+        _, file_values = _parse(path)
+    except ProviderSettingsError:
+        return ()
+    seen: list[str] = []
+    for candidate in (
+        os.environ.get("OPENAI_API_KEY"),
+        os.environ.get("BASE_URL"),
+        file_values.get("OPENAI_API_KEY"),
+        file_values.get("BASE_URL"),
+    ):
+        if isinstance(candidate, str) and candidate and candidate not in seen:
+            seen.append(candidate)
+    try:
+        connections = _decode_connections(file_values.get(CONNECTIONS_KEY))
+    except ProviderSettingsError:
+        connections = {}
+    for entry in connections.values():
+        for field in ("api_key", "base_url"):
+            value = entry.get(field)
+            if isinstance(value, str) and value and value not in seen:
+                seen.append(value)
+    return tuple(seen)
+
+
+def effective_config(
+    path: Path = ENV_FILE,
+    *,
+    profile_id: str | None = None,
+    provider: str | None = None,
+) -> dict:
+    """Resolve the managed connection for the active or selected profile's provider."""
     _, file_values = _parse(path)
     overrides = os.environ.copy()
     if ("BASE_URL" in overrides) != ("OPENAI_API_KEY" in overrides):
         raise ProviderSettingsError("provider_env_override_conflict")
     values = {**file_values, **overrides}
-    base_url, key = values.get("BASE_URL"), values.get("OPENAI_API_KEY")
-    provider, model = values.get("PROVIDER"), values.get("MODEL")
-    if not base_url or not key or key == "replace-with-your-own-key":
-        raise ProviderSettingsError("provider_not_configured")
+    target_provider = provider or values.get("PROVIDER") or DEFAULT_PROVIDER
+    target_model = values.get("MODEL")
     if profile_id not in (None, "", DEFAULT_PROFILE_ID):
         profile = next((item for item in _decode_profiles(file_values.get(PROFILES_KEY))
                         if item["id"] == profile_id), None)
         if profile is None:
             raise ProviderSettingsError("unknown_model_profile")
-        provider, model = profile["provider"], profile["model"]
-    return {"base_url": _validate_url(base_url), "api_key": key,
-            "model": model or DEFAULT_MODEL, "provider": provider or DEFAULT_PROVIDER}
+        target_provider, target_model = profile["provider"], profile["model"]
+    base_url, key, resolved_model = _connection_for(target_provider, file_values, overrides=overrides)
+    if not base_url or not key or key == "replace-with-your-own-key":
+        raise ProviderSettingsError("provider_not_configured")
+    return {
+        "base_url": _validate_url(base_url),
+        "api_key": key,
+        "model": target_model or resolved_model or default_model(target_provider),
+        "provider": target_provider,
+    }
+
+
+def _public_connections(
+    file_values: dict[str, str],
+    profiles: list[dict],
+    *,
+    selected: str,
+    active_base_url: str,
+    active_model: str,
+    active_key_configured: bool,
+    offline: bool = False,
+) -> dict[str, dict]:
+    """Build non-secret per-provider connection state for the Settings UI."""
+
+    saved = _decode_connections(file_values.get(CONNECTIONS_KEY))
+    result: dict[str, dict] = {}
+    for pid in PROVIDERS:
+        entry = saved.get(pid)
+        profile_models = [p["model"] for p in profiles if p["provider"] == pid and p.get("model")]
+        if pid == selected:
+            base_url = active_base_url
+            model = active_model
+            key_ok = active_key_configured
+        elif entry is not None:
+            base_url = "" if offline or not entry["base_url"] else entry["base_url"]
+            model = entry["model"] or (profile_models[0] if profile_models else default_model(pid))
+            key_ok = bool(entry["api_key"] and entry["api_key"] != "replace-with-your-own-key")
+        else:
+            base_url = ""
+            model = profile_models[0] if profile_models else default_model(pid)
+            key_ok = False
+        models: list[str] = []
+        for candidate in (model, *profile_models, default_model(pid)):
+            if candidate and candidate not in models:
+                models.append(candidate)
+        result[pid] = {
+            "base_url": base_url,
+            "model": model,
+            "api_key_configured": key_ok,
+            "models": models,
+        }
+    return result
 
 
 def _settings_from_values(file_values: dict[str, str], *, offline: bool = False) -> dict:
@@ -222,17 +379,29 @@ def _settings_from_values(file_values: dict[str, str], *, offline: bool = False)
     profiles = [default_profile(file_values, offline=offline),
                 *stored_profiles(file_values, offline=offline)]
     selected = provider or DEFAULT_PROVIDER
+    resolved_model = model or default_model(selected)
+    key_configured = bool(key and key != "replace-with-your-own-key")
+    connections = _public_connections(
+        file_values,
+        profiles,
+        selected=selected,
+        active_base_url=public_base_url,
+        active_model=resolved_model,
+        active_key_configured=key_configured,
+        offline=offline,
+    )
     return {
         "provider": selected,
-        "model": model or default_model(selected),
+        "model": resolved_model,
         "base_url": public_base_url,
-        "api_key_configured": bool(key),
+        "api_key_configured": key_configured,
         "overrides": {"provider": provider_overridden, "model": model_overridden,
                       "base_url": base_overridden, "api_key": key_overridden},
         "env_file": ".env",
         "available_providers": available_providers(),
         "legacy_providers": legacy_providers(),
         "available_models": sorted({profile["model"] for profile in profiles}),
+        "connections": connections,
         "profiles": profiles,
         "default_profile_id": DEFAULT_PROFILE_ID,
         "override_conflict": base_overridden != key_overridden,
@@ -324,10 +493,34 @@ def default_profile(file_values: dict[str, str], *, offline: bool = False) -> di
     }
 
 
+def _profile_base_url(
+    provider: str,
+    file_values: dict[str, str],
+    default_base_url: str,
+    *,
+    offline: bool = False,
+) -> str:
+    if offline:
+        return ""
+    if "BASE_URL" in os.environ and "OPENAI_API_KEY" in os.environ:
+        return default_base_url
+    connections = _decode_connections(file_values.get(CONNECTIONS_KEY))
+    saved = connections.get(provider)
+    if saved and saved["base_url"]:
+        return saved["base_url"]
+    return default_base_url
+
+
 def stored_profiles(file_values: dict[str, str], *, offline: bool = False) -> list[dict]:
     default = default_profile(file_values, offline=offline)
-    return [_public_profile(profile, default["base_url"], default=False)
-            for profile in _decode_profiles(file_values.get(PROFILES_KEY))]
+    return [
+        _public_profile(
+            profile,
+            _profile_base_url(profile["provider"], file_values, default["base_url"], offline=offline),
+            default=False,
+        )
+        for profile in _decode_profiles(file_values.get(PROFILES_KEY))
+    ]
 
 
 def read_profiles(path: Path = ENV_FILE, *, offline: bool = False) -> dict:
@@ -408,16 +601,39 @@ def write_settings(payload: dict, path: Path = ENV_FILE) -> dict:
     supplied_key = _value("api_key", supplied_key)
     with _LOCK:
         _, old = _parse(path)
+        old_provider = old.get("PROVIDER") or DEFAULT_PROVIDER
         old_url = old.get("BASE_URL", "").strip().rstrip("/")
         old_key = old.get("OPENAI_API_KEY", "")
-        same_connection = old_url == base_url and old.get("PROVIDER", DEFAULT_PROVIDER) == provider
+        old_model = old.get("MODEL", "").strip()
+        connections = _decode_connections(old.get(CONNECTIONS_KEY))
+        # Preserve the previously active provider's connection before switching away.
+        if old_provider in PROVIDERS and old_url and old_key and old_key != "replace-with-your-own-key":
+            connections[old_provider] = {
+                "base_url": _validate_url(old_url),
+                "model": old_model or default_model(old_provider),
+                "api_key": old_key,
+            }
+        existing = connections.get(provider)
+        prev_url = old_url if provider == old_provider and old_url else (existing["base_url"] if existing else "")
+        prev_key = old_key if provider == old_provider and old_key else (existing["api_key"] if existing else "")
+        same_connection = bool(prev_key) and prev_key != "replace-with-your-own-key" and prev_url == base_url
         if not supplied_key:
-            if not same_connection or not old_key:
+            if not same_connection:
                 raise ProviderSettingsError("api_key_required_for_new_connection")
-            key = old_key
+            key = prev_key
         else:
             key = supplied_key
-        updates = {"PROVIDER": provider, "MODEL": model, "BASE_URL": base_url, "OPENAI_API_KEY": key}
+        connections[provider] = {"base_url": base_url, "model": model, "api_key": key}
+        encoded_connections = json.dumps(connections, ensure_ascii=False, separators=(",", ":"))
+        if len(encoded_connections) > MAX_CONNECTIONS_JSON:
+            raise ProviderSettingsError("invalid_provider_connections")
+        updates = {
+            "PROVIDER": provider,
+            "MODEL": model,
+            "BASE_URL": base_url,
+            "OPENAI_API_KEY": key,
+            CONNECTIONS_KEY: encoded_connections,
+        }
         return _replace_values(path, updates)
 
 
@@ -489,9 +705,16 @@ def add_profile(payload: dict, path: Path = ENV_FILE, *, offline: bool = False) 
         identifier = f"p-{uuid4().hex[:12]}"
         profiles.append({"id": identifier, **values})
         _write_profiles(path, profiles, offline=offline)
-        return _public_profile(profiles[-1],
-                               default_profile(file_values, offline=offline)["base_url"],
-                               default=False)
+        return _public_profile(
+            profiles[-1],
+            _profile_base_url(
+                profiles[-1]["provider"],
+                file_values,
+                default_profile(file_values, offline=offline)["base_url"],
+                offline=offline,
+            ),
+            default=False,
+        )
 
 
 def update_profile(profile_id: str, payload: dict, path: Path = ENV_FILE,
@@ -513,9 +736,16 @@ def update_profile(profile_id: str, payload: dict, path: Path = ENV_FILE,
             if profile["id"] == profile_id:
                 profiles[index] = {"id": profile_id, **values}
                 _write_profiles(path, profiles, offline=offline)
-                return _public_profile(profiles[index],
-                                       default_profile(file_values, offline=offline)["base_url"],
-                                       default=False)
+                return _public_profile(
+                    profiles[index],
+                    _profile_base_url(
+                        profiles[index]["provider"],
+                        file_values,
+                        default_profile(file_values, offline=offline)["base_url"],
+                        offline=offline,
+                    ),
+                    default=False,
+                )
 
 
 def delete_profile(profile_id: str, path: Path = ENV_FILE, *, offline: bool = False) -> dict:

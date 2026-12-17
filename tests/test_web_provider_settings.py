@@ -175,3 +175,86 @@ def test_get_rejects_private_base_url_from_process_environment_without_echoing_i
     assert response.status_code == 422
     assert response.json() == {"error": "invalid_provider_settings"}
     assert secret not in response.text
+
+
+def test_per_provider_connections_store_independent_keys_and_never_leak_secrets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from app.web.provider_settings import (
+        add_profile,
+        all_private_values,
+        effective_config,
+        read_profiles,
+    )
+
+    for name in ("PROVIDER", "MODEL", "BASE_URL", "OPENAI_API_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    env = tmp_path / ".env"
+
+    write_settings({
+        "provider": "deepseek",
+        "model": "deepseek-flash",
+        "base_url": "https://ds.invalid/v1",
+        "api_key": "ds-secret-key",
+    }, env)
+    write_settings({
+        "provider": "openai",
+        "model": "gpt-5.4-mini",
+        "base_url": "https://oa.invalid/v1",
+        "api_key": "oa-secret-key",
+    }, env)
+    oa_profile = add_profile({
+        "label": "OpenAI Mini",
+        "model": "gpt-5.4-mini",
+        "provider": "openai",
+    }, env)
+
+    # Switch active back to deepseek with blank key on the SAME saved URL -> reuses deepseek's own key.
+    switched = write_settings({
+        "provider": "deepseek",
+        "model": "deepseek-v3",
+        "base_url": "https://ds.invalid/v1",
+        "api_key": "",
+    }, env)
+    assert switched["provider"] == "deepseek"
+    assert switched["model"] == "deepseek-v3"
+    assert switched["connections"]["deepseek"]["api_key_configured"] is True
+    assert switched["connections"]["deepseek"]["base_url"] == "https://ds.invalid/v1"
+    assert switched["connections"]["openai"]["api_key_configured"] is True
+    assert switched["connections"]["openai"]["base_url"] == "https://oa.invalid/v1"
+    assert switched["connections"]["openai"]["model"] == "gpt-5.4-mini"
+    assert switched["connections"]["claude"]["api_key_configured"] is False
+    assert switched["connections"]["claude"]["model"] == "claude-sonnet-4-5"
+
+    # Secrets must never appear in public settings or profiles payloads.
+    public_blob = str(switched) + str(read_profiles(env))
+    assert "ds-secret-key" not in public_blob and "oa-secret-key" not in public_blob
+    assert all("api_key" not in row for row in switched["connections"].values())
+
+    # Changing URL or picking an unconfigured provider with blank key is still rejected.
+    with pytest.raises(ProviderSettingsError, match="api_key_required_for_new_connection"):
+        write_settings({
+            "provider": "deepseek",
+            "model": "deepseek-flash",
+            "base_url": "https://other.invalid/v1",
+            "api_key": "",
+        }, env)
+    with pytest.raises(ProviderSettingsError, match="api_key_required_for_new_connection"):
+        write_settings({
+            "provider": "claude",
+            "model": "claude-sonnet-4-5",
+            "base_url": "https://claude.invalid/v1",
+            "api_key": "",
+        }, env)
+
+    # Per-profile runtime config resolves each provider's own URL and key independently.
+    ds_cfg = effective_config(env, profile_id="default")
+    oa_cfg = effective_config(env, profile_id=oa_profile["id"])
+    assert (ds_cfg["provider"], ds_cfg["base_url"], ds_cfg["api_key"]) == (
+        "deepseek", "https://ds.invalid/v1", "ds-secret-key")
+    assert (oa_cfg["provider"], oa_cfg["base_url"], oa_cfg["api_key"]) == (
+        "openai", "https://oa.invalid/v1", "oa-secret-key")
+
+    # All saved keys are included in redaction private values.
+    private = all_private_values(env)
+    assert "ds-secret-key" in private and "oa-secret-key" in private

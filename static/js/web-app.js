@@ -2125,16 +2125,22 @@ async function initSettings(runtimeInfo) {
     } catch (error) { if (status) status.textContent = error.message; }
   });
   await renderCurrent();
-  const editor = mountProviderSettings({ get: service.getProviderSettings,
-    save: service.saveProviderSettings, report });
+  let profiles;
+  const editor = mountProviderSettings({
+    get: service.getProviderSettings,
+    save: service.saveProviderSettings,
+    report,
+    onSaved: () => profiles?.load(),
+  });
   void editor.load().catch((error) => report(`无法加载 Provider 设置：${error.message}`));
-  const profiles = mountModelProfiles({
+  profiles = mountModelProfiles({
     list: service.listModelProfiles,
     create: service.createModelProfile,
     update: service.updateModelProfile,
     remove: service.deleteModelProfile,
     report,
     offline: provider === 'offline',
+    onChanged: () => editor.load(),
   });
   void profiles.load().catch((error) => report(`无法加载模型配置：${error.message}`));
 }

@@ -282,3 +282,58 @@ def test_settings_and_profiles_expose_only_buildable_adapters_without_secrets(
     saved = created.json()["profile"]
     assert saved["provider"] == "claude" and saved["adapter"] == "claude"
     assert "api_key" not in saved and "private-secret" not in created.text
+
+
+def test_switching_chat_profiles_routes_to_each_providers_own_key_and_endpoint(
+    tmp_path, monkeypatch
+):
+    from app.core.config.settings import ResolvedProvider
+    from app.web.provider_settings import add_profile, write_settings
+
+    for name in ("PROVIDER", "MODEL", "BASE_URL", "OPENAI_API_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    env = tmp_path / ".env"
+    write_settings({
+        "provider": "openai",
+        "model": "gpt-5.6-sol",
+        "base_url": "https://oa.invalid/v1",
+        "api_key": "oa-key-1234567890",
+    }, env)
+    write_settings({
+        "provider": "deepseek",
+        "model": "deepseek-flash",
+        "base_url": "https://ds.invalid/v1",
+        "api_key": "ds-key-1234567890",
+    }, env)
+    oa_profile = add_profile({
+        "label": "OpenAI Sol",
+        "model": "gpt-5.6-sol",
+        "provider": "openai",
+    }, env)
+
+    captured: list[ResolvedProvider] = []
+
+    def fake_build(resolved: ResolvedProvider):
+        captured.append(resolved)
+        return ScriptedAdapter(
+            [AdapterModelResponse(content=f"answered by {resolved.adapter}/{resolved.model}", finish_reason="stop", tokens=5)],
+            provider_name=resolved.adapter,
+            model=resolved.model,
+        )
+
+    monkeypatch.setattr(runtime, "build_provider", fake_build)
+    with TestClient(
+        create_app(tmp_path, offline=False, provider_env_file=env,
+                   database_path=tmp_path / "state.db"),
+        base_url="http://127.0.0.1:8080",
+    ) as client:
+        r1 = client.post("/api/runs", json={"prompt": "use default", "profile_id": "default"})
+        r2 = client.post("/api/runs", json={"prompt": "use openai", "profile_id": oa_profile["id"]})
+
+    assert r1.status_code == 200 and r2.status_code == 200
+    assert len(captured) == 2
+    assert (captured[0].adapter, captured[0].model, captured[0].base_url, captured[0].api_key) == (
+        "deepseek", "deepseek-flash", "https://ds.invalid/v1", "ds-key-1234567890")
+    assert (captured[1].adapter, captured[1].model, captured[1].base_url, captured[1].api_key) == (
+        "openai", "gpt-5.6-sol", "https://oa.invalid/v1", "oa-key-1234567890")
+    assert "ds-key-1234567890" not in r1.text and "oa-key-1234567890" not in r2.text

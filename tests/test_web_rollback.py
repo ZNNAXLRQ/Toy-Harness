@@ -953,9 +953,11 @@ def test_restart_hides_config_credentials_from_checkpoints_and_rollback(
         return await store.create_session(session_id="cred-session", title="cred")
 
     asyncio.run(seed())
+    env_file = tmp_path / "provider.env"
     sdk = configured(secret)
     monkeypatch.setattr(web_runtime, "create_client", lambda *args, **kwargs: sdk)
-    with TestClient(create_app(root, offline=False, database_path=database),
+    with TestClient(create_app(root, offline=False, database_path=database,
+                               provider_env_file=env_file),
                     base_url=BASE_URL) as client:
         point = checkpoint(client, "cred-session", "before credential path write")
         started = client.post("/api/runs", json={
@@ -994,7 +996,8 @@ def test_restart_hides_config_credentials_from_checkpoints_and_rollback(
 
     rotated = configured("rotated-key-after-restart")
     monkeypatch.setattr(web_runtime, "create_client", lambda *args, **kwargs: rotated)
-    with TestClient(create_app(root, offline=False, database_path=database),
+    with TestClient(create_app(root, offline=False, database_path=database,
+                               provider_env_file=env_file),
                     base_url=BASE_URL) as client:
         listed = client.get("/api/sessions/cred-session/checkpoints")
         assert listed.status_code == 200, listed.text

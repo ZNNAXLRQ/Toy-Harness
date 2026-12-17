@@ -3,6 +3,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from functools import wraps
+from pathlib import Path
 from threading import Barrier, Event, Lock, Thread
 
 import httpx
@@ -19,9 +20,15 @@ from app.web.api import create_app
 from app.web.subagents import DELEGATE_SCHEMA, DELEGATE_TOOL
 
 
-def client_for(workspace, factory=None, *, offline=True, subagent_factory=None):
+def client_for(workspace, factory=None, *, offline=True, subagent_factory=None,
+               provider_env_file=None):
+    # Isolate offline=False tests from any real local .env in the checkout root.
+    if not offline and provider_env_file is None:
+        ws = Path(workspace)
+        provider_env_file = ws.parent / f".{ws.name}-provider.env"
     return TestClient(create_app(workspace, offline=offline, fake_provider_factory=factory,
-                                 fake_subagent_factory=subagent_factory),
+                                 fake_subagent_factory=subagent_factory,
+                                 provider_env_file=provider_env_file),
                       base_url="http://127.0.0.1:8080")
 
 
@@ -474,7 +481,7 @@ def test_configured_mode_uses_existing_provider_over_mock_transport(tmp_path, mo
 
     sdk = OpenAI(api_key="test-key", base_url="https://provider.invalid/v1",
                  http_client=httpx.Client(transport=httpx.MockTransport(complete)))
-    monkeypatch.setattr(runtime, "create_client", lambda: sdk)
+    monkeypatch.setattr(runtime, "create_client", lambda *args, **kwargs: sdk)
     with client_for(tmp_path, offline=False) as client:
         response = client.post("/api/runs", json={"prompt": "  hello  "})
     assert response.status_code == 200 and response.json()["result"]["response"] == "Mock answer"

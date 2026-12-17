@@ -1,25 +1,65 @@
 const $ = (id) => document.getElementById(id);
 
-export function mountProviderSettings({ get, save, report }) {
+export function mountProviderSettings({ get, save, report, onSaved = null }) {
   const host = $('provider-editor');
   const form = document.createElement('form');
   form.className = 'provider-form stack';
-  form.innerHTML = `<label class="field">提供商<select name="provider"><option value="openai-compatible">OpenAI-compatible</option><option value="custom-gateway">自定义兼容网关</option></select></label>
+  form.innerHTML = `<label class="field">提供商<select name="provider"><option value="openai-compatible">OpenAI-compatible</option><option value="custom-gateway">自定义兼容网关</option></select></label><p class="meta provider-hint"></p>
     <label class="field">默认模型<select name="model"></select></label>
     <label class="field">自定义模型 ID<input name="custom_model" maxlength="2048" autocomplete="off"></label>
     <label class="field">接口地址（Base URL）<input name="base_url" required maxlength="2048" autocomplete="url"></label>
     <label class="field">密钥（API Key）<input name="api_key" type="password" maxlength="2048" autocomplete="new-password"><span class="meta key-status"></span></label>
     <div class="notice meta override-status"></div><div class="actions"><button class="primary" type="submit">保存连接</button><span class="save-status meta" role="status"></span></div>`;
   host.replaceChildren(form);
+  const providerSelect = form.elements.provider;
   const modelSelect = form.elements.model;
   const custom = form.elements.custom_model;
+  const providerHint = form.querySelector('.provider-hint');
+  const keyStatus = form.querySelector('.key-status');
+  const overrideStatus = form.querySelector('.override-status');
+  let snapshot = null;
+  let legacyIds = new Set(['openai-compatible', 'custom-gateway']);
+
   function syncModel() { custom.hidden = modelSelect.value !== '__custom__'; custom.closest('label').hidden = custom.hidden; }
+  function applyProvider(providerId) {
+    if (!snapshot) return;
+    const connection = snapshot.connections?.[providerId] ?? null;
+    const models = connection?.models?.length
+      ? connection.models
+      : (snapshot.available_models ?? []);
+    const targetModel = connection?.model
+      ?? (providerId === snapshot.provider ? snapshot.model : (models[0] ?? ''));
+    modelSelect.replaceChildren(
+      ...models.map((value) => new Option(value, value)),
+      new Option('手填模型', '__custom__'),
+    );
+    if (models.includes(targetModel)) { modelSelect.value = targetModel; custom.value = ''; }
+    else { modelSelect.value = '__custom__'; custom.value = targetModel; }
+    form.elements.base_url.value = connection
+      ? (connection.base_url ?? '')
+      : (providerId === snapshot.provider ? (snapshot.base_url ?? '') : '');
+    form.elements.api_key.value = '';
+    const configured = connection
+      ? Boolean(connection.api_key_configured)
+      : (providerId === snapshot.provider && Boolean(snapshot.api_key_configured));
+    keyStatus.textContent = configured
+      ? '当前提供商已保存密钥，留空保留原密钥'
+      : '当前提供商未配置密钥';
+    if (providerHint) {
+      providerHint.textContent = legacyIds.has(providerId)
+        ? '旧兼容协议（兼容历史 .env 或自定义网关）；按提供商独立保存连接与密钥'
+        : '原生厂商适配器；按提供商独立保存接口地址、默认模型与密钥';
+    }
+    syncModel();
+  }
+
   modelSelect.onchange = syncModel;
+  providerSelect.onchange = () => applyProvider(providerSelect.value);
   form.onsubmit = async (event) => {
     event.preventDefault();
     const model = custom.hidden ? modelSelect.value : custom.value.trim();
     try {
-      const saved = await save({ provider: form.elements.provider.value, model, base_url: form.elements.base_url.value,
+      const saved = await save({ provider: providerSelect.value, model, base_url: form.elements.base_url.value,
         api_key: form.elements.api_key.value });
       form.elements.api_key.value = '';
       const overridden = Object.values(saved?.overrides ?? {}).some(Boolean);
@@ -27,10 +67,13 @@ export function mountProviderSettings({ get, save, report }) {
         ? '项目 .env 已保存；下一轮仍以显式进程变量为优先。'
         : '已保存；下一轮运行读取新配置。';
       await load();
+      if (typeof onSaved === 'function') await onSaved();
     } catch (error) { report(error.message); }
   };
   async function load() {
     const data = await get();
+    snapshot = data;
+    legacyIds = new Set((data.legacy_providers ?? []).map((item) => item.id));
     // Render only the adapters the server actually reports as buildable.  The
     // legacy ids stay available so an old .env/profile remains editable.
     const choices = [...(data.legacy_providers ?? []),
@@ -39,17 +82,12 @@ export function mountProviderSettings({ get, save, report }) {
     if (data.provider && !choices.some((option) => option.value === data.provider)) {
       choices.push(new Option(data.provider, data.provider));
     }
-    form.elements.provider.replaceChildren(...choices);
-    form.elements.provider.value = data.provider;
-    modelSelect.replaceChildren(...(data.available_models ?? []).map((value) => new Option(value, value)), new Option('手填模型', '__custom__'));
-    if ((data.available_models ?? []).includes(data.model)) { modelSelect.value = data.model; custom.value = ''; }
-    else { modelSelect.value = '__custom__'; custom.value = data.model; }
-    form.elements.base_url.value = data.base_url;
-    form.querySelector('.key-status').textContent = data.api_key_configured ? '已设置，留空保留原密钥' : '未配置';
-    form.querySelector('.override-status').textContent = Object.values(data.overrides ?? {}).some(Boolean)
+    providerSelect.replaceChildren(...choices);
+    providerSelect.value = data.provider;
+    overrideStatus.textContent = Object.values(data.overrides ?? {}).some(Boolean)
       ? '启动时指定了部分连接参数，这些参数优先于此处的设置。' : '';
-    form.querySelector('.override-status').hidden = !form.querySelector('.override-status').textContent;
-    syncModel();
+    overrideStatus.hidden = !overrideStatus.textContent;
+    applyProvider(providerSelect.value);
   }
   return { load };
 }
@@ -57,7 +95,7 @@ export function mountProviderSettings({ get, save, report }) {
 // Server-managed model profiles: add, edit and remove extra items.  The form
 // never carries a Base URL or API key, so a profile cannot redirect a run or
 // leak a secret.
-export function mountModelProfiles({ list, create, update, remove, report, offline = false }) {
+export function mountModelProfiles({ list, create, update, remove, report, offline = false, onChanged = null }) {
   const host = $('model-profiles');
   if (!host) return { load: async () => {} };
   const note = $('profile-note');
@@ -123,6 +161,7 @@ export function mountModelProfiles({ list, create, update, remove, report, offli
           try {
             await remove(profile.id);
             await load();
+            if (typeof onChanged === 'function') await onChanged();
             setStatus(`已删除模型配置 ${profile.label}。`);
           } catch (error) { report(error.message); setStatus(error.message); }
         };
@@ -158,6 +197,7 @@ export function mountModelProfiles({ list, create, update, remove, report, offli
       const saved = identifier ? await update(identifier, payload) : await create(payload);
       closeForm();
       await load();
+      if (typeof onChanged === 'function') await onChanged();
       setStatus(`已保存模型配置 ${saved.label}。`);
     } catch (error) { report(error.message); setStatus(error.message); }
   };

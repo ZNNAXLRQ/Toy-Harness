@@ -62,6 +62,7 @@ from app.web.provider_settings import (
     ENV_FILE,
     LEGACY_PROVIDERS,
     ProviderSettingsError,
+    all_private_values,
     effective_config,
     provider_adapter,
     resolve_profile,
@@ -270,7 +271,7 @@ def client_from_config(config):
     return client
 
 
-def create_web_client(env_file=None):
+def create_web_client(env_file=None, *, profile_id=None):
     """Build a per-turn Web client from the settings snapshot.
 
     Unlike the CLI factory this never loads values into ``os.environ``.  The
@@ -279,7 +280,10 @@ def create_web_client(env_file=None):
     """
     from app.web.provider_settings import effective_config
 
-    config = effective_config(env_file or Path(__file__).resolve().parents[2] / ".env")
+    config = effective_config(
+        env_file or Path(__file__).resolve().parents[2] / ".env",
+        profile_id=profile_id,
+    )
     return client_from_config(config)
 
 
@@ -962,8 +966,11 @@ class Runtime:
         """Create the parent client and snapshot its effective connection once."""
 
         try:
-            client = (create_client() if self.provider_env_file is None
-                      else create_client(self.provider_env_file))
+            if create_client is create_web_client:
+                client = create_web_client(self.provider_env_file, profile_id=profile.get("id"))
+            else:
+                client = (create_client() if self.provider_env_file is None
+                          else create_client(self.provider_env_file))
         except Exception:
             raise ProviderUnavailable from None
         return client, self._connection_snapshot(client, profile)
@@ -1014,7 +1021,10 @@ class Runtime:
             return OpenAIProvider(client, connection.model), private_values, client, connection
         try:
             if config is None:
-                config = effective_config(self.provider_env_file or ENV_FILE)
+                config = effective_config(
+                    self.provider_env_file or ENV_FILE,
+                    profile_id=profile.get("id"),
+                )
             adapter = provider_adapter(profile.get("provider"))
             base_url = config["base_url"]
             resolved = ResolvedProvider(
@@ -1063,7 +1073,10 @@ class Runtime:
                 if connection is None:
                     # No locked parent run (a standalone scheduler fallback):
                     # resolve the current server-managed connection once.
-                    config = effective_config(self.provider_env_file or ENV_FILE)
+                    config = effective_config(
+                        self.provider_env_file or ENV_FILE,
+                        profile_id=profile.get("id"),
+                    )
                     api_key = config["api_key"]
                     base_url = (profile.get("base_url") or config["base_url"] or "").rstrip("/")
                     model = profile.get("model") or None
@@ -2056,12 +2069,7 @@ class Runtime:
 
         if self.offline:
             return ()
-        try:
-            config = effective_config(self.provider_env_file or ENV_FILE)
-        except Exception:  # noqa: BLE001 - missing settings simply mask nothing
-            return ()
-        return tuple(value for value in (config.get("api_key"), config.get("base_url"))
-                     if isinstance(value, str) and value)
+        return all_private_values(self.provider_env_file or ENV_FILE)
 
     def rename_session(self, session_id, title):
         if not isinstance(title, str) or not title.strip() or len(title.strip()) > 200:

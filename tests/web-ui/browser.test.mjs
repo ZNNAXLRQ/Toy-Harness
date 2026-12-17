@@ -121,7 +121,8 @@ async function evaluateIn(run, expression) {
 }
 
 async function offlineServer(t, { profiles = [], database = null, workspace = null,
-  port: reservedPort = null, script = null } = {}) {
+  port: reservedPort = null, script = null, offline = true, envLines: customEnvLines = null,
+  toolConfig = null } = {}) {
   ensureProjectEnvironment();
   let port = reservedPort;
   if (port == null) {
@@ -149,18 +150,35 @@ async function offlineServer(t, { profiles = [], database = null, workspace = nu
   // cases therefore never read or write the checkout's real .env, and a model
   // profile created by a run is removed with this temporary directory.
   const providerEnvFile = join(temp, 'provider.env');
-  const envLines = [`MODEL=${JSON.stringify('fake-default-model')}`];
+  const envLines = customEnvLines ? [...customEnvLines] : [`MODEL=${JSON.stringify('fake-default-model')}`];
   if (profiles.length) {
     envLines.push(`MODEL_PROFILES=${JSON.stringify(JSON.stringify(profiles))}`);
   }
   await writeFile(providerEnvFile, `${envLines.join('\n')}\n`, 'utf8');
+  let toolConfigPath = null;
+  if (toolConfig !== null) {
+    toolConfigPath = join(temp, 'tool-config.json');
+    await writeFile(toolConfigPath, JSON.stringify(toolConfig), 'utf8');
+  }
   const { command, args: commandArgs } = pythonLauncher();
   const log = await open(logPath, 'w');
   const entry = script ? ['-c', script] : [...commandArgs, 'app.web'];
-  const server = spawn(command, [...entry, '--workspace', workspacePath,
-    '--offline', '--port', String(port), '--provider-env-file', providerEnvFile,
-    '--database', databasePath],
-  { cwd: repo, stdio: ['ignore', log.fd, log.fd] });
+  const cliArgs = [
+    ...entry, '--workspace', workspacePath,
+    ...(offline ? ['--offline'] : []),
+    '--port', String(port), '--provider-env-file', providerEnvFile,
+    '--database', databasePath,
+    ...(toolConfigPath ? ['--tool-config', toolConfigPath] : []),
+  ];
+  const childEnv = { ...process.env };
+  if (!offline || customEnvLines) {
+    for (const key of ['PROVIDER', 'MODEL', 'BASE_URL', 'OPENAI_API_KEY', 'DEEPSEEK_API_KEY',
+      'ANTHROPIC_API_KEY', 'MODEL_PROFILES']) {
+      delete childEnv[key];
+    }
+  }
+  const server = spawn(command, cliArgs,
+    { cwd: repo, env: childEnv, stdio: ['ignore', log.fd, log.fd] });
   let launchError;
   server.once('error', (error) => { launchError = error; });
   await log.close();
@@ -2800,5 +2818,394 @@ test('browser: workspace queue layouts and session search', {timeout: 240000}, a
     }
   }
   assert.deepEqual(issues, []);
+  assert.deepEqual(exceptions, []);
+});
+
+test('browser: live HTTP provider adapter executes tool, persists usage and preserves draft on 401', {
+  timeout: 180_000,
+}, async (t) => {
+  const apiKey = 'sk-local-e2e-mock-secret-987654';
+  const received = [];
+  let rejectAuth = false;
+  const mockLlm = createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (chunk) => chunks.push(chunk));
+    req.on('end', () => {
+      if (rejectAuth || req.headers.authorization !== `Bearer ${apiKey}`) {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: { message: 'Invalid API key', type: 'authentication_error' } }));
+        return;
+      }
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      received.push(body);
+      const hasToolResult = (body.messages ?? []).some((msg) => msg.role === 'tool');
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      if (!hasToolResult) {
+        res.end(JSON.stringify({
+          id: 'chatcmpl-local-1',
+          object: 'chat.completion',
+          created: Math.floor(Date.now() / 1000),
+          model: body.model,
+          choices: [{
+            index: 0,
+            finish_reason: 'tool_calls',
+            message: {
+              role: 'assistant',
+              content: null,
+              tool_calls: [{
+                id: 'call_http_read',
+                type: 'function',
+                function: { name: 'read_file', arguments: JSON.stringify({ file_path: 'hello.txt' }) },
+              }],
+            },
+          }],
+          usage: { prompt_tokens: 18, completion_tokens: 7, total_tokens: 25 },
+        }));
+        return;
+      }
+      const toolMsg = body.messages.find((msg) => msg.role === 'tool');
+      assert.match(String(toolMsg?.content ?? ''), /hello Web UI/);
+      res.end(JSON.stringify({
+        id: 'chatcmpl-local-2',
+        object: 'chat.completion',
+        created: Math.floor(Date.now() / 1000),
+        model: body.model,
+        choices: [{
+          index: 0,
+          finish_reason: 'stop',
+          message: { role: 'assistant', content: 'HTTP adapter read hello Web UI' },
+        }],
+        usage: { prompt_tokens: 30, completion_tokens: 9, total_tokens: 39 },
+      }));
+    });
+  });
+  mockLlm.listen(0, '127.0.0.1');
+  await once(mockLlm, 'listening');
+  t.after(() => new Promise((resolve) => mockLlm.close(resolve)));
+  const llmPort = mockLlm.address().port;
+
+  const { origin } = await offlineServer(t, {
+    offline: false,
+    envLines: [
+      'PROVIDER=deepseek',
+      'MODEL=deepseek-flash',
+      `BASE_URL=http://127.0.0.1:${llmPort}/v1`,
+      `OPENAI_API_KEY=${apiKey}`,
+    ],
+  });
+  const { tab, exceptions } = await browser(t, browserExecutable());
+  const run = await tab();
+  const evaluate = (expression) => evaluateIn(run, expression);
+  const text = (selector) => evaluate(`document.querySelector(${JSON.stringify(selector)})?.textContent ?? ''`);
+  const navigate = async (path, page) => {
+    await run('Page.navigate', { url: new URL(path, origin).href });
+    await until(() => evaluate(`Boolean(document.querySelector('#page[data-page="${page}"]:not([hidden])[aria-busy="false"]'))`), page);
+  };
+
+  await navigate('/html/index.html?mode=web#new-session', 'chat');
+  await evaluate(`document.querySelector('#message').value = 'Read hello.txt through real HTTP';
+    document.querySelector('#composer').requestSubmit()`);
+  await until(() => text('#chat-stream').then((v) => v.includes('HTTP adapter read hello Web UI')), 'real HTTP response');
+  await until(() => evaluate('!document.querySelector("#send").disabled'), 'composer ready after HTTP run');
+  assert.equal(received.length, 2, 'real OpenAI SDK made two HTTP round-trips');
+  assert.equal(received[0].model, 'deepseek-flash');
+
+  const sid = await evaluate('document.querySelector("#session-history a")?.dataset.sessionId');
+  assert.ok(sid, 'server session created');
+  const calls = await (await fetch(`${origin}/api/sessions/${sid}/model-calls`)).json();
+  assert.equal(calls.model_calls.length, 2);
+  assert.equal(calls.model_calls[0].provider, 'deepseek');
+  assert.equal(calls.model_calls[0].total_tokens + calls.model_calls[1].total_tokens, 64);
+
+  // Trigger an upstream 401 failure and verify the browser shows an error and keeps the draft.
+  rejectAuth = true;
+  await evaluate(`document.querySelector('#message').value = 'draft preserved on upstream 401';
+    document.querySelector('#composer').requestSubmit()`);
+  await until(() => evaluate('!document.querySelector("#error").hidden && !document.querySelector("#send").disabled'),
+    '401 error settled');
+  assert.equal(await evaluate('document.querySelector("#message").value'), 'draft preserved on upstream 401');
+  assert.doesNotMatch(await text('#page'), new RegExp(apiKey));
+  assert.deepEqual(exceptions, []);
+});
+
+test('browser: delegated subagent write_file pauses for approval, writes once and finishes', {
+  timeout: 180_000,
+}, async (t) => {
+  const script = `
+import argparse, json, uvicorn
+from pathlib import Path
+from app.common.model.runtime import ModelResponse, ToolCall
+from app.core.provider import FakeProvider
+from app.web.api import create_app
+
+p = argparse.ArgumentParser()
+for flag in ('workspace', 'port', 'provider-env-file', 'database'):
+    p.add_argument('--' + flag)
+p.add_argument('--offline', action='store_true')
+a = p.parse_args()
+
+def parent_factory():
+    return FakeProvider([
+        ModelResponse(tool_calls=[ToolCall('del-write', 'delegate_task', json.dumps({
+            'prompt': 'Write subagent-output.txt',
+            'tools': ['write_file'],
+        }))], finish_reason='tool_calls', tokens=5),
+        ModelResponse(content='Parent delegated write task.', finish_reason='stop', tokens=6),
+    ])
+
+def child_factory():
+    return FakeProvider([
+        ModelResponse(tool_calls=[ToolCall('child-write', 'write_file', json.dumps({
+            'file_path': 'subagent-output.txt',
+            'content': 'written by delegated subagent',
+        }))], finish_reason='tool_calls', tokens=7),
+        ModelResponse(content='Subagent wrote subagent-output.txt.', finish_reason='stop', tokens=8),
+    ])
+
+uvicorn.run(create_app(a.workspace, offline=True, fake_provider_factory=parent_factory,
+                       fake_subagent_factory=child_factory, database_path=a.database,
+                       provider_env_file=Path(a.provider_env_file)),
+            host='127.0.0.1', port=int(a.port), access_log=False)
+`;
+  const { origin, workspace } = await offlineServer(t, { script });
+  const targetFile = join(workspace, 'subagent-output.txt');
+  const { tab, exceptions } = await browser(t, browserExecutable());
+  const run = await tab();
+  const evaluate = (expression) => evaluateIn(run, expression);
+  const text = (selector) => evaluate(`document.querySelector(${JSON.stringify(selector)})?.textContent ?? ''`);
+  const navigate = async (path, page) => {
+    await run('Page.navigate', { url: new URL(path, origin).href });
+    await until(() => evaluate(`Boolean(document.querySelector('#page[data-page="${page}"]:not([hidden])[aria-busy="false"]'))`), page);
+  };
+
+  await navigate('/html/tools.html?mode=web', 'tools');
+  await evaluate(`document.querySelector('input[aria-label="write_file 工具开关"]').click()`);
+  await evaluate(`document.querySelector('input[aria-label="delegate_task 工具开关"]').click()`);
+  await navigate('/html/index.html?mode=web#new-session', 'chat');
+  await evaluate(`document.querySelector('#message').value = 'Delegate writing subagent-output.txt';
+    document.querySelector('#composer').requestSubmit()`);
+  await until(() => text('#chat-stream').then((v) => v.includes('Parent delegated write task.')), 'parent completed');
+  await until(() => evaluate('!document.querySelector("#send").disabled'), 'composer ready');
+
+  // Subagent is waiting for approval; file must not exist on disk yet.
+  let pending;
+  await until(async () => {
+    const data = await (await fetch(`${origin}/api/approvals?pending=1`)).json();
+    pending = data.approvals.find((row) => row.tool_name === 'write_file');
+    return Boolean(pending);
+  }, 'subagent pending write approval');
+  assert.equal(existsSync(targetFile), false, 'subagent write must not run before approval');
+
+  await navigate(`/html/approvals.html?mode=web&session=${encodeURIComponent(pending.session_id)}`, 'approvals');
+  const rowSelector = `#approval-list [data-approval-id="${pending.id}"]`;
+  await until(() => evaluate(`Boolean(document.querySelector('${rowSelector} [data-decision="approved"]'))`),
+    'subagent approval row visible');
+  await evaluate(`document.querySelector('${rowSelector} [data-decision="approved"]').click()`);
+
+  // Approval wakes the background subagent gate; wait for the file and terminal status.
+  await until(() => existsSync(targetFile), 'subagent wrote file after approval');
+  assert.equal(await readFile(targetFile, 'utf8'), 'written by delegated subagent');
+  await until(async () => {
+    const data = await (await fetch(`${origin}/api/subagents`)).json();
+    return data.subagents.some((row) => row.status === 'success');
+  }, 'subagent finished after approval');
+
+  await navigate(`/html/subagents.html?mode=web&session=${encodeURIComponent(pending.session_id)}`, 'subagents');
+  assert.equal(await evaluate('document.querySelector("#subagent-list [data-subagent-run-id]")?.dataset.status'), 'success');
+  assert.match(await text('#subagent-results'), /Subagent wrote subagent-output\.txt/);
+
+  await navigate(`/html/audit.html?mode=web&session=${encodeURIComponent(pending.session_id)}`, 'audit');
+  assert.match(await text('#audit-list'), /审批决定/);
+  assert.deepEqual(exceptions, []);
+});
+
+test('browser: --tool-config enables run_python and http_get behind per-call approval', {
+  timeout: 180_000,
+}, async (t) => {
+  const httpHits = [];
+  const localHttp = createServer((req, res) => {
+    httpHits.push(req.url);
+    res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('local-http-ok-42');
+  });
+  localHttp.listen(0, '127.0.0.1');
+  await once(localHttp, 'listening');
+  t.after(() => new Promise((resolve) => localHttp.close(resolve)));
+  const httpPort = localHttp.address().port;
+
+  const script = `
+import argparse, json, sys, uvicorn
+from pathlib import Path
+from app.common.model.runtime import ModelResponse, ToolCall
+from app.core.provider import FakeProvider
+from app.web.api import create_app
+
+p = argparse.ArgumentParser()
+for flag in ('workspace', 'port', 'provider-env-file', 'database', 'tool-config'):
+    p.add_argument('--' + flag)
+p.add_argument('--offline', action='store_true')
+a = p.parse_args()
+
+cfg_path = Path(a.tool_config)
+cfg = json.loads(cfg_path.read_text(encoding='utf-8'))
+cfg['shell_allowed_commands'] = [sys.executable]
+cfg_path.write_text(json.dumps(cfg), encoding='utf-8')
+
+class ToolCheckProvider:
+    def __init__(self):
+        self.step = 0
+    def complete(self, messages, tools):
+        self.step += 1
+        if self.step == 1:
+            return ModelResponse(tool_calls=[ToolCall('py-1', 'run_python', json.dumps({
+                'file_path': 'calc.py',
+            }))], finish_reason='tool_calls', tokens=5)
+        if self.step == 2:
+            assert 'py-tool-result-99' in json.dumps(messages, ensure_ascii=False)
+            return ModelResponse(tool_calls=[ToolCall('http-1', 'http_get', json.dumps({
+                'url': 'http://127.0.0.1:${httpPort}/ping',
+            }))], finish_reason='tool_calls', tokens=6)
+        assert 'local-http-ok-42' in json.dumps(messages, ensure_ascii=False)
+        return ModelResponse(content='Verified python=99 and http=42', finish_reason='stop', tokens=7)
+
+uvicorn.run(create_app(a.workspace, offline=True, fake_provider_factory=ToolCheckProvider,
+                       database_path=a.database, provider_env_file=Path(a.provider_env_file),
+                       tool_config=cfg_path),
+            host='127.0.0.1', port=int(a.port), access_log=False)
+`;
+  const { origin, workspace } = await offlineServer(t, {
+    script,
+    toolConfig: {
+      shell_enabled: true,
+      shell_allowed_commands: ['python'],
+      shell_timeout: 10,
+      http_enabled: true,
+      http_allowed_hosts: [`127.0.0.1:${httpPort}`],
+      http_allowed_schemes: ['http'],
+      http_timeout: 5,
+    },
+  });
+  await writeFile(join(workspace, 'calc.py'), 'print("py-tool-result-99")\n', 'utf8');
+
+  const { tab, exceptions } = await browser(t, browserExecutable());
+  const run = await tab();
+  const evaluate = (expression) => evaluateIn(run, expression);
+  const text = (selector) => evaluate(`document.querySelector(${JSON.stringify(selector)})?.textContent ?? ''`);
+  const navigate = async (path, page) => {
+    await run('Page.navigate', { url: new URL(path, origin).href });
+    await until(() => evaluate(`Boolean(document.querySelector('#page[data-page="${page}"]:not([hidden])[aria-busy="false"]'))`), page);
+  };
+
+  await navigate('/html/tools.html?mode=web', 'tools');
+  await evaluate(`document.querySelector('input[aria-label="run_python 工具开关"]').click()`);
+  await evaluate(`document.querySelector('input[aria-label="http_get 工具开关"]').click()`);
+
+  await navigate('/html/index.html?mode=web#new-session', 'chat');
+  await evaluate(`document.querySelector('#message').value = 'Run calc.py and fetch ping';
+    document.querySelector('#composer').requestSubmit()`);
+  await until(() => text('#chat-stream').then((v) => v.includes('等待审批')), 'waiting for run_python approval');
+  await until(() => evaluate('!document.querySelector("#send").disabled'), 'turn paused on run_python');
+  assert.deepEqual(httpHits, [], 'http_get must not run before approval');
+
+  const sid = await evaluate('document.querySelector("#session-history a")?.dataset.sessionId');
+  await navigate(`/html/approvals.html?mode=web&session=${encodeURIComponent(sid)}`, 'approvals');
+  // 1) Approve run_python -> resumes and pauses on http_get.
+  await until(() => evaluate('Boolean(document.querySelector("#approval-list [data-decision=\\"approved\\"]"))'),
+    'run_python approval button');
+  const pyApprovalId = await evaluate('document.querySelector("#approval-list [data-approval-id]")?.dataset.approvalId');
+  await evaluate(`document.querySelector('#approval-list [data-approval-id="${pyApprovalId}"] [data-decision="approved"]').click()`);
+
+  // 2) Wait for the second pending approval (http_get) and approve it too.
+  await until(async () => {
+    const id = await evaluate('document.querySelector("#approval-list [data-approval-id]")?.dataset.approvalId');
+    return Boolean(id && id !== pyApprovalId);
+  }, 'http_get approval appeared after run_python resumed');
+  const httpApprovalId = await evaluate('document.querySelector("#approval-list [data-approval-id]")?.dataset.approvalId');
+  await evaluate(`document.querySelector('#approval-list [data-approval-id="${httpApprovalId}"] [data-decision="approved"]').click()`);
+  await until(() => httpHits.length === 1, 'local mock HTTP server received one approved GET');
+  assert.deepEqual(httpHits, ['/ping']);
+  // Wait for approvals.html to finish resumeRun + commitOutcome + refresh() before navigating away.
+  await until(() => evaluate(
+    `document.querySelectorAll('#approval-list [data-status="pending"]').length === 0`
+    + ` && Boolean(document.querySelector('#approval-list [data-approval-id="${httpApprovalId}"][data-status="approved"]'))`
+  ), 'approvals UI committed resumed outcome');
+
+  await navigate(`/html/index.html?mode=web&session=${encodeURIComponent(sid)}`, 'chat');
+  await until(() => text('#chat-stream').then((v) => v.includes('Verified python=99 and http=42')),
+    'final reply after both approved tools');
+  assert.deepEqual(exceptions, []);
+});
+
+test('browser: settings stores independent keys per provider and auto-switches model/URL on provider change', {
+  timeout: 180_000,
+}, async (t) => {
+  const { origin } = await offlineServer(t);
+  const { tab, exceptions } = await browser(t, browserExecutable());
+  const run = await tab();
+  const evaluate = (expression) => evaluateIn(run, expression);
+  const navigate = async (path, page) => {
+    await run('Page.navigate', { url: new URL(path, origin).href });
+    await until(() => evaluate(`Boolean(document.querySelector('#page[data-page="${page}"]:not([hidden])[aria-busy="false"]'))`), page);
+  };
+
+  await navigate('/html/settings.html?mode=web', 'settings');
+  await until(() => evaluate('Boolean(document.querySelector(\'#provider-editor [name="provider"]\'))'), 'provider form mounted');
+
+  // 1) Switch to DeepSeek -> model auto-switches to deepseek-flash; save with ds-secret.
+  await evaluate(`(() => {
+    const f = document.querySelector('#provider-editor form');
+    f.elements.provider.value = 'deepseek';
+    f.elements.provider.dispatchEvent(new Event('change', { bubbles: true }));
+  })()`);
+  assert.equal(await evaluate('document.querySelector(\'#provider-editor [name="model"]\').value'), 'deepseek-flash');
+  assert.match(await evaluate('document.querySelector("#provider-editor .key-status").textContent'), /未配置/);
+  await evaluate(`(() => {
+    const f = document.querySelector('#provider-editor form');
+    f.elements.base_url.value = 'https://ds-e2e.invalid/v1';
+    f.elements.api_key.value = 'sk-ds-browser-secret-111';
+    f.requestSubmit();
+  })()`);
+  await until(() => evaluate('document.querySelector("#provider-editor .save-status").textContent.includes("已保存")'),
+    'saved deepseek connection');
+
+  // 2) Switch to OpenAI -> model auto-switches to OpenAI default (gpt-4o-mini), URL clears, key unconfigured;
+  //    set custom model gpt-5.4-mini + oa-secret and save.
+  await evaluate(`(() => {
+    const f = document.querySelector('#provider-editor form');
+    f.elements.provider.value = 'openai';
+    f.elements.provider.dispatchEvent(new Event('change', { bubbles: true }));
+  })()`);
+  assert.equal(await evaluate('document.querySelector(\'#provider-editor [name="model"]\').value'), 'gpt-4o-mini');
+  assert.equal(await evaluate('document.querySelector(\'#provider-editor [name="base_url"]\').value'), '');
+  assert.match(await evaluate('document.querySelector("#provider-editor .key-status").textContent'), /未配置/);
+  await evaluate(`(() => {
+    const f = document.querySelector('#provider-editor form');
+    f.elements.model.value = '__custom__';
+    f.elements.model.dispatchEvent(new Event('change', { bubbles: true }));
+    f.elements.custom_model.value = 'gpt-5.4-mini';
+    f.elements.base_url.value = 'https://oa-e2e.invalid/v1';
+    f.elements.api_key.value = 'sk-oa-browser-secret-222';
+    f.requestSubmit();
+  })()`);
+  await until(() => evaluate('document.querySelector(\'#provider-editor [name="model"]\').value === "gpt-5.4-mini"'),
+    'saved openai connection');
+
+  // 3) Switch back to DeepSeek -> auto-restores DeepSeek's saved URL, model and saved-key status;
+  //    saving with blank api_key succeeds using DeepSeek's preserved key!
+  await evaluate(`(() => {
+    const f = document.querySelector('#provider-editor form');
+    f.elements.provider.value = 'deepseek';
+    f.elements.provider.dispatchEvent(new Event('change', { bubbles: true }));
+  })()`);
+  assert.equal(await evaluate('document.querySelector(\'#provider-editor [name="model"]\').value'), 'deepseek-flash');
+  assert.equal(await evaluate('document.querySelector(\'#provider-editor [name="base_url"]\').value'), 'https://ds-e2e.invalid/v1');
+  assert.match(await evaluate('document.querySelector("#provider-editor .key-status").textContent'), /已保存密钥/);
+  await evaluate(`document.querySelector('#provider-editor form').requestSubmit()`);
+  await until(() => evaluate('document.querySelector(\'#provider-editor [name="provider"]\').value === "deepseek" && document.querySelector("#provider-editor .save-status").textContent.includes("已保存")'),
+    'switched back to deepseek with blank key');
+
+  // Verify secrets never appear in DOM or /api/provider-settings.
+  const apiText = await (await fetch(`${origin}/api/provider-settings`)).text();
+  assert.doesNotMatch(apiText, /sk-ds-browser-secret-111|sk-oa-browser-secret-222/);
   assert.deepEqual(exceptions, []);
 });
