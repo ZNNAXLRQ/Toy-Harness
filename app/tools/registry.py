@@ -2,21 +2,29 @@
 # 以及 D:/Programs/Python/OOAD/Assignment1/support/assessment.py:validate_tool_interfaces（271–306 行）。
 # 功能：保留注册、签名绑定和错误回传；增加内置 Schema 子集校验、默认拒绝和敏感工具审批。
 # 后续：完整 JSON Schema/插件校验、持久化执行状态、幂等键和审批重放保护；当前不是持久化调度器。
+import asyncio
 import inspect
 import json
 import math
 import os
 import re
 import sys
+from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Mapping
+from typing import Any, Mapping
 
 from app.common.api.runtime import ApprovalService
+from app.common.api.tool import Tool as AsyncTool
+from app.common.api.tool import ToolResult as AsyncToolResult
+from app.common.api.tool import ToolSpec
+from app.common.exception import ToolError
 from app.common.model.runtime import ApprovalRequest, ToolResult
+from app.common.security import redact, redact_value
 from app.tools.approval import DenyApproval
 from app.tools.builtin import BuiltinTools
+from app.tools.file_write import FileWrite
 from app.tools.extensions import (
     DEFAULT_MAX_OUTPUT_BYTES,
     MAX_OUTPUT_BYTES_CAP,
@@ -542,4 +550,133 @@ def create_builtin_registry(workspace, approval=None, timeout=15.0, *, tool_conf
     registry.shell_enabled = bool({"execute_command", "run_python"} & available_tools)
     registry.http_enabled = http_available
     registry.extension_names = frozenset(exported["functions"])
+    return registry
+
+
+# ---------------------------------------------------------------------------
+# 异步端口实现（供 app.core.config.container 组合根与异步 TurnEngine 使用）
+# ---------------------------------------------------------------------------
+
+
+class _FunctionTool:
+    """将同步内置工具函数用 ``asyncio.to_thread`` 包装为异步 ``Tool`` 端口。"""
+
+    def __init__(self, spec: ToolSpec, function: Callable[..., ToolResult]) -> None:
+        self.spec = spec
+        self._function = function
+
+    async def execute(self, arguments: Mapping[str, Any]) -> AsyncToolResult:
+        result = await asyncio.to_thread(self._function, **arguments)
+        return AsyncToolResult(
+            result.status,
+            result.data,
+            receipt=getattr(result, "receipt", None),
+        )
+
+    async def rollback(self, receipt: str) -> AsyncToolResult:
+        del receipt
+        raise ToolError(f"{self.spec.name} cannot be rolled back")
+
+
+class _AsyncFileWriteTool:
+    """将可补偿的 ``FileWrite`` 包装为异步 ``Tool`` 端口（含凭据与回滚）。"""
+
+    def __init__(self, spec: ToolSpec, writer: FileWrite) -> None:
+        self.spec = spec
+        self._writer = writer
+
+    async def execute(self, arguments: Mapping[str, Any]) -> AsyncToolResult:
+        result = await asyncio.to_thread(self._writer.write, **arguments)
+        return AsyncToolResult(
+            result.status,
+            result.data,
+            receipt=getattr(result, "receipt", None),
+        )
+
+    async def rollback(self, receipt: str) -> AsyncToolResult:
+        result = await asyncio.to_thread(self._writer.rollback, receipt)
+        return AsyncToolResult(result.status, result.data)
+
+
+class DefaultToolRegistry:
+    """实现 ``app.common.api.tool_registry.ToolRegistry`` 异步端口。
+
+    只做参数校验与执行，不弹审批、不返回 ``denied``；同名重复注册直接抛 ``ToolError``，
+    保持运行期工具身份与 schema 顺序稳定（供 prefix cache 复用）。
+    """
+
+    def __init__(self) -> None:
+        self._tools: dict[str, AsyncTool] = {}
+        self._schemas: dict[str, dict[str, Any]] = {}
+
+    @property
+    def schemas(self) -> list[dict[str, Any]]:
+        return deepcopy(list(self._schemas.values()))
+
+    def register(self, tool: AsyncTool) -> None:
+        spec = tool.spec
+        if not spec.name or spec.name in self._tools:
+            raise ToolError(f"Missing or duplicate tool name: {spec.name!r}")
+        if spec.parameters.get("type") != "object":
+            raise ToolError(f"{spec.name}: tool parameters must use an object schema")
+        self._schemas[spec.name] = {
+            "type": "function",
+            "function": {
+                "name": spec.name,
+                "description": spec.description,
+                "parameters": deepcopy(dict(spec.parameters)),
+            },
+        }
+        self._tools[spec.name] = tool
+
+    def get(self, name: str) -> AsyncTool:
+        try:
+            return self._tools[name]
+        except KeyError as error:
+            raise ToolError(f"Unknown tool: {name}") from error
+
+    async def execute(
+        self, call_id: str, name: str, arguments: Mapping[str, Any]
+    ) -> AsyncToolResult:
+        del call_id
+        tool = self.get(name)
+        try:
+            values = dict(arguments)
+            validate_arguments(values, self._schemas[name]["function"]["parameters"])
+            result = await tool.execute(values)
+        except Exception as error:  # noqa: BLE001 - 工具业务/参数失败折叠为 error 观察
+            return AsyncToolResult(
+                "error",
+                redact(f"Tool {name} failed ({type(error).__name__}): {error}"),
+            )
+        if not isinstance(result, AsyncToolResult) or result.status not in {"success", "error"}:
+            return AsyncToolResult("error", f"Tool {name} returned an invalid status")
+        if result.status == "error":
+            return AsyncToolResult("error", redact_value(result.data))
+        return result
+
+
+def create_async_builtin_registry(workspace, timeout: float = 15.0) -> DefaultToolRegistry:
+    """构建符合 ``app.common.api.tool_registry.ToolRegistry`` 端口的默认异步注册表。"""
+    scope = Workspace(workspace)
+    builtin = BuiltinTools(scope, timeout=timeout)
+    search = FileSearch(scope, enabled=True)
+    writer = FileWrite(scope)
+    functions = {
+        item["function"]["name"]: getattr(builtin, item["function"]["name"])
+        for item in TOOL_SCHEMAS
+    }
+    functions[SEARCH_NAME] = search.search_files
+    schemas = list(TOOL_SCHEMAS) + [SEARCH_SCHEMA]
+    errors = validate_tool_interfaces(schemas, functions)
+    if errors:
+        raise ToolError("; ".join(errors))
+    registry = DefaultToolRegistry()
+    for item in schemas:
+        spec = ToolSpec(**item["function"])
+        if spec.name == "write_file":
+            tool: AsyncTool = _AsyncFileWriteTool(spec, writer)
+        else:
+            tool = _FunctionTool(spec, functions[spec.name])
+        registry.register(tool)
     return registry
