@@ -1451,6 +1451,11 @@ uvicorn.run(create_app(a.workspace, offline=True, fake_provider_factory=provider
   assert.equal(await status('ready'), 1);
   assert.match(await text('#rollback-preview'), /note[.]txt/);
   assert.equal(await evaluate('document.activeElement.id'), 'restore-title');
+  const fileChange = '#rollback-preview a[href*="/file-changes/"]';
+  const changeHref = await href(fileChange);
+  assert.match(await (await fetch(new URL(changeHref, first.origin))).text(), /class="added"/);
+  await key('Tab', 9);
+  assert.equal(await evaluate('document.activeElement.textContent'), '查看写入差异');
   await key('Tab', 9);
   assert.equal(await evaluate('document.activeElement.id'), 'rollback-review');
   await key('Enter', 13);
@@ -1465,6 +1470,7 @@ uvicorn.run(create_app(a.workspace, offline=True, fake_provider_factory=provider
   await key('Enter', 13);
   await until(() => status('reverted', '#rollback-result'), 'confirmed rollback');
   assert.match(await text('#rollback-result'), /回滚成功/);
+  assert.equal(await href('#rollback-result a[href*="/file-changes/"]'), changeHref);
   assert.equal(await readFile(path('note.txt'), 'utf8'), 'first');
   const successHref = await evaluate('location.pathname + location.search');
 

@@ -4,12 +4,13 @@ from typing import Literal
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse, RedirectResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.common.exception import NotFoundError
 from app.state.persistence.workspaces import WorkspaceError
+from app.web.diff_view import render_file_diff
 from app.web.provider_settings import (
     ProviderSettingsError,
     add_profile,
@@ -509,6 +510,17 @@ def create_app(workspace, *, offline=False, fake_provider_factory=None, provider
     def preview_session_rollback(session_id: str, checkpoint_id: str):
         return _rollback_call(
             lambda: runtime.preview_rollback(session_id, checkpoint_id))
+
+    @app.get("/api/sessions/{session_id}/file-changes/{compensation_id}")
+    def session_file_change(session_id: str, compensation_id: str, view: Literal["html", "json"] = "json"):
+        change = runtime.rollback.file_change(session_id, compensation_id)
+        if change is None:
+            return reject(404, "not_found")
+        headers = {"Cache-Control": "no-store"}
+        if view == "html":
+            headers["Content-Security-Policy"] = "default-src 'none'; style-src 'unsafe-inline'"
+            return HTMLResponse(render_file_diff(change), headers=headers)
+        return JSONResponse(change, headers=headers)
 
     @app.post("/api/sessions/{session_id}/rollback")
     def rollback_session(session_id: str, body: RollbackTargetRequest):
