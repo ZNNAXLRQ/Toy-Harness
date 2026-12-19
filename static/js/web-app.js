@@ -1794,14 +1794,18 @@ function pointTitle(point) {
 }
 const recoveryCounts = (counts) => Object.entries(counts ?? {}).filter(([, count]) => count > 0)
   .map(([status, count]) => `${recoveryLabels[status] ?? status} ${count}`).join(' · ') || '无文件变更';
-function compensationItems(items) {
+function compensationItems(items, sessionId) {
   return items.length ? el('ol', { class: 'stack compensation-list' }, ...items.map((item) => {
     const status = item.code === 'rollback_conflict' ? 'conflict' : item.status;
     return el('li', { class: 'item stack', 'data-compensation-status': status },
       el('div', { class: 'row-head' }, el('strong', {}, item.file_path ?? '目标未公开'),
         el('span', { class: `badge ${status === 'reverted' ? 'success' : status}` }, recoveryLabels[status] ?? status)),
       el('p', { class: 'meta' }, [item.tool_name === 'write_file' ? '' : item.tool_name, { restore: '恢复原内容', remove: '移除新建文件' }[item.action], item.code === 'already_reverted' ? '此前已回滚' : item.code]
-        .filter(Boolean).join(' · ')));
+        .filter(Boolean).join(' · ')),
+      ...(item.has_file_change ? [el('a', {
+        href: `/api/sessions/${encodeURIComponent(sessionId)}/file-changes/${encodeURIComponent(item.compensation_id)}?view=html`,
+        target: '_blank', rel: 'noopener',
+      }, '查看写入差异')] : []));
   })) : el('p', { class: 'empty' }, '没有需要撤销的写入。');
 }
 
@@ -1859,7 +1863,7 @@ async function initCheckpoints() {
     const title = result.ok ? (result.counts.reverted ? '回滚成功' : '回滚完成：没有文件需要恢复')
       : result.counts.reverted ? '回滚部分失败：已恢复的文件保持当前状态' : '回滚失败';
     resultPanel.replaceChildren(el('h3', {}, title), el('p', {}, recoveryCounts(result.counts)),
-      compensationItems(result.results ?? []), el('div', { class: 'actions' },
+      compensationItems(result.results ?? [], id), el('div', { class: 'actions' },
         el('a', { href: rollbackAuditUrl(id, result.rollback_id) }, '查看本次回滚审计'),
         el('a', { href: operationLink({ id: result.rollback_id, session_id: id }) }, '定位操作历史')));
     resultPanel.hidden = false;
@@ -1892,7 +1896,7 @@ async function initCheckpoints() {
       const point = data.checkpoint;
       previewPanel.replaceChildren(el('p', {}, `目标：${pointTitle(point)}`),
         el('p', { class: 'meta' }, stamp(point.created_at)),
-        el('p', {}, recoveryCounts(data.counts)), compensationItems(data.items),
+        el('p', {}, recoveryCounts(data.counts)), compensationItems(data.items, id),
         ...(data.can_execute ? [] : [message('当前没有可以回滚的文件。')]));
       announced(`回滚预览：${recoveryCounts(data.counts)}`);
     } catch (error) {

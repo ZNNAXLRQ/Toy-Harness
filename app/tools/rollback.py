@@ -35,6 +35,7 @@ from threading import RLock
 from uuid import uuid4
 
 from app.common.security import redact
+from app.tools.file_diff import build_file_diff
 from app.tools.file_write import FileWrite, _snapshot, workspace_identifier
 from app.tools.workspace import Workspace
 
@@ -426,6 +427,11 @@ class RollbackManager:
         detail = self._merge_public(row, detail)
         if public_path:
             detail["public_file_path"] = public_path
+        diff_source = getattr(result, "diff_source", None)
+        if status == "applied" and diff_source is not None:
+            run_id = getattr(row, "run_id", None)
+            detail["file_change"] = build_file_diff(
+                *diff_source, redact_text=lambda text: self._text(session_id, text, run_id))
         try:
             return self.storage.finish_write(
                 compensation_id, status=status, receipt=receipt,
@@ -738,8 +744,8 @@ class RollbackManager:
         return RollbackPlanItem(row.id, call_id, row.tool_name,
                                 file_path, action, "unavailable", preview_code, receipt)
 
-    def _public_item(self, session_id, item: RollbackPlanItem):
-        return {
+    def _public_item(self, item: RollbackPlanItem, row=None):
+        public = {
             "compensation_id": item.compensation_id,
             "call_id": item.call_id,
             "tool_name": item.tool_name,
@@ -748,6 +754,19 @@ class RollbackManager:
             "status": item.status,
             "code": item.code,
         }
+        if row is not None and "file_change" in self._detail(row):
+            public["has_file_change"] = True
+        return public
+
+    def file_change(self, session_id, compensation_id):
+        """Read the saved diff for a write belonging to this session."""
+        row = self.storage.load_compensation(compensation_id)
+        if row is None or row.session_id != session_id:
+            return None
+        change = self._detail(row).get("file_change")
+        if change is None:
+            return None
+        return {**change, "file_path": self._public_path(row) or "目标未公开"}
 
     # --- preview / execute -------------------------------------------
     def _chain_plan(self, rows):
@@ -835,8 +854,9 @@ class RollbackManager:
         with self._lock:
             checkpoint = self._checkpoint(session_id, checkpoint_id)
             self._reconcile_attempts(session_id=session_id)
-            plan = self._chain_plan(self._selection(checkpoint))
-            items = [self._public_item(session_id, item) for item in plan]
+            rows = self._selection(checkpoint)
+            plan = self._chain_plan(rows)
+            items = [self._public_item(item, row) for item, row in zip(plan, reversed(rows), strict=True)]
             counts = self._counts(plan)
             return {
                 "checkpoint": self.checkpoint_view(checkpoint),
@@ -885,7 +905,7 @@ class RollbackManager:
                 # Validate without reconciling: rejecting stale consent must not
                 # change the ledger, including any existing open attempts.
                 plan = self._chain_plan(rows)
-                items = [self._public_item(session_id, item) for item in plan]
+                items = [self._public_item(item, row) for item, row in zip(plan, reversed(rows), strict=True)]
                 if plan_id != self._plan_id(session_id, checkpoint_id, items):
                     raise CheckpointConflict("rollback_plan_changed")
                 confirmed = {item.compensation_id: item for item in plan}
@@ -899,7 +919,7 @@ class RollbackManager:
                     item = self._plan_item(row)
                 action_id = uuid4().hex
                 status, code = item.status, item.code
-                public = self._public_item(session_id, item)
+                public = self._public_item(item, row)
                 public.update({"action_id": action_id, "status": status, "code": code})
                 if item.status == "ready":
                     attempt = dict(public)

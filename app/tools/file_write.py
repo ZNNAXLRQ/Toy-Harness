@@ -19,7 +19,7 @@ import hashlib
 import json
 import os
 import stat
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from threading import Lock, RLock
@@ -27,6 +27,7 @@ from weakref import WeakValueDictionary
 
 from app.common.model.runtime import ToolResult
 from app.common.security import redact
+from app.tools.file_diff import MAX_DIFF_BYTES
 from app.tools.workspace import Workspace, linked
 
 
@@ -67,6 +68,7 @@ class FileWriteResult(ToolResult):
     """写入结果；补偿凭据只给后端，``to_dict()`` 与 ``to_content()`` 都不会带出。"""
 
     receipt: str | None = None
+    diff_source: tuple[bytes | None, bytes] | None = field(default=None, repr=False, compare=False)
 
 
 def workspace_identifier(workspace: Workspace) -> str:
@@ -245,7 +247,9 @@ class FileWrite:
             result = {"file_path": relative, "characters_written": len(content)}
             if expected_version is not None:
                 result["version"] = written.version
-            return FileWriteResult("success", result, receipt=receipt)
+            original = before.data if before is not None else None
+            diff_source = (original, data) if max(len(original or b""), len(data)) <= MAX_DIFF_BYTES else None
+            return FileWriteResult("success", result, receipt=receipt, diff_source=diff_source)
         except (OSError, UnicodeError, TypeError, ValueError) as error:
             return ToolResult("error", redact(f"Error writing file: {error}"))
 

@@ -195,6 +195,21 @@ def test_restart_preview_reverse_rollback_and_repeated_request(tmp_path):
         assert plan["items"][0]["status"] == "ready"
         assert plan["items"][0]["file_path"] == "notes.txt"
         assert plan["items"][0]["action"] == "restore"
+        assert plan["items"][0]["has_file_change"] is True
+        compensation_id = plan["items"][0]["compensation_id"]
+        change_url = f"/api/sessions/{session_id}/file-changes/{compensation_id}"
+        diff = client.get(change_url)
+        assert diff.status_code == 200
+        assert diff.headers["cache-control"] == "no-store"
+        assert secret not in diff.text and "receipt" not in diff.text
+        expected_diff = diff.json()
+        assert [(row["kind"], row["text"]) for row in expected_diff["rows"]] == [
+            ("removed", "original"), ("added", "tool version [REDACTED]")]
+        html = client.get(change_url, params={"view": "html"})
+        assert html.status_code == 200
+        assert 'class="removed"' in html.text and 'class="added"' in html.text
+        assert secret not in html.text
+        assert client.get(f"/api/sessions/other/file-changes/{compensation_id}").status_code == 404
         assert secret not in body.text and "original" not in body.text
         assert "receipt" not in body.text
         alias = client.get(f"/api/sessions/{session_id}/rollback",
@@ -213,6 +228,7 @@ def test_restart_preview_reverse_rollback_and_repeated_request(tmp_path):
         assert body.status_code == 200, body.text
         assert body.json()["counts"]["ready"] == 1
         assert "receipt" not in body.text and "original" not in body.text
+        assert client.get(change_url).json() == expected_diff
 
         executed = rollback(client, session_id, point["id"])
         assert executed.status_code == 200, executed.text
@@ -221,6 +237,8 @@ def test_restart_preview_reverse_rollback_and_repeated_request(tmp_path):
         assert result["counts"] == {"reverted": 1, "failed": 0, "skipped": 0, "ready": 0}
         assert result["results"][0]["action_id"]
         assert result["results"][0]["status"] == "reverted"
+        assert result["results"][0]["has_file_change"] is True
+        assert client.get(change_url).json() == expected_diff
         assert target.read_text(encoding="utf-8") == "original\n"
         assert secret not in executed.text and "original" not in executed.text
         assert "receipt" not in executed.text
