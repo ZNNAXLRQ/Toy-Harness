@@ -412,7 +412,9 @@ class WebState:
         self.store = SqliteStore(self.path, workspace=self.workspace)
         self.workspace_id = None
         try:
-            self.workspace_id = self.call("register_workspace", self.workspace).id
+            # Resolve the root from within itself so relative paths and Windows
+            # aliases go through the same canonicalization as session roots.
+            self.workspace_id = self.call("register_workspace", ".").id
         except (WorkspaceError, OSError, ValueError):
             # History stays browseable even when the launch root disappeared;
             # session_directory() then refuses new execution explicitly.

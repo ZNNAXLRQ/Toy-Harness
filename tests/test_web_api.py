@@ -5,6 +5,7 @@ from dataclasses import replace
 from functools import wraps
 from pathlib import Path
 from threading import Barrier, Event, Lock, Thread
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -1652,10 +1653,21 @@ def test_subagent_approval_timeout_expires_the_pending_record(tmp_path, monkeypa
 
     from app.web import subagents as subagent_module
 
+    polling = Event()
+    expire = Event()
+
+    def poll_approval(seconds):
+        polling.set()
+        time.sleep(seconds)
+
     monkeypatch.setattr(
         subagent_module,
-        "WEB_DELEGATION_POLICY",
-        replace(subagent_module.WEB_DELEGATION_POLICY, approval_timeout_seconds=0.2),
+        "time",
+        SimpleNamespace(
+            monotonic=lambda: subagent_module.WEB_DELEGATION_POLICY.approval_timeout_seconds
+            if expire.is_set() else 0.0,
+            sleep=poll_approval,
+        ),
     )
     executions = tracked_writes(monkeypatch)
 
@@ -1670,13 +1682,17 @@ def test_subagent_approval_timeout_expires_the_pending_record(tmp_path, monkeypa
     parent = delegation_provider(final="timeout handled", tools=["write_file"],
                                  call_id="delegate-timeout")
     with client_for(tmp_path, lambda: parent, subagent_factory=subagent_factory) as client:
-        body = client.post("/api/runs", json={
-            "prompt": "delegate a slow write", "session_id": "subagent-timeout",
-            "tools": ["write_file", DELEGATE_TOOL],
-        }).json()
-        row = body["subagents"][0]
-        run_id, approval_id = row["id"], row["approval_id"]
-        assert row["status"] == "waiting_approval" and approval_id
+        try:
+            body = client.post("/api/runs", json={
+                "prompt": "delegate a slow write", "session_id": "subagent-timeout",
+                "tools": ["write_file", DELEGATE_TOOL],
+            }).json()
+            row = body["subagents"][0]
+            run_id, approval_id = row["id"], row["approval_id"]
+            assert row["status"] == "waiting_approval" and approval_id
+            assert polling.wait(timeout=10)
+        finally:
+            expire.set()
 
         finished = wait_until(
             lambda: (lambda item: item if item["status"] in {"success", "failed", "cancelled"}
