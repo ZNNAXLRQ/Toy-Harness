@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, statSync } from 'node:fs';
 import { once } from 'node:events';
-import { mkdir, mkdtemp, open, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, open, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
@@ -215,7 +215,8 @@ async function offlineServer(t, { profiles = [], database = null, workspace = nu
   } catch (error) {
     throw new Error(`${error.message}\n${(await readFile(logPath, 'utf8')).trim().split(/\r?\n/).slice(-10).join('\n')}`);
   }
-  return { origin, port, workspace: workspacePath, database: databasePath, stop };
+  // Match the server's canonical workspace even when TEMP uses a Windows path alias.
+  return { origin, port, workspace: await realpath(workspacePath), database: databasePath, stop };
 }
 
 const POLL_INTERVAL_MS = 50;
@@ -1513,6 +1514,7 @@ uvicorn.run(create_app(a.workspace, offline=True, fake_provider_factory=provider
   const next = await offlineServer(t, { database: first.database, workspace: first.workspace, port: first.port });
   await look(successHref, 'checkpoints', next.origin);
   assert.match(await text('#rollback-result'), /回滚成功/);
+  assert.equal(await href('#rollback-result a[href*="/file-changes/"]'), changeHref);
   assert.equal(await evaluate(`document.querySelector('${points}[data-checkpoint-id="${secondWrite}"]')`), null);
   await look(auditHref, 'audit', next.origin);
   assert.match(await text('#audit-list'), new RegExp(rollback));

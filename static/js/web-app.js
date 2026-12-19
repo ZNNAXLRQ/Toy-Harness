@@ -1982,12 +1982,23 @@ async function initCheckpoints() {
   if (selectedId && points.some((point) => point.id === selectedId)) {
     await selectPoint(selectedId, { writeUrl: false });
     if (params.has('rollback')) {
+      const checkpointId = selectedId;
+      const token = selection;
       try {
         const audits = await service.listAudits({ session_id: id, limit: 1000 });
+        if (token !== selection) return;
         const result = projectRecoveryOperations(session, [], audits)
-          .find((row) => row.id === params.get('rollback') && row.checkpoint_id === selectedId)?.recovery;
+          .find((row) => row.id === params.get('rollback') && row.checkpoint_id === checkpointId)?.recovery;
         if (!result) throw new Error('找不到该次回滚的审计记录。');
-        renderResult(result);
+        // Older audits contain the compensation ID. Read diff availability from
+        // the checkpoint so those historical results can also link to the diff.
+        const plan = preview ?? await service.previewRollback(id, checkpointId).catch(() => null);
+        if (token !== selection) return;
+        const changes = new Set((plan?.items ?? [])
+          .filter(item => item.has_file_change).map(item => item.compensation_id));
+        const results = (result.results ?? []).map(item => changes.has(item.compensation_id)
+          ? { ...item, has_file_change: true } : item);
+        renderResult({ ...result, results });
         setTimeout(() => resultPanel.focus(), 0);
       } catch (error) { report(`无法加载回滚结果：${error.message}`); }
     }
